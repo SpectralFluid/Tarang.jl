@@ -390,8 +390,8 @@ ensure_layout!(T, :c)
 ```
 
 Broadcasting against `local_grids` is the idiom to use: it is correct serially and under MPI,
-where each rank owns only a slab of the grid. (`set!(field, ::Function)` builds the *global*
-meshgrid and therefore only works serially.)
+where each rank owns only a slab of the grid. Function-based `set!` uses the same
+local coordinates.
 
 ---
 

@@ -50,16 +50,16 @@ add_equation!(problem, "∂t(q) + nu*Δ⁴(q)  = -u⋅∇(q)")     # PV evolutio
 
 add_bc!(problem, "integ(ψ) = 0")
 
-# ─── NetCDF Output ────────────────────────────────────────────
-snapshots = add_file_handler("snapshots", dist, Dict("q" => q, "ψ" => ψ);
-                             sim_dt=1.0, max_writes=100)
-add_task!(snapshots, q; name="potential_vorticity")
-add_task!(snapshots, ψ; name="streamfunction")
-
 # ─── Solver ───────────────────────────────────────────────────
 solver = InitialValueSolver(problem, RK222(); dt=max_dt)
 
 @root_only diagnose(solver)
+
+# ─── NetCDF Output ────────────────────────────────────────────
+snapshots = add_file_handler("snapshots", solver;
+                             sim_dt=1.0, max_writes=100)
+add_task!(snapshots, q; name="potential_vorticity")
+add_task!(snapshots, ψ; name="streamfunction")
 
 # ─── Initial Conditions ──────────────────────────────────────
 fill_random!(q, "g"; seed=42, distribution="normal", scale=1.0)
@@ -74,11 +74,11 @@ add_velocity!(cfl, u)
 @root_only println("\nStarting QG turbulence simulation")
 
 run!(solver;
-     stop_time=stop_time,
+     stop_time=stop_time, cfl=cfl,
      log_interval=100,
      callbacks=[
          on_interval(10) do s
-             max_q = global_max(dist, abs.(grid_data(q)))
+             max_q = global_max(dist, abs.(grid_data!(q)))
              @root_only @printf("  iter=%d, t=%.4f, dt=%.2e, max|q|=%.6f\n",
                                  s.iteration, s.sim_time, s.dt, max_q)
          end

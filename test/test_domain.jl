@@ -584,6 +584,26 @@ using LinearAlgebra
     # Performance Statistics Tests
     # ============================================================================
 
+    @testset "domain reuse follows distributor lifetime" begin
+        function retired_domain(close_owner)
+            coords = CartesianCoordinates("x")
+            dist = Distributor(coords; mesh=(1,), dtype=Float64)
+            basis = RealFourier(coords["x"]; size=16, bounds=(0.0, 2π))
+            f = ScalarField(dist, "f", (basis,), Float64)
+            @test ScalarField(dist, "g", (basis,), Float64).domain === f.domain
+            refs = (WeakRef(dist), WeakRef(f.domain))
+            if close_owner
+                close(dist)
+                @test isempty(dist.domain_cache)
+            end
+            return refs
+        end
+        refs = (retired_domain(true)..., retired_domain(false)...)
+        GC.gc(true)
+        GC.gc(true)
+        @test all(r -> isnothing(r.value), refs)
+    end
+
     @testset "Performance Statistics" begin
         coords = CartesianCoordinates("x")
         dist = Distributor(coords; mesh=(1,), dtype=Float64)

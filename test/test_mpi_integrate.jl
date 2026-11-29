@@ -78,4 +78,30 @@ end
     end
 end
 
+@testset "Quadrature on explicit transpose slabs" begin
+    coords = CartesianCoordinates("x", "y")
+    mesh = nprocs == 4 ? (2, 2) : (nprocs, 1)
+    dist = Distributor(coords; mesh, comm, use_pencil_arrays=false, dtype=ComplexF64)
+    try
+        nx, ny = 9, 7
+        xb = ComplexFourier(coords["x"]; size=nx, bounds=(0.0, 2π))
+        yb = ComplexFourier(coords["y"]; size=ny, bounds=(0.0, 1.0))
+        u = ScalarField(dist, "u", (xb, yb), ComplexF64)
+        x = (2π/nx) .* (0:nx-1)
+        y = 1 .+ sinpi.(2 .* (0:ny-1) ./ ny)
+        ix = Tarang.local_indices(dist, 1, nx)
+        iy = Tarang.local_indices(dist, 2, ny)
+        grid_data!(u) .= (2im .+ cis.(x[ix])) .* transpose(y[iy])
+        @test integrate(u) ≈ 2im * 2π
+        across_y = evaluate(integrate(u, coords["y"]), :g)
+        @test grid_data!(across_y) ≈ (2im .+ cis.(x))
+        across_x = evaluate(average(u, coords["x"]), :g)
+        @test grid_data!(across_x) ≈ 2im .* y
+        @test integrate(across_x) ≈ 2im
+        @test evaluate(average(across_x, coords["y"]), :g) ≈ 2im
+    finally
+        close(dist)
+    end
+end
+
 MPI.Finalize()

@@ -93,17 +93,21 @@ Avoids repeated allocations during time-stepping loop.
 mutable struct TransposeBufferCache
     # Cached PencilArrays for different configurations
     pencil_buffers::Dict{Tuple, PencilArrays.PencilArray}
+    # Alternate grid endpoints only live while the field is reachable.
+    field_grids::WeakKeyDict{Any, Dict{Tuple, PencilArrays.PencilArray}}
     # Statistics
     hits::Int
     misses::Int
 
     function TransposeBufferCache()
-        new(Dict{Tuple, PencilArrays.PencilArray}(), 0, 0)
+        new(Dict{Tuple, PencilArrays.PencilArray}(),
+            WeakKeyDict{Any, Dict{Tuple, PencilArrays.PencilArray}}(), 0, 0)
     end
 end
 
-# Global transpose buffer cache (lazy initialization)
-const TRANSPOSE_CACHE = Ref{Union{Nothing, TransposeBufferCache}}(nothing)
+# Standalone callers can use the default cache. Field transforms use an owner-scoped cache.
+const TRANSPOSE_CACHE = TransposeBufferCache()
+const _DISTRIBUTOR_TRANSPOSE_CACHES = WeakKeyDict{Distributor, TransposeBufferCache}()
 
 # Hard cap on distinct cached transpose buffers, mirroring `_SP_MEMO_CAP` (=256) in
 # subsystems/subproblem_types.jl. The `:solve`/`:coupled_dct` keys are objectid- or
@@ -113,11 +117,17 @@ const TRANSPOSE_CACHE = Ref{Union{Nothing, TransposeBufferCache}}(nothing)
 # buffers that are actually live.
 const _TRANSPOSE_CACHE_CAP = 256
 
-function get_transpose_cache()
-    if TRANSPOSE_CACHE[] === nothing
-        TRANSPOSE_CACHE[] = TransposeBufferCache()
-    end
-    return TRANSPOSE_CACHE[]
+get_transpose_cache() = TRANSPOSE_CACHE
+
+function get_transpose_cache(dist::Distributor)
+    dist.closed && throw(ArgumentError("cannot transpose with a closed Distributor"))
+    return get!(TransposeBufferCache, _DISTRIBUTOR_TRANSPOSE_CACHES, dist)
+end
+
+function _release_transpose_cache!(dist::Distributor)
+    cache = pop!(_DISTRIBUTOR_TRANSPOSE_CACHES, dist, nothing)
+    isnothing(cache) || _clear_transpose_buffers!(cache)
+    return nothing
 end
 
 """
@@ -245,16 +255,22 @@ function transpose_pencil_cached!(dest::PencilArrays.PencilArray, src::PencilArr
     return dest
 end
 
+function _clear_transpose_buffers!(cache::TransposeBufferCache)
+    empty!(cache.pencil_buffers)
+    empty!(cache.field_grids)
+    cache.hits = cache.misses = 0
+    return nothing
+end
+
 """
     clear_transpose_cache!()
 
 Clear the transpose buffer cache (useful for memory reclamation).
 """
 function clear_transpose_cache!()
-    cache = get_transpose_cache()
-    empty!(cache.pencil_buffers)
-    cache.hits = 0
-    cache.misses = 0
+    _clear_transpose_buffers!(get_transpose_cache())
+    foreach(_clear_transpose_buffers!, values(_DISTRIBUTOR_TRANSPOSE_CACHES))
+    return nothing
 end
 
 """
@@ -263,15 +279,13 @@ end
 Get statistics about the transpose buffer cache.
 """
 function transpose_cache_stats()
-    cache = get_transpose_cache()
-    total = cache.hits + cache.misses
-    hit_rate = total > 0 ? cache.hits / total : 0.0
-
-    return (
-        hits = cache.hits,
-        misses = cache.misses,
-        hit_rate = hit_rate,
-        num_buffers = length(cache.pencil_buffers),
-        memory_bytes = sum(sizeof ∘ parent, values(cache.pencil_buffers); init=0)
-    )
+    hits = misses = num_buffers = memory_bytes = 0
+    for cache in Iterators.flatten(((get_transpose_cache(),), values(_DISTRIBUTOR_TRANSPOSE_CACHES)))
+        hits += cache.hits
+        misses += cache.misses
+        num_buffers += length(cache.pencil_buffers)
+        memory_bytes += sum(sizeof ∘ parent, values(cache.pencil_buffers); init=0)
+    end
+    total = hits + misses
+    return (; hits, misses, hit_rate = iszero(total) ? 0.0 : hits / total, num_buffers, memory_bytes)
 end

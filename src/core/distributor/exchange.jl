@@ -244,45 +244,15 @@ end
 Convert a coordinate in the given dimension to an MPI rank.
 """
 function coord_to_rank(dist::Distributor, dim::Int, coord::Int)
-    if dist.mesh === nothing
-        return -1
-    end
-
-    # Current process coordinates in all dimensions
-    current_coords = [get_process_coordinate_in_mesh(dist, i) for i in 1:length(dist.mesh)]
-
-    # Replace the specified dimension with new coordinate
-    current_coords[dim] = coord
-
-    # Convert to rank using row-major ordering
-    rank = 0
-    stride = 1
-    for i in 1:length(dist.mesh)
-        rank += current_coords[i] * stride
-        stride *= dist.mesh[i]
-    end
-
-    return rank
+    return coords_to_rank_fast(dist, dim, coord)
 end
 
 # ============================================================================
 # Memory Management for Parallel Operations
 # ============================================================================
 
-# Module-level cache for communication buffers, keyed by (distributor_id, shape, dim)
-const _COMM_BUFFER_CACHE = Dict{UInt64, Dict{Tuple, NamedTuple}}()
-
 """
-    _get_distributor_id(dist::Distributor)
-
-Get a unique identifier for a distributor instance for buffer caching.
-"""
-function _get_distributor_id(dist::Distributor)
-    return objectid(dist)
-end
-
-"""
-    preallocate_communication_buffers!(dist::Distributor, shapes::Vector{Tuple})
+    preallocate_communication_buffers!(dist::Distributor, shapes::AbstractVector{<:Tuple})
 
 Preallocate communication buffers for common operations to avoid runtime allocation.
 
@@ -300,49 +270,13 @@ shapes = [(64, 64, 1), (64, 1, 64), (1, 64, 64)]  # Boundary slices
 preallocate_communication_buffers!(dist, shapes)
 ```
 """
-function preallocate_communication_buffers!(dist::Distributor, shapes::Vector{Tuple})
-    if dist.size == 1
-        @debug "Serial mode: no communication buffers needed"
-        return
+function preallocate_communication_buffers!(dist::Distributor, shapes::AbstractVector{<:Tuple})
+    dist.closed && throw(ArgumentError("Cannot allocate communication buffers on a closed distributor"))
+    dist.size == 1 && return nothing
+    for shape in shapes, dim in eachindex(dist.mesh)
+        get_communication_buffers(dist, shape, dim)
     end
-
-    dist_id = _get_distributor_id(dist)
-
-    # Initialize cache for this distributor if needed
-    if !haskey(_COMM_BUFFER_CACHE, dist_id)
-        _COMM_BUFFER_CACHE[dist_id] = Dict{Tuple, NamedTuple}()
-    end
-
-    buffer_cache = _COMM_BUFFER_CACHE[dist_id]
-    n_dims = dist.mesh !== nothing ? length(dist.mesh) : dist.dim
-
-    for shape in shapes
-        for dim in 1:n_dims
-            cache_key = (shape, dim)
-
-            if haskey(buffer_cache, cache_key)
-                continue  # Already allocated
-            end
-
-            # Allocate send/receive buffers for this shape and dimension
-            # Buffer type matches distributor dtype (complex for spectral methods)
-            T = dist.dtype <: Real ? Complex{dist.dtype} : dist.dtype
-
-            send_left = zeros(T, shape...)
-            send_right = zeros(T, shape...)
-            recv_left = zeros(T, shape...)
-            recv_right = zeros(T, shape...)
-
-            buffer_cache[cache_key] = (
-                send_left = send_left,
-                send_right = send_right,
-                recv_left = recv_left,
-                recv_right = recv_right
-            )
-        end
-    end
-
-    @debug "Preallocated communication buffers" n_shapes=length(shapes) n_dims=n_dims total_buffers=length(buffer_cache)
+    return nothing
 end
 
 """
@@ -354,29 +288,19 @@ Returns a NamedTuple with (send_left, send_right, recv_left, recv_right).
 If buffers haven't been preallocated, allocates them on demand.
 """
 function get_communication_buffers(dist::Distributor, shape::Tuple, dim::Int)
+    dist.closed && throw(ArgumentError("Cannot allocate communication buffers on a closed distributor"))
+    arch = dist.architecture
+    T = complex(dist.dtype)
     if dist.size == 1
-        # Return empty buffers for serial mode
-        T = dist.dtype <: Real ? Complex{dist.dtype} : dist.dtype
-        empty = zeros(T, 0)
+        empty = zeros(arch, T, 0)
         return (send_left=empty, send_right=empty, recv_left=empty, recv_right=empty)
     end
 
-    dist_id = _get_distributor_id(dist)
-    cache_key = (shape, dim)
-
-    # Initialize cache if needed
-    if !haskey(_COMM_BUFFER_CACHE, dist_id)
-        _COMM_BUFFER_CACHE[dist_id] = Dict{Tuple, NamedTuple}()
+    1 <= dim <= length(dist.mesh) || throw(ArgumentError("Invalid mesh dimension $dim"))
+    return get!(dist.communication_buffers, (shape, dim)) do
+        (send_left=zeros(arch, T, shape), send_right=zeros(arch, T, shape),
+         recv_left=zeros(arch, T, shape), recv_right=zeros(arch, T, shape))
     end
-
-    buffer_cache = _COMM_BUFFER_CACHE[dist_id]
-
-    # Allocate on demand if not preallocated
-    if !haskey(buffer_cache, cache_key)
-        preallocate_communication_buffers!(dist, [shape])
-    end
-
-    return buffer_cache[cache_key]
 end
 
 """
@@ -386,11 +310,8 @@ Clear all preallocated communication buffers for a distributor.
 Useful for freeing memory when buffers are no longer needed.
 """
 function clear_communication_buffers!(dist::Distributor)
-    dist_id = _get_distributor_id(dist)
-    if haskey(_COMM_BUFFER_CACHE, dist_id)
-        delete!(_COMM_BUFFER_CACHE, dist_id)
-        @debug "Cleared communication buffers for distributor"
-    end
+    empty!(dist.communication_buffers)
+    return nothing
 end
 
 """

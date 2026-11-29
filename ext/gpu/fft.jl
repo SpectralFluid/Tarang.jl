@@ -70,3 +70,38 @@ function Tarang._gpu_backward_transform_backend!(arch::GPU{NativeDevice}, field:
     _check_field_transform(arch, field, coeff, :backward)
     return _gpu_backward_staged!(field, arch, coeff, Tarang.get_scaled_shape(field))
 end
+
+const _LOCAL_FFT_PLANS = Dict{Tuple,Any}()
+function _local_fft_plan(arch, shape, T, dim; real_input=false)
+    ensure_device!(arch)
+    key = (_current_device_id(), shape, T, dim, real_input)
+    return get!(_transform_cache(_LOCAL_FFT_PLANS), key) do
+        plan_gpu_fft_dim(arch, shape, T, dim; real_input)
+    end
+end
+
+function Tarang.fft_in_dim!(data::DeviceArray{T}, dim::Int, direction::Symbol, arch::GPU{NativeDevice};
+                            plan=nothing) where {T<:Complex}
+    isempty(data) && return data
+    p = _local_fft_plan(arch, size(data), T, dim)
+    scratch = only(get_gpu_dct_scratch(arch, size(data), T, 1; purpose=:transpose_fft))
+    if direction === :forward
+        gpu_fft_dim!(scratch, data, p)
+    elseif direction === :backward
+        gpu_ifft_dim!(scratch, data, p)
+    else
+        throw(ArgumentError("Unknown FFT direction $direction"))
+    end
+    return copyto!(data, scratch)
+end
+for (name, direction) in ((:local_fft_dim!, :forward), (:local_ifft_dim!, :backward))
+    @eval function Tarang.$name(data::DeviceArray, dim::Int, dfft::Tarang.DistributedGPUFFT)
+        arch = Tarang.architecture(data)
+        if dfft.config.device_id !== nothing
+            Tarang._distributed_fft_device_id(_device_ordinal(arch.device), dfft.config.device_id)
+        end
+        ensure_device!(arch)
+        result = eltype(data) <: Complex ? data : complex.(data)
+        return Tarang.fft_in_dim!(result, dim, $(QuoteNode(direction)), arch)
+    end
+end

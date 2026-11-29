@@ -181,6 +181,168 @@ MPI.Barrier(COMM)
 # place, a real failure fails the SAME testset on every rank at once, so they
 # either all reach this `finally` together or none of them do.
 try
+    @testset "Checkpoint follows the active transposed pencil (rank=$RANK)" begin
+        writer, _ = _build(RK222(), 0.02)
+        reader, _ = _build(RK222(), 0.02; comm=MPI.COMM_SELF)
+        field = only(writer.state)
+        grid_data!(field)
+        group_transpose_fields!([field], field.dist, (2,), (1,))
+        grid = get_grid_data(field)
+        expected = [Float64(100i + j) for i in 1:NX, j in 1:NY]
+        ranges = PencilArrays.range_local(grid)
+        local_expected = expected[ranges...]
+        for I in CartesianIndices(grid)
+            grid[I] = local_expected[I]
+        end
+
+        path = joinpath(CHK_ROOT, "transposed_state")
+        save_state(writer, path)
+        load_state!(reader, path)
+        @test _agree(get_grid_data(only(reader.state)) == expected)
+        fill!(grid, NaN)
+        load_state!(writer, path)
+        loaded = get_grid_data(field)
+        @test _agree(PencilArrays.pencil(loaded) === PencilArrays.pencil(grid))
+        @test _agree(all(I -> loaded[I] == local_expected[I], CartesianIndices(loaded)))
+
+        # Exercise a pencil whose memory order differs from its logical axes.
+        permuted = PencilArrays.Pencil(PencilArrays.pencil(grid); permute=PencilArrays.Permutation(2, 1))
+        permuted_grid = PencilArrays.PencilArray{Float64}(undef, permuted)
+        PencilArrays.transpose!(permuted_grid, loaded)
+        storage = Tarang.SerialFieldStorage(field.dist.architecture, permuted_grid, get_coeff_data(field))
+        permuted_field = ScalarField(field, storage)
+        field_path = joinpath(CHK_ROOT, "permuted_field")
+        save_field(permuted_field, field_path)
+        fill!(permuted_grid, NaN)
+        load_field!(permuted_field, field_path)
+        @test _agree(get_grid_data(permuted_field) === permuted_grid)
+        @test _agree(all(I -> permuted_grid[I] == local_expected[I], CartesianIndices(permuted_grid)))
+        serial_field = only(reader.state)
+        fill!(get_grid_data(serial_field), NaN)
+        load_field!(serial_field, field_path)
+        @test _agree(get_grid_data(serial_field) == expected)
+        close(field.dist)
+        close(serial_field.dist)
+    end
+
+    @testset "Distributed Butterworth history resumes on one rank (rank=$RANK)" begin
+        writer, _ = _build(RK222(), 0.02)
+        reader, _ = _build(RK222(), 0.02; comm=MPI.COMM_SELF)
+        source, restored = map((writer, reader)) do solver
+            buffer_shape = size(grid_data!(only(solver.state)))
+            filter = ButterworthFilter(buffer_shape; α=0.5)
+            add_temporal_filter!(solver.problem, :mean, filter, :u)
+            filter
+        end
+        for _ in 1:4
+            step!(writer)
+        end
+        axes_local = PencilArrays.range_local(grid_data!(only(writer.state)))
+        buffers = (:h̄, :h̃, :h̄_prev, :h̃_prev)
+        @test _agree(all(name -> maximum(abs, getproperty(source, name)) > 0, buffers))
+
+        path = joinpath(CHK_ROOT, "filter_state")
+        save_state(writer, path)
+        load_state!(reader, path)
+        function buffer_error()
+            maximum(buffers) do name
+                region = view(getproperty(restored, name), axes_local...)
+                maximum(abs, region .- getproperty(source, name))
+            end
+        end
+        @test _agree(buffer_error() == 0)
+        step!(writer)
+        step!(reader)
+        @test _agree(buffer_error() < 1e-13)
+    end
+
+    @testset "multistep history with a matching or changed decomposition (rank=$RANK)" begin
+        path = joinpath(CHK_ROOT, "multistep")
+        writer, _ = _build(SBDF2(), 0.02)
+        for dt in (0.016, 0.019, 0.024, 0.018)
+            step!(writer, dt)
+        end
+        slab = save_state(writer, path)
+        restored, _ = _build(SBDF2(), 0.02)
+        load_state!(restored, path)
+        @test _agree(restored.timestepper_state.dt_history == writer.timestepper_state.dt_history)
+        serial, _ = _build(SBDF2(), 0.02; comm=MPI.COMM_SELF)
+        @test_logs (:warn, r"re-seeds") load_state!(serial, path)
+        @test _agree(serial.timestepper_state === nothing && serial.iteration == writer.iteration)
+        for dt in (0.022, 0.017)
+            step!(writer, dt)
+            step!(restored, dt)
+        end
+        @test _agree(parent(grid_data!(only(writer.state))) == parent(grid_data!(only(restored.state))))
+
+        previous = restored.timestepper_state
+        clock = (restored.sim_time, restored.iteration, restored.dt)
+        RANK == 0 && Tarang.ncputatt(slab, "global", Dict("history_crc32c" => "bad"))
+        MPI.Barrier(COMM)
+        failed = try
+            load_state!(restored, path)
+            false
+        catch
+            true
+        end
+        @test _agree(failed && restored.timestepper_state === previous &&
+                     (restored.sim_time, restored.iteration, restored.dt) == clock)
+    end
+
+    @testset "Restart a checkpoint series across rank counts (rank=$RANK)" begin
+        stem = joinpath(CHK_ROOT, "series")
+        if RANK == 0
+            serial, _ = _build(RK222(), 0.02; comm=MPI.COMM_SELF)
+            step!(serial)
+            save_state(serial, "$(stem)_iteration1")
+        end
+        MPI.Barrier(COMM)
+        distributed, _ = _build(RK222(), 0.02)
+        restart!(distributed, stem)
+        @test _agree(distributed.iteration == 1)
+        add_checkpointer!(distributed, Checkpointer(stem; interval=2, overwrite=false))
+        step!(distributed)
+        serial, _ = _build(RK222(), 0.02; comm=MPI.COMM_SELF)
+        restart!(serial, stem)
+        reference = _serial_reference(RK222(), 0.02, 2)
+        @test _agree(serial.iteration == 2 && maximum(abs, grid_data!(only(serial.state)) .- reference) < 1e-13)
+        restart!(distributed, stem; iteration=1)
+        @test _agree(distributed.iteration == 1)
+        empty_series_failed = try
+            restart!(distributed, stem * "_missing")
+            false
+        catch
+            true
+        end
+        @test _agree(empty_series_failed && distributed.iteration == 1)
+    end
+
+    @testset "Scheduled MPI checkpoints replace the same rank files (rank=$RANK)" begin
+        dir = joinpath(CHK_ROOT, "rolling")
+        stem = joinpath(dir, "flow")
+        files = Set("flow_p$(rank).nc" for rank in 0:NP-1)
+        writer, _ = _build(RK222(), 0.02)
+        serial, _ = _build(RK222(), 0.02; comm=MPI.COMM_SELF)
+        add_checkpointer!(writer, Checkpointer(stem; interval=2))
+
+        for iteration in (2, 5)
+            run!(writer; stop_iteration=iteration, checkpoint_at_end=true, progress=false)
+            @test _agree(isdir(stem) && readdir(dir) == ["flow"] && Set(readdir(stem)) == files)
+            load_state!(serial, stem)
+            reference = _serial_reference(RK222(), 0.02, iteration)
+            @test _agree(serial.iteration == iteration && serial.sim_time == writer.sim_time)
+            @test _agree(maximum(abs, grid_data!(only(serial.state)) .- reference) < 1e-13)
+        end
+
+        resumed, _ = _build(RK222(), 0.02)
+        add_checkpointer!(resumed, Checkpointer(stem; interval=2))
+        iterations = Int[]
+        run!(resumed; pickup=true, stop_iteration=6, progress=false,
+             callbacks=[(1, s -> push!(iterations, s.iteration))])
+        @test _agree(iterations == [6])
+        @test _diff_against(only(resumed.state), _serial_reference(RK222(), 0.02, 6)) < 1e-13
+    end
+
     @testset "A failed write on one rank preserves every published slab (rank=$RANK)" begin
         solver, _ = _build(RK222(), 0.02)
         step!(solver)
@@ -223,6 +385,29 @@ try
         load_state!(solver, path)
         @test _agree((solver.sim_time, solver.iteration, solver.dt) == clock)
         @test _agree(parent(grid_data!(field)) == expected)
+    end
+
+    @testset "republished rank slabs coexist with ancillary NetCDF files (rank=$RANK)" begin
+        solver, _ = _build(RK222(), 0.02)
+        path = joinpath(CHK_ROOT, "kept")
+        save_state(solver, path)
+        auxiliary = joinpath(path, "diagnostics.nc")
+        alias = joinpath(path, "kept_p99.nc")
+        if RANK == 0
+            write(auxiliary, "unrelated measurements")
+            symlink("diagnostics.nc", alias)
+        end
+        MPI.Barrier(COMM)
+        step!(solver)
+        slab = save_state(solver, path)
+        expected = copy(parent(grid_data!(only(solver.state))))
+        clock = (solver.sim_time, solver.iteration)
+        step!(solver)
+        load_state!(solver, path)
+        @test _agree(isfile(slab) && length(Tarang.open_slab_source(path).files) == NP)
+        @test _agree(parent(grid_data!(only(solver.state))) == expected)
+        @test _agree((solver.sim_time, solver.iteration) == clock)
+        @test _agree(islink(alias) && read(alias, String) == "unrelated measurements")
     end
 
     @testset "rank-local checkpoint failure leaves all solver fields intact (rank=$RANK)" begin
@@ -563,6 +748,53 @@ try
         else
             @test NP == 2
         end
+    end
+
+    @testset "relative pickup paths use the root rank's directory" begin
+        cd(mkdir(joinpath(CHK_ROOT, "working_$RANK"))) do
+            local_writer, _ = _build(RK222(), 0.02; comm=MPI.COMM_SELF)
+            for _ in 1:(RANK + 1)
+                step!(local_writer)
+            end
+            save_state(local_writer, "rolling")
+            MPI.Barrier(COMM)
+            reader, _ = _build(RK222(), 0.02)
+            load_state!(reader, "rolling")
+            @test _agree(reader.iteration == 1)
+            reference = _serial_reference(RK222(), 0.02, 1)
+            @test _diff_against(reader.state[1], reference) < 1e-13
+            u = first(reader.state)
+            save_field(u, "combined", "first")
+            fill!(grid_data!(u), 7.0)
+            save_field(u, "combined", "second")
+            load_field!(u, "combined", "first")
+            @test _diff_against(u, reference) < 1e-13
+        end
+    end
+
+    @testset "one failed additive field replacement preserves every rank file" begin
+        solver, _ = _build(RK222(), 0.02)
+        u = first(solver.state)
+        stem = joinpath(CHK_ROOT, "field_write")
+        # A previously published serial field cannot be silently discarded
+        # when adding a different variable on more ranks.
+        if RANK == 0
+            Tarang.write_local_slab(stem * ".nc", "u", ones(4), [0], [4])
+        end
+        MPI.Barrier(COMM)
+        serial = read(stem * ".nc")
+        @test_throws Exception save_field(u, stem, "another")
+        @test read(stem * ".nc") == serial
+        file = save_field(u, stem, "u")
+        if RANK == 0
+            # An existing second dataset makes replacement fail on rank zero only.
+            Tarang._nc_put(file, "extra", [17.0])
+        end
+        MPI.Barrier(COMM)
+        original = read(file)
+        fill!(grid_data!(u), 8.0)
+        @test_throws Exception save_field(u, stem, "u")
+        @test read(file) == original
     end
 
     @testset "a real NetCDFFileHandler output directory reads back under MPI (rank=$RANK)" begin

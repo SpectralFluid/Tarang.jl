@@ -10,43 +10,11 @@ function Tarang._device_aware_mpi(::ROCGPU)
 end
 Tarang._verify_device_aware_mpi(arch::ROCGPU) = Tarang._device_aware_mpi(arch)
 
-const _LOCAL_FFT_PLANS = Dict{Tuple,Any}()
-function _local_fft_plan(arch, shape, T, dim; real_input=false)
-    ensure_device!(arch)
-    key = (_current_device_id(), shape, T, dim, real_input)
-    return get!(_transform_cache(_LOCAL_FFT_PLANS), key) do
-        plan_gpu_fft_dim(arch, shape, T, dim; real_input)
-    end
-end
-
-function Tarang.fft_in_dim!(data::ROCArray{T}, dim::Int, direction::Symbol, arch::ROCGPU;
-                            plan=nothing) where {T<:Complex}
-    isempty(data) && return data
-    p = _local_fft_plan(arch, size(data), T, dim)
-    scratch = only(get_gpu_dct_scratch(arch, size(data), T, 1; purpose=:transpose_fft))
-    if direction === :forward
-        gpu_fft_dim!(scratch, data, p)
-    elseif direction === :backward
-        gpu_ifft_dim!(scratch, data, p)
-    else
-        throw(ArgumentError("Unknown FFT direction $direction"))
-    end
-    return copyto!(data, scratch)
-end
 function Tarang.dct_in_dim!(data::ROCArray, dim::Int, direction::Symbol, arch::ROCGPU; grid_size=nothing)
     isnothing(grid_size) || grid_size == size(data, dim) || throw(DimensionMismatch(
         "A distributed DCT-I must span the complete local axis"))
     ensure_device!(arch)
     return gpu_dct1_along_dim!(data, data, dim, direction)
-end
-for (name, direction) in ((:local_fft_dim!, :forward), (:local_ifft_dim!, :backward))
-    @eval function Tarang.$name(data::ROCArray, dim::Int, dfft::Tarang.DistributedGPUFFT)
-        arch = Tarang.architecture(data)
-        Tarang._distributed_fft_device_id(AMDGPU.device_id(arch.device) - 1, dfft.config.device_id)
-        ensure_device!(arch)
-        result = complex.(data)
-        return Tarang.fft_in_dim!(result, dim, $(QuoteNode(direction)), arch)
-    end
 end
 
 # The full and half spectra have different Z pencils but the same transverse

@@ -43,6 +43,7 @@ Time-evolution problems where you integrate PDEs forward in time.
 | [Fluid Dynamics Examples](../examples/fluid_dynamics.md) | Navier-Stokes and turbulence examples | Intermediate | Shear flows, rotating convection, turbulence |
 | [Surface Dynamics](surface_dynamics.md) | SQG and boundary-coupled dynamics | Advanced | Fractional Laplacian, surface dynamics, SQG inversion |
 | [3D Taylor-Green Vortex](ivp_3d_turbulence.md) | 3D turbulence simulation | Advanced | 3D FFTs, energy spectra |
+| [Decaying and forced QG turbulence](qg_turbulence.md) | Two barotropic flows on Apple Metal | Intermediate | Potential vorticity, stochastic forcing, animated energy histories |
 | [Channel Flow](../notebooks/channel_flow.md) | Turbulent channel flow | Advanced | Wall-bounded, statistics |
 
 ### Boundary Value Problems (BVP)
@@ -203,10 +204,8 @@ end
 `MPI.Init()` defaults to `finalize_atexit=true`, so `MPI.Finalize()` runs on exit by itself —
 you do not need a cleanup step.
 
-!!! warning "`set!(field, ::Function)` is serial-only"
-    `set!(u, (x, y) -> …)` builds the *global* meshgrid, so under MPI it throws
-    `DimensionMismatch`. `local_grids(dist, bases...)` gives each rank its own slice and
-    works identically at `np = 1, 2, 4`, which is why the pattern above uses it.
+You can also initialize the field with `set!(u, (x, y) -> sin(x) * cos(y))`.
+Each rank evaluates the function over its local grid.
 
 ### Adding Analysis
 

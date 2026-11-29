@@ -120,7 +120,7 @@ function _diagonal_imex_Lmap_from_equations(solver::InitialValueSolver, scheme::
         for idx in _find_time_derivative_targets(M_expr, sfields, problem.variables)
             (idx isa Integer && 1 <= idx <= length(sfields)) || continue
             field = sfields[Int(idx)]
-            Lhat = _serial_diagonal_Lhat(L_expr, field)
+            Lhat = _serial_diagonal_Lhat(L_expr, field, problem.variables)
             Lhat === nothing &&
                 throw(ArgumentError(_diagonal_imex_nondiagonal_message(scheme, field, eq_data)))
             lmap[Int(idx)] = Lhat
@@ -134,10 +134,10 @@ Diagonal L̂ for one field, or `nothing` when the operator cannot be diagonalize
 A diagonal per-mode solve only exists on a purely Fourier basis, so a field
 carrying any non-Fourier (e.g. Chebyshev) direction is rejected outright.
 """
-function _serial_diagonal_Lhat(L_expr, field::ScalarField)
+function _serial_diagonal_Lhat(L_expr, field::ScalarField, variables)
     isempty(field.bases) && return nothing
     all(is_fourier_axis, field.bases) || return nothing
-    return _diagonal_Lhat_from_expr(L_expr, field)
+    return _diagonal_Lhat_from_expr(L_expr, field, variables)
 end
 
 """Error text for a non-diagonalizable implicit operator: names the scheme, the
@@ -553,7 +553,12 @@ damping + fractional-Laplacian / Laplacian powers) over the per-rank |k|² grid.
 Returns `nothing` if the operator contains a term that is not diagonal in a
 pure-Fourier basis (caller then leaves the field to the explicit fallback).
 """
-function _diagonal_Lhat_from_expr(L_expr, field::ScalarField)
+function _diagonal_Lhat_from_expr(L_expr, field::ScalarField, variables=nothing)
+    # A tau unknown in a product is a coupling, even when it has scalar storage.
+    if variables !== nothing && any(_is_tau_variable, variables) &&
+       any(_is_tau_variable, _detect_equation_variables(L_expr, variables))
+        return nothing
+    end
     cd = coeff_data!(field)
     cd === nothing && return nothing
     # L̂ is complex: Laplacian/fractional/damping terms are real (−k², k²^α, const),
@@ -586,19 +591,18 @@ function _accumulate_diagonal_L!(Lhat, k2, expr, sgn::Number, field::ScalarField
     elseif isa(expr, NegateOperator)
         return _accumulate_diagonal_L!(Lhat, k2, expr.operand, -sgn, field)
     elseif isa(expr, MultiplyOperator)
-        # The scalar coefficient may be a raw Number (inlined parameter) or a
-        # ConstantOperator (parsed numeric literal, e.g. `0.3*d(q,x)`).
-        cl = _as_diagonal_scalar(expr.left)
+        # Accept scalar literals, numeric parameters, and 0-D coefficient fields.
+        cl = _diagonal_coefficient(expr.left)
         if cl !== nothing
             return _accumulate_diagonal_L!(Lhat, k2, expr.right, sgn * cl, field)
         end
-        cr = _as_diagonal_scalar(expr.right)
+        cr = _diagonal_coefficient(expr.right)
         if cr !== nothing
             return _accumulate_diagonal_L!(Lhat, k2, expr.left, sgn * cr, field)
         end
         return false
     elseif isa(expr, DivideOperator)
-        denominator = _as_diagonal_scalar(expr.right)
+        denominator = _diagonal_coefficient(expr.right)
         denominator === nothing && return false
         (isfinite(denominator) && !iszero(denominator)) || throw(ArgumentError(
             "A diagonal implicit operator requires a finite, nonzero scalar denominator."))
@@ -609,6 +613,11 @@ function _accumulate_diagonal_L!(Lhat, k2, expr, sgn::Number, field::ScalarField
 end
 
 _as_diagonal_scalar(x) = x isa Number ? x : (x isa ConstantOperator ? x.value : nothing)
+
+# An empty-basis parameter has one spatially uniform value on any backend.
+# Restrict this to implicit multipliers, since a 0-D unknown in a gauge row is a variable.
+_diagonal_coefficient(x) = _as_diagonal_scalar(x)
+_diagonal_coefficient(x::ScalarField) = isempty(x.bases) ? _extract_scalar(x) : nothing
 
 # A workspace field has the name, distributor and bases of its original component.
 _diagonal_self(op::ScalarField, field::ScalarField) =
@@ -704,7 +713,7 @@ function _get_distributed_diagonal_Lhats!(state::TimestepperState, solver::Initi
         L_expr = get(eq_data, "L", nothing)
         for idx in targets
             (idx isa Integer && 1 <= idx <= length(sfields)) || continue
-            Lh = _diagonal_Lhat_from_expr(L_expr, sfields[idx])
+            Lh = _diagonal_Lhat_from_expr(L_expr, sfields[idx], problem.variables)
             if Lh === nothing
                 # A non-zero implicit linear operator that is NOT diagonal in a
                 # pure-Fourier basis cannot be applied per-mode. Refuse loudly:

@@ -91,6 +91,42 @@ lap_psi(x, y)     = -2.0 * sin(x) * cos(y)
 
 @testset "Streamfunction module" begin
 
+    @testset "Odd Fourier lengths and long wavelengths" begin
+        domain = PeriodicDomain(9, 11; L=(1e7, 1e7))
+        try
+            ψ = ScalarField(domain, "psi")
+            set!(ψ, (x, y) -> sinpi(2x/1e7) * cospi(2y/1e7))
+            recovered = streamfunction(perp_grad(ψ))
+            @test grid_data!(recovered) ≈ grid_data!(ψ) atol=1e-12
+            _, ky = Tarang.get_2d_wavenumber_grids(ψ)
+            @test vec(ky) ≈ (2π/1e7) .* [0:5; -5:-1]
+        finally
+            close(domain.dist)
+        end
+    end
+
+    @testset "Wall inversion on channels and a bounded box" begin
+        profile(z) = (1 - z^2)^2
+        for channel in (true, false)
+            domain = channel ? ChannelDomain(10, 11) : ChebyshevDomain(10, 11)
+            try
+                ψ = ScalarField(domain, "psi")
+                set!(ψ, (x, z) -> (channel ? 1 + cos(x) : profile(x)) * profile(channel ? z - 1 : z))
+                velocity = perp_grad(ψ)
+                for bc in (:periodic, :no_slip, :free_slip)
+                    recovered = streamfunction(velocity; boundary_condition=bc)
+                    # Both ψ and ∂nψ vanish at the walls. Dirichlet fixes the
+                    # constant; Neumann leaves a constant fixed by the integral.
+                    offset = bc === :free_slip ?
+                        evaluate(integrate(ψ, domain.dist.coordsys)) / Tarang.volume(domain) : 0
+                    @test grid_data!(recovered) ≈ grid_data!(ψ) .- offset atol=1e-10
+                end
+            finally
+                close(domain.dist)
+            end
+        end
+    end
+
     # =======================================================================
     # perp_grad: ∇⊥ψ = (-∂ψ/∂y, +∂ψ/∂x)
     # =======================================================================

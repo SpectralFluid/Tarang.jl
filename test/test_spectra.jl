@@ -203,3 +203,44 @@ end
         end
     end
 end
+
+@testset "Full scalar and vector spectra share physical keys and cutoffs" begin
+    v = VectorField(PeriodicDomain(16, 16), "v")
+    set!(v, ((x, y) -> cos(5x), (x, y) -> 0.0))
+    for spectrum in (energy_spectrum(v; radial_average=false),
+                     power_spectrum(v[1]; radial_average=false))
+        @test argmax(spectrum) == (5.0, 0.0)
+    end
+    for spectrum in (energy_spectrum(v; radial_average=false, max_wavenumber=2),
+                     power_spectrum(v[1]; radial_average=false, max_wavenumber=2))
+        @test all(k -> hypot(k...) <= 2, keys(spectrum))
+        @test haskey(spectrum, (0., 2.))
+    end
+end
+
+@testset "Compact spectrum geometry and independent results" begin
+    dom = PeriodicDomain(32, 24, 16)
+    try
+        field = ScalarField(dom, "mode")
+        set!(field, (x, y, z) -> cos(x + 2y - 3z))
+        coeff_data!(field)
+        axes, bases = Tarang.validate_fourier_bases_scalar(field)
+        info = Tarang.get_wavenumber_info_scalar(field, axes, bases)
+        @test size(info.k_magnitudes) == size(get_coeff_data(field))
+        @test Base.summarysize(info) < sizeof(get_coeff_data(field)) ÷ 4
+        @test info === Tarang.get_wavenumber_info_scalar(field, axes, bases)
+        @test info.k_magnitudes[2, 3, end-2] ≈ sqrt(14)
+        @test info.kz_grid[2, 3, end-2] == -3
+        @test calculate_k_magnitudes(info.kx_grid, info.ky_grid, info.kz_grid) ≈ info.k_magnitudes
+        binning = CustomBinning([0., 1., 2., 4., 8.])
+        first_result = power_spectrum(field; binning)
+        @test argmax(first_result.power) == 3
+        first_result.bin_counts .= 0
+        binning.bin_edges[3] = 3.9
+        second_result = power_spectrum(field; binning)
+        @test argmax(second_result.power) == 2
+        @test sum(second_result.bin_counts) > 0
+    finally
+        close(dom.dist)
+    end
+end

@@ -46,11 +46,37 @@ function Tarang._seed_device_rng!(arch::MetalGPU, seed::Integer)
 end
 
 _device_token(dev) = (:metal, dev.registryID)
+_device_ordinal(dev) = something(findfirst(==(dev), Metal.devices())) - 1
 _execution_queue() = Metal.global_queue(Metal.device())
 _current_device_id() = (_device_token(Metal.device()), _execution_queue())
 _dct_cache_device_id(arch::MetalGPU) = (_device_token(arch.device), Metal.global_queue(arch.device))
 Tarang._gpu_workspace_queue(arch::MetalGPU) = Metal.global_queue(arch.device)
 _transform_cache(cache::Dict) = Tarang._gpu_workspace_cache(cache)
+
+# Host transfers from private Metal memory otherwise allocate a shared buffer
+# on each copy. A checkpoint uses one serially reused buffer per element type.
+function _checkpoint_shared_buffer!(ws, data::Metal.MtlArray{T}) where T
+    shared = get(ws.transfer, T, nothing)
+    if shared === nothing || length(shared) < length(data)
+        Metal.device!(Metal.device(data))
+        shared = ws.transfer[T] = Metal.MtlVector{T,Metal.SharedStorage}(undef, (length(data),))
+    end
+    return shared::Metal.MtlVector{T,Metal.SharedStorage}
+end
+
+function Tarang._download_checkpoint!(ws, host::Array{T}, data::Metal.MtlArray{T}) where T
+    Metal.is_shared(data) && return copyto!(host, data)
+    shared = _checkpoint_shared_buffer!(ws, data)
+    copyto!(shared, 1, data, 1, length(data))
+    return copyto!(host, 1, shared, 1, length(data))
+end
+
+function Tarang._upload_checkpoint!(ws, data::Metal.MtlArray{T}, host::Array{T}) where T
+    Metal.is_shared(data) && return copyto!(data, host)
+    shared = _checkpoint_shared_buffer!(ws, data)
+    copyto!(shared, 1, host, 1, length(data))
+    return copyto!(data, 1, shared, 1, length(data))
+end
 
 include("gpu/architecture.jl")
 include("gpu/fft.jl")

@@ -49,8 +49,10 @@ function slab_overlap(src_start::AbstractVector{<:Integer}, src_count::AbstractV
     return (src_offset = src_offset, dst_offset = dst_offset, extent = extent)
 end
 
-const _SlabEntry = NamedTuple{(:file, :start, :count, :dim_lengths, :leading_indices),
-    Tuple{String, Vector{Int}, Vector{Int}, Vector{Int}, Vector{Int}}}
+const _SLAB_GENERATION_ATTRIBUTE = "tarang_slab_generation"
+
+const _SlabEntry = NamedTuple{(:file, :group, :start, :count, :dim_lengths, :leading_indices),
+    Tuple{String, String, Vector{Int}, Vector{Int}, Vector{Int}, Vector{Int}}}
 
 """
 A set of NetCDF files holding slabs of one or more global arrays.
@@ -71,10 +73,31 @@ struct SlabSource
     global_shape::Dict{String, Vector{Int}}
 end
 
+function _rank_slab_file(dir, name, prefix)
+    startswith(name, prefix) && endswith(name, ".nc") || return nothing
+    suffix = chop(name; head=length(prefix), tail=3)
+    rank = tryparse(Int, suffix)
+    rank !== nothing && rank >= 0 && string(rank) == suffix || return nothing
+    path = joinpath(dir, name)
+    isfile(path) && !islink(path) || return nothing
+    return rank
+end
+
+function _directory_slab_files(dir, stem)
+    names = filter(name -> endswith(name, ".nc") && isfile(joinpath(dir, name)), readdir(dir))
+    # A published generation may retain unrelated files and links. The logical
+    # stem also identifies its slabs in the temporary "previous" directory.
+    prefix = last(splitpath(abspath(stem))) * "_p"
+    ranked = filter(name -> _rank_slab_file(dir, name, prefix) !== nothing, names)
+    # Legacy slab collections can have arbitrary names.
+    return joinpath.(dir, isempty(ranked) ? names : ranked)
+end
+
 """Resolve `path` to the NetCDF files holding a checkpoint.
 
-Accepts a file, a file without its `.nc` suffix, or a directory of `*.nc` slabs
-(with or without the suffix on the directory name)."""
+Accepts a file, a file without its `.nc` suffix, or a directory of slabs.
+A directory containing regular `<stem>_p<rank>.nc` files uses those slabs.
+Legacy directories with other names use all their NetCDF files."""
 function _slab_files(path::AbstractString)
     stem = endswith(path, ".nc") ? chop(path; tail=3) : String(path)
     dir = isdir(path) ? String(path) : (isdir(stem) ? stem : nothing)
@@ -90,8 +113,7 @@ function _slab_files(path::AbstractString)
         file = isfile(retired * ".nc") ? retired * ".nc" : nothing
     end
 
-    dir_files = dir === nothing ? String[] :
-                sort(filter(f -> endswith(f, ".nc"), readdir(dir; join = true)))
+    dir_files = dir === nothing ? String[] : _directory_slab_files(dir, stem)
 
     if dir !== nothing && file !== nothing
         # Both a slab directory and a single-file checkpoint exist for this
@@ -151,7 +173,8 @@ end
 """
     open_slab_source(path) -> SlabSource
 
-Scan `path` and index every slab-carrying variable it holds.
+Scan `path` and index every slab-carrying variable it holds. All slabs must
+share a generation tag if any slab has one. Untagged legacy sets remain readable.
 """
 function open_slab_source(path::AbstractString)
     files = _slab_files(path)
@@ -164,8 +187,15 @@ function open_slab_source(path::AbstractString)
     gshape_file = Dict{String, String}()
     records = Dict{String, Tuple{Vector{Int}, Bool, Union{Nothing, Int}}}()
 
-    for file in files
+    generation = nothing
+    for (i, file) in enumerate(files)
         info = netcdf_file_info(file)
+        tag = get(info.gatts, _SLAB_GENERATION_ATTRIBUTE, nothing)
+        if i == 1
+            generation = tag
+        elseif !isequal(tag, generation)
+            error("open_slab_source: '$file' and '$(first(files))' have different slab generations.")
+        end
         for v in info.vars
             atts = v.atts
             (haskey(atts, "start") && haskey(atts, "count") && haskey(atts, "global_shape")) || continue
@@ -210,7 +240,7 @@ function open_slab_source(path::AbstractString)
             end
 
             push!(get!(() -> _SlabEntry[], entries, name),
-                  (file = file, start = st, count = ct,
+                  (file = file, group = v.group, start = st, count = ct,
                    dim_lengths = dim_lengths, leading_indices = leading_indices))
             gshape[name] = gs
             gshape_file[name] = file
@@ -243,8 +273,8 @@ Fill `dest` with the region of `var` starting at 0-based global `dst_start`,
 reading only the hyperslabs that intersect it.
 
 Errors unless the pieces tile `dest` exactly — each element written by exactly
-one slab. A boolean coverage mask (not a running element count) is what
-enforces this: two slabs that overlap each other inflate a running count by
+one slab. A single piece spanning the requested region can be read directly.
+For a composite region, a boolean coverage mask enforces exact tiling: two slabs that overlap each other inflate a running count by
 their overlap, and when that inflation happens to equal a genuine gap
 elsewhere, a count-based check passes while part of `dest` is silently left
 unwritten. The mask catches both failure modes separately: any element never
@@ -271,13 +301,34 @@ function read_local_slab!(dest::AbstractArray, src::SlabSource, var::AbstractStr
         "Variables found: $(sort(collect(keys(src.entries)))).")
 
     dst_count = collect(Int, size(dest))
-    coverage_mask = falses(size(dest))
     # `read_netcdf_variable` dispatches on `var_name::String`; `var` may be any
     # `AbstractString` (e.g. a `SubString`), which would otherwise `MethodError` below.
     varname = String(var)
+    overlaps = map(e -> slab_overlap(e.start, e.count, dst_start, dst_count), entries)
+    if dest isa Array{<:Union{Float32,Float64}} && count(!isnothing, overlaps) == 1
+        index = findfirst(!isnothing, overlaps)
+        e, ov = entries[index], overlaps[index]
+        if ov.extent == dst_count
+            start, counts = _slab_read_indices(e, ov, varname)
+            direct = with_netcdf_file(e.file, NetCDF.NC_NOWRITE) do ncid
+                gid, id = group_var_id(ncid, e.group, varname)
+                nc_type, shape = _group_var_type_and_shape(gid, id)
+                # Narrowing in NetCDF can raise NC_ERANGE where Julia's
+                # conversion produces Inf. Use one conversion rule for all layouts.
+                T = NetCDF.nctype2jltype[nc_type]
+                (T === eltype(dest) || (T === Float32 && eltype(dest) === Float64)) || return false
+                _validate_vara_indices(start, counts, shape, varname)
+                foldl(Base.checked_mul, counts; init=1) == length(dest) ||
+                    throw(DimensionMismatch("Slab size differs from destination for '$varname'"))
+                _group_get_vara!(gid, id, Csize_t.(reverse(start .- 1)), Csize_t.(reverse(counts)), dest)
+                return true
+            end
+            direct && return dest
+        end
+    end
 
-    for e in entries
-        ov = slab_overlap(e.start, e.count, dst_start, dst_count)
+    coverage_mask = falses(size(dest))
+    for (e, ov) in zip(entries, overlaps)
         ov === nothing && continue
         dst_ranges = ntuple(d -> (ov.dst_offset[d] + 1):(ov.dst_offset[d] + ov.extent[d]),
                             length(dst_count))

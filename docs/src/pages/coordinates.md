@@ -230,10 +230,8 @@ x, y, z = local_grids(dist, xbasis, ybasis, zbasis)
 get_grid_data(v) .= sin.(x) .* cos.(y') .* sin.(reshape(z, 1, 1, :))
 ```
 
-This is the distributed-safe way to initialize a field, because each rank writes only its
-own slab. `set!(field, ::Function)` builds the *global* meshgrid and so is serial-only —
-under MPI it throws a `DimensionMismatch`. (`set!(field, ::Number)` and `fill_random!` are
-fine distributed.)
+Each rank writes its own slab. The equivalent function form is
+`set!(v, (x, y, z) -> sin(x) * cos(y) * sin(z))`.
 
 ## Best Practices
 

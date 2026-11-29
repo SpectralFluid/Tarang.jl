@@ -14,6 +14,7 @@ using Test
 using Tarang
 using MPI
 include("stochastic_forcing_layout_cases.jl")
+include("gpu_distributed_fft_cases.jl")
 
 # Initialize MPI if not already initialized
 if !MPI.Initialized()
@@ -396,6 +397,8 @@ if _HAS_CUDA
         @test cuda_aware
 
         if cuda_aware
+            check_distributed_fft_precision(gpu_arch, comm, (Float32, Float64); device_id=gpu_id)
+            check_gpu_halo_buffers(gpu_arch, comm)
             nprocs > 1 && check_distributed_forcing_slabs(gpu_arch, comm)
             @testset "GPU Construction" begin
                 coords = CartesianCoordinates("x", "y")

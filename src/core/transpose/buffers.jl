@@ -52,15 +52,11 @@ function allocate_transpose_buffers!(tf::TransposableField{F,T,N}) where {F,T,N}
     send_buf_2 = zeros(arch, T, max_size)
     recv_buf_2 = zeros(arch, T, max_size)
 
-    # CPU staging buffers for non-CUDA-aware MPI
-    send_staging = is_gpu(arch) ? zeros(T, max_size) : nothing
-    recv_staging = is_gpu(arch) ? zeros(T, max_size) : nothing
-
     # Update buffers struct
     tf.buffers = TransposeBuffers{T,N}(
         x_data, y_data, z_data,
         send_buf_1, recv_buf_1, send_buf_2, recv_buf_2,
-        send_staging, recv_staging,
+        nothing, nothing,  # GPU-aware MPI transfers the device buffers directly
         tf.buffers.active_layout,
         tf.buffers.active_buffer,
         tf.buffers.staging_locked,

@@ -69,9 +69,13 @@ function validate_problem(problem::Problem)
     # Check for required boundary conditions in boundary value problems
     # Note: BCs can be embedded in equations via field(coord=value) syntax
     if isa(problem, LinearBoundaryValueProblem) || isa(problem, NonlinearBoundaryValueProblem)
-        # For BVPs, we either need explicit BCs or equations > variables (implicit BCs)
+        # Inline wall and gauge equations can complete a square tau system.
         has_explicit_bcs = length(problem.boundary_conditions) > 0 || length(problem.bc_manager.conditions) > 0
-        has_implicit_bcs = length(problem.equations) > length(problem.variables)
+        has_implicit_bcs = length(problem.equations) > length(problem.variables) ||
+            (!has_explicit_bcs && any(problem.equations) do equation
+                lhs, _ = split_equation(equation)
+                parse_expression(strip(lhs), problem.namespace) isa Union{Interpolate, Integrate}
+            end)
         if !has_explicit_bcs && !has_implicit_bcs
             push!(errors, "Boundary value problem requires boundary conditions")
         end

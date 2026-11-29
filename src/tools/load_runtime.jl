@@ -15,5 +15,8 @@ include("netcdf_slab_io.jl")
 # `core/` — see field_netcdf_io.jl's header and test/test_layering.jl.
 include("field_netcdf_io.jl")
 include("stochastic_checkpoint.jl")
+include("timestepper_checkpoint.jl")
 include("solver_checkpoint.jl")
+include("checkpoint_restart.jl")
 include("temporal_filters.jl")
+include("filter_checkpoint.jl")

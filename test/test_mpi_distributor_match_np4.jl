@@ -56,6 +56,41 @@ ok_global = MPI.Allreduce(ok_local ? 1 : 0, MPI.MIN, comm) == 1
     @test ok_global
 end
 
+@testset "Halo neighbors and communication buffers on the Cartesian mesh" begin
+    topo = dist.mpi_topology
+    for dim in 1:2, periodic in (true, false)
+        here = topo.coords_local[dim]
+        function neighbor(offset)
+            coord = here + offset
+            if periodic
+                coord = mod1(coord, topo.dims[dim])
+            elseif !(1 <= coord <= topo.dims[dim])
+                return -1
+            end
+            return topo.ranks[Base.setindex(topo.coords_local, coord, dim)...]
+        end
+        expected = (neighbor(-1), neighbor(1))
+        @test Tarang.get_neighbor_ranks(dist, dim; periodic) == expected
+        for async in (false, true)
+            left, right = [-1], [-1]
+            if async
+                reqs = Tarang.async_neighbor_exchange!([rank], [rank], left, right, dim, dist; periodic)
+                Tarang.wait_neighbor_exchange!(reqs, dist)
+            else
+                Tarang.neighbor_exchange!([rank], [rank], left, right, dim, dist; periodic)
+            end
+            @test (only(left), only(right)) == expected
+        end
+    end
+    cold = Tarang.get_communication_buffers(dist, (4, 4), 1)
+    @test size(cold.send_left) == (4, 4)
+    Tarang.preallocate_communication_buffers!(dist, [(4, 4), (3, 2)])
+    @test Tarang.get_communication_buffers(dist, (4, 4), 1) === cold
+    @test size(Tarang.get_communication_buffers(dist, (3, 2), 2).recv_right) == (3, 2)
+    Tarang.clear_communication_buffers!(dist)
+    @test Tarang.get_communication_buffers(dist, (4, 4), 1).recv_left !== cold.recv_left
+end
+
 # Coefficient storage uses PencilFFT's output pencil, whose orientation and
 # first-RealFourier RFFT extent differ from the grid pencil above.  The public
 # shape helper must report that authoritative local geometry.

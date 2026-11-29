@@ -263,16 +263,19 @@ set!(T, (x, y, z) -> exp(-x^2 - y^2 - z^2)) # 3D
 ```
 """
 function set!(field::ScalarField, f::Function)
-    ensure_layout!(field, :g)
-    domain = field.domain
-    if domain === nothing
-        domain = Domain(field.dist, field.bases)
+    grid = get_local_data(grid_data!(field))
+    if isempty(field.bases)
+        fill!(grid, field.dtype(f()))
+        return field
     end
-    meshgrid = create_meshgrid(domain; on_device=false)
-    # Extract arrays in basis order (meshgrid is a Dict{String, Array})
-    grids = Tuple(meshgrid[b.meta.element_label] for b in domain.bases)
+    coordinates = local_grids(field.dist, field.bases...; scales=field.scales, move_to_arch=false)
+    grids = ntuple(length(coordinates)) do axis
+        reshape(coordinates[axis], ntuple(i -> i == axis ? length(coordinates[axis]) : 1, length(coordinates)))
+    end
+    # User initializers can contain ordinary host Julia code. Upload their
+    # completed local slab once, including on devices without Float64 arithmetic.
     data = field.dtype.(f.(grids...))
-    get_grid_data(field) .= to_architecture(field.dist.architecture, data)
+    copyto!(grid, data)
     return field
 end
 

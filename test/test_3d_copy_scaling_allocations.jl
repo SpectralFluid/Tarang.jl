@@ -69,6 +69,7 @@ end
     _copy_scaling_repeat!(small); _copy_scaling_repeat!(large)
     small_bytes = @allocated _copy_scaling_repeat!(small)
     large_bytes = @allocated _copy_scaling_repeat!(large)
+    @test small_bytes <= 1024 # 90 dense slab updates reuse their index ranges
     @test large_bytes <= small_bytes + 1024
 end
 

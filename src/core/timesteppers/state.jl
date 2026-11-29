@@ -64,7 +64,7 @@ mutable struct TimestepperState{TS<:TimeStepper, V<:Vector{<:ScalarField}, W<:Ve
     forcing_generated::Bool  # Flag to track if forcing was generated this timestep
 
     function TimestepperState(timestepper::TS, dt::Float64, initial_state::V;
-                              forcing=nothing,
+                              forcing=nothing, owned_history=nothing,
                               workspace_sets::Int=_workspace_count(timestepper)) where {TS<:TimeStepper, V<:Vector{<:ScalarField}}
         workspace_sets >= 0 || throw(ArgumentError("workspace_sets must be nonnegative"))
         dt_history = [dt]
@@ -83,11 +83,8 @@ mutable struct TimestepperState{TS<:TimeStepper, V<:Vector{<:ScalarField}, W<:Ve
         end
 
         # History owns its numerical buffers independently of scratch fields.
-        initial_history = copy_state(initial_state)
-        history = Vector{typeof(initial_history)}(undef, 1)
-        history[1] = initial_history
-
-        new{TS, typeof(initial_history), typeof(workspace_fields)}(
+        history = isnothing(owned_history) ? [copy_state(initial_state)] : owned_history
+        new{TS, eltype(history), typeof(workspace_fields)}(
             timestepper, dt, history, dt_history, 0, timestepper_data,
             workspace_fields, !isempty(workspace_fields), forcing, 1, false)
     end

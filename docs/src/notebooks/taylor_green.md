@@ -117,7 +117,7 @@ return.)
 ## Initial Conditions
 
 `local_grids` returns each rank's slice of the grid, so this works serially and distributed.
-(`set!(field, ::Function)` builds a global mesh and is serial-only — do not use it here.)
+The same initial condition can be set with `set!(ζ, (x, y) -> -2cos(x) * cos(y))`.
 
 ```julia
 x, y = local_grids(dist, xbasis, ybasis)

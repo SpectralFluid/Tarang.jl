@@ -200,9 +200,66 @@ function sync_state_to_problem!(problem::Problem, state::Vector{<:ScalarField})
     return nothing
 end
 
+# The solver schedules checkpoints. The output layer implements their format.
+function _write_checkpoint! end
+function load_state! end
+function restart! end
+
+"""Return the common stem for all generations of a checkpoint series."""
+function _checkpoint_series_stem(path::AbstractString)
+    isempty(path) && throw(ArgumentError("A checkpoint series needs a file prefix"))
+    prefix = joinpath(splitpath(path)...)
+    stem = endswith(prefix, ".nc") ? chop(prefix; tail=3) : prefix
+    basename(stem) in ("", ".", "..") &&
+        throw(ArgumentError("A checkpoint series needs a file prefix, got $(repr(path))"))
+    return stem
+end
+
+_checkpoint_generation_path(path::AbstractString, iteration::Integer) =
+    string(_checkpoint_series_stem(path), "_iteration", iteration)
+
+"""
+    Checkpointer(path; interval=1, overwrite=true)
+
+Write a restart checkpoint every `interval` completed solver iterations after
+registration with `add_checkpointer!`. By default, each save replaces the
+previous checkpoint at the same path. A single rank writes `<path>.nc`, and
+multiple MPI ranks write a directory at `<path>` with one file per rank.
+An optional `.nc` suffix on `path` is stripped. Set `overwrite=false` to
+retain separate checkpoints named `<path>_iteration<N>`.
+
+```julia
+writer = Checkpointer("checkpoints/flow"; interval=100)
+add_checkpointer!(solver, writer)
+```
+"""
+struct Checkpointer
+    path::String
+    interval::Int
+    overwrite::Bool
+
+    function Checkpointer(path::AbstractString; interval::Integer=1, overwrite::Bool=true)
+        interval > 0 || throw(ArgumentError("Checkpoint interval must be positive"))
+        _checkpoint_series_stem(path)
+        return new(String(path), Int(interval), overwrite)
+    end
+end
+
 # LazyRHSPlan is defined later in lazy_rhs.jl (included after this file), so the
 # solver field below names the `AbstractRHSPlan` contract from module_contracts.jl
 # rather than the concrete type.
+
+# Saves and restores share one transform field and transfer buffers sized for
+# the active element types and dimensions. The lock protects concurrent I/O.
+mutable struct CheckpointWorkspace
+    lock::ReentrantLock
+    field::Union{Nothing,ScalarField}
+    host::Dict{Tuple{DataType,Int},Array}
+    transfer::Dict{DataType,AbstractVector}
+    history_bytes::Vector{UInt8}
+end
+CheckpointWorkspace() = CheckpointWorkspace(ReentrantLock(), nothing,
+    Dict{Tuple{DataType,Int},Array}(), Dict{DataType,AbstractVector}(), UInt8[])
 
 mutable struct InitialValueSolver <: Solver
     base::SolverBaseData
@@ -245,6 +302,8 @@ mutable struct InitialValueSolver <: Solver
     # read this instead of re-deriving architecture/distribution/assembly state,
     # so every consumer necessarily agrees. See execution_plan.jl.
     execution_plan::ExecutionPlan
+    checkpointers::Vector{Checkpointer}
+    checkpoint_workspace::CheckpointWorkspace
 end
 
 """
@@ -282,6 +341,27 @@ end
 
 @inline _strict_rhs_required(solver::InitialValueSolver) =
     solver.rhs_fallback_policy === :strict || REQUIRE_LAZY_RHS[]
+
+"""
+    add_checkpointer!(solver, writer::Checkpointer) -> Checkpointer
+
+Register an iteration-based checkpoint writer for both `step!` and `run!`.
+Under MPI, register the same writers in the same order on every solver rank.
+Registration leaves the filesystem untouched until a scheduled step completes.
+"""
+function add_checkpointer!(solver::InitialValueSolver, writer::Checkpointer)
+    series = abspath(_checkpoint_series_stem(writer.path))
+    for existing in solver.checkpointers
+        abspath(_checkpoint_series_stem(existing.path)) == series || continue
+        existing.interval == writer.interval || throw(ArgumentError(
+            "Checkpoint series '$series' already has interval $(existing.interval)"))
+        existing.overwrite == writer.overwrite || throw(ArgumentError(
+            "Checkpoint series '$series' already has overwrite=$(existing.overwrite)"))
+        return existing
+    end
+    push!(solver.checkpointers, writer)
+    return writer
+end
 
 function attach_evaluator!(solver::InitialValueSolver)
     if solver.base.evaluator === nothing
@@ -509,7 +589,7 @@ function _build_initial_value_solver(problem::InitialValueProblem, timestepper;
     solver = InitialValueSolver(base, problem, timestepper, 0.0, 0, Inf, Inf, typemax(Int),
                                 state, h, nothing, nothing, time(),
                                 perf_stats, rhs_fallback_policy, nothing,
-                                provisional_plan)
+                                provisional_plan, Checkpointer[], CheckpointWorkspace())
     attach_evaluator!(solver)
 
     if has_time_dependent_bcs(problem.bc_manager)

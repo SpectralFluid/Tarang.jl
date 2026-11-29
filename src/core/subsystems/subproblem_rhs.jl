@@ -48,9 +48,9 @@ Currently supports:
 _evaluate_alg_F(::Nothing, ::Subproblem; warn_unsupported::Bool=true) = ComplexF64(0)
 _evaluate_alg_F(::ZeroOperator, ::Subproblem; warn_unsupported::Bool=true) = ComplexF64(0)
 _evaluate_alg_F(c::ConstantOperator, sp::Subproblem; warn_unsupported::Bool=true) =
-    _bc_constant_projection(Float64(c.value), sp)
+    _bc_constant_projection(c.value, sp)
 _evaluate_alg_F(x::Number, sp::Subproblem; warn_unsupported::Bool=true) =
-    _bc_constant_projection(Float64(x), sp)
+    _bc_constant_projection(x, sp)
 _evaluate_alg_F(a::ArrayOperator, sp::Subproblem; warn_unsupported::Bool=true) =
     _bc_array_projection(a.value, sp)
 function _evaluate_alg_F(expr, sp::Subproblem; warn_unsupported::Bool=true)
@@ -60,7 +60,7 @@ function _evaluate_alg_F(expr, sp::Subproblem; warn_unsupported::Bool=true)
     # solve reported success. `_is_const_or_param` / `_extract_scalar` already fold exactly these
     # node types for the L/M matrices; use them here too.
     if _is_const_or_param(expr)
-        return _bc_constant_projection(Float64(_extract_scalar(expr)), sp)
+        return _bc_constant_projection(_extract_scalar(expr), sp)
     end
     # Anything else genuinely is not supported as a BC right-hand side. Enforcing it as zero is a
     # silently wrong answer, which is worse than a slow or absent one — say so.
@@ -92,13 +92,13 @@ non-DC Fourier modes project to zero.
 For problems without any Fourier axis (e.g. a pure-coupled BVP), the
 DC-mode value is `v` itself — no scaling applied.
 """
-function _bc_constant_projection(v::Float64, sp::Subproblem)
+function _bc_constant_projection(v::Number, sp::Subproblem)
     v == 0 && return ComplexF64(0)
     return _bc_constant_projection(v, _bc_fourier_axis_sizes(sp),
                                     _subproblem_fourier_group_indices(sp))
 end
 
-function _bc_constant_projection(v::Float64, sizes::Tuple, fourier_idx::Tuple)
+function _bc_constant_projection(v::Number, sizes::Tuple, fourier_idx::Tuple)
     # Every separable (Fourier) axis of this subproblem must be at its DC
     # mode (global index 1) for a constant to have any contribution.
     for k in fourier_idx
@@ -519,6 +519,8 @@ function gather_alg_F!(dest::_SubproblemVector, sp::Subproblem)
     # it killed every GPU coupled subproblem step at the pre-stage ALG_F gather.
     raw = _subproblem_cached_vector!(sp, :gather_alg_F_raw, I_raw; like=dest)
     copyto!(raw, raw_cpu)
+    bulk_rhs = sp.runtime.bulk_constraint_rhs
+    bulk_rhs === nothing || (raw .+= bulk_rhs)
 
     compress_equation_space!(dest, sp, raw)
     # Record WHICH vector now holds the gathered ALG_F, so static-BC steppers
@@ -526,6 +528,40 @@ function gather_alg_F!(dest::_SubproblemVector, sp::Subproblem)
     # comment in SubproblemRuntimeCache).
     sp.runtime.alg_F_gathered_into = dest
     return dest
+end
+
+# Prepare spatially varying constraint RHS fields once on all ranks before
+# the per-mode loops. The solve-pencil transpose, including ranks with no
+# local modes, must execute in the same order across the communicator.
+function _prepare_bulk_constraint_rhs!(state, solver, subproblems, state_fields)
+    equations = get!(state.timestepper_data, :bulk_constraint_equations) do
+        full_size = maximum(_coeff_space_dofs, state_fields)
+        findall(solver.problem.equation_data) do eq
+            expr = eq.forcing_expr === nothing ? eq.forcing : eq.forcing_expr
+            _is_zero_m_term(eq.mass) && eq.equation_size >= full_size &&
+                !_is_zero_F_expr(expr) && !_is_const_or_param(expr)
+        end
+    end::Vector{Int}
+    isempty(equations) && return
+    fields, targets = _bulk_forcing_fields(solver.problem, state_fields, equations, "F_expr")
+    dist = first(state_fields).dist
+    stash = to_solve_layout!(fields, dist)
+    try
+        for sp in subproblems
+            sp.M_min === nothing && continue
+            n = _subproblem_raw_eqn_size(sp)
+            raw = sp.runtime.bulk_constraint_rhs
+            if raw === nothing || length(raw) != n
+                raw = sp.runtime.bulk_constraint_rhs = zeros(dist.architecture,
+                    _subproblem_eltype(dist.architecture), n)
+            end
+            _gather_eqn_F_raw!(raw, sp, fields, fields, _subproblem_eqn_sizes(sp), targets)
+        end
+    finally
+        for (field, fft_pencil) in stash
+            set_coeff_data!(field, fft_pencil)
+        end
+    end
 end
 
 function _gather_alg_F_raw!(raw::Vector{<:Complex}, sp::Subproblem,
@@ -550,9 +586,11 @@ function _write_alg_F_block!(raw::Vector{<:Complex}, F_expr, sp::Subproblem,
     # but unsupported-expression warnings apply only to actual boundary rows.
     coeff = _evaluate_alg_F(F_expr, sp; warn_unsupported=!bulk)::ComplexF64
     if coeff != 0
-        # A vector boundary equation repeats the same prescribed scalar over
-        # its component rows, matching kron(I_ncomp, row) in its LHS matrix.
-        @inbounds for r in 1:size
+        # A bulk constant occupies the constant polynomial mode of each
+        # component. Boundary traces have a single row per component.
+        basis = bulk ? _subproblem_cheb_basis_from_sp(sp) : nothing
+        stride = basis === nothing ? 1 : basis.meta.size
+        @inbounds for r in 1:stride:size
             raw[offset + r] = coeff
         end
     end

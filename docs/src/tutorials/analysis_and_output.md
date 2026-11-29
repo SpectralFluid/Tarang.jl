@@ -118,7 +118,7 @@ keywords are `sim_dt` (simulation time), `iter` (iterations) and `wall_dt`
 ```julia
 h1 = add_file_handler("output/snaps_simdt", solver; sim_dt=0.002)  # every 0.002 sim-time
 h2 = add_file_handler("output/timeseries",  solver; iter=5)        # every 5 iterations
-h3 = add_file_handler("output/restarts",    solver; wall_dt=60.0)  # every 60 wall seconds
+h3 = add_file_handler("output/wall_snaps",  solver; wall_dt=60.0)  # every 60 wall seconds
 ```
 
 If you drive the loop yourself instead of using `run!`, call `process!` each step and
@@ -365,21 +365,35 @@ data = Array(get_grid_data(T))    # dense (16, 16) Matrix{Float64}, ready to plo
 
 ## Checkpointing
 
-Tarang has a built-in checkpoint type: `save_state` writes every field in
-`solver.state` plus the simulation clock (`sim_time`, `iteration`, `dt`) to
-NetCDF via the slab layer, and `load_state!` restores them — on CPU, at any rank
-count. On GPU, single-device staging is covered but **GPU + MPI checkpointing is
-untested**: it takes a different geometry branch that no test executes. See
-[Checkpoint and restart](../api/io.md#Checkpoint-and-restart) for the full API,
-including what GPU support does and does not cover and which schemes warn on
-restart.
+Register a periodic checkpoint writer on the solver. Here Tarang writes every
+100 iterations and once more at the final iteration.
 
 ```julia
-save_state(solver, "checkpoints/run1")
-# … later, or in a new process, with the same problem/solver built …
-load_state!(solver, "checkpoints/run1")
-run!(solver; stop_iteration=solver.iteration + 20, cfl=cfl, progress=false)
+add_checkpointer!(solver, Checkpointer("checkpoints/run1"; interval=100))
+run!(solver; stop_iteration=250, checkpoint_at_end=true)
 ```
+
+On a single CPU process or a single GPU, the writer saves iteration 100
+to `checkpoints/run1.nc`, then replaces that file at iterations 200 and 250.
+With multiple MPI ranks, each save replaces the rank files in the same
+`checkpoints/run1/` directory. Keep those files together for pickup.
+To retain earlier iterations as separate checkpoints, pass `overwrite=false`
+to `Checkpointer`.
+
+In a new process, reconstruct the same problem and solver. Registering the same
+prefix lets `pickup=true` find iteration 250 and continue from step 251.
+Open diagnostic handlers with `mode="append"` to retain existing records.
+If diagnostics extend beyond the checkpoint, Tarang resumes writing after
+the last committed iteration and simulation time.
+
+```julia
+add_checkpointer!(solver, Checkpointer("checkpoints/run1"; interval=100))
+run!(solver; pickup=true, stop_iteration=500)
+```
+
+For a one-off save use `save_state(solver, path)`; restore it with
+`load_state!(solver, path)`. See [Checkpoint and restart](../api/io.md#Checkpoint-and-restart)
+for supported solver state, MPI layouts, and the runnable two-process example.
 
 `load_state!` writes into `solver.state` (the integrator's live fields), **not**
 the problem-variable handles — that is required, not optional:

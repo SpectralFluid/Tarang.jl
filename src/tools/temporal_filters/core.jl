@@ -14,6 +14,9 @@ Abstract base type for temporal filters used in Lagrangian averaging.
 """
 abstract type TemporalFilter end
 
+_filter_input(buffer, data) = _logical_local_grid(data)
+_filter_input(buffer::PencilArrays.PencilArray, data::PencilArrays.PencilArray) = data
+
 # ============================================================================
 # First-order Exponential Mean Filter
 # ============================================================================
@@ -122,6 +125,7 @@ Integrates the ODE: dh̄/dt = α(h - h̄) using forward Euler.
 - Uses broadcasting for GPU compatibility
 """
 function update!(filter::ExponentialMean{T, N, A}, h::AbstractArray{T, N}, dt::Real) where {T, N, A}
+    h = _filter_input(filter.h̄, h)
     # Pre-compute factor for efficiency
     α = filter.α
     αdt = α * T(dt)
@@ -153,6 +157,7 @@ Update using second-order Runge-Kutta (midpoint method) for improved accuracy.
 Uses broadcasting for GPU compatibility.
 """
 function update!(filter::ExponentialMean{T, N, A}, h::AbstractArray{T, N}, dt::Real, ::Val{:RK2}) where {T, N, A}
+    h = _filter_input(filter.h̄, h)
     α = filter.α
     dt_T = T(dt)
     dt_half = dt_T / 2
@@ -353,6 +358,7 @@ using forward Euler.
 - Uses broadcasting for GPU compatibility
 """
 function update!(filter::ButterworthFilter{T, N, Arr}, h::AbstractArray{T, N}, dt::Real) where {T, N, Arr}
+    h = _filter_input(filter.h̄, h)
     α = filter.α
     A = filter.A
     dt_T = T(dt)
@@ -396,6 +402,7 @@ Note: RK2 on the coupled Butterworth system requires one temporary allocation
 for the h̃_mid value, as both h̃ and h̄ finals depend on both midpoint values.
 """
 function update!(filter::ButterworthFilter{T, N, Arr}, h::AbstractArray{T, N}, dt::Real, ::Val{:RK2}) where {T, N, Arr}
+    h = _filter_input(filter.h̄, h)
     α = filter.α
     A = filter.A
     dt_T = T(dt)

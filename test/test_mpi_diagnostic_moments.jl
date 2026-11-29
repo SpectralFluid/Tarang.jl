@@ -47,6 +47,18 @@ function audit_comm(comm)
         @test actual ≈ reference
     end
 
+    for T in (Float32, Float64)
+        offset = T === Float32 ? T(1e7) : T(1e15)
+        deviations = [0, 1, rank, 2rank]
+        data = offset .+ T.(deviations)
+        all_deviations = vcat(([0, 1, r, 2r] for r in 0:np-1)...)
+        mean_deviation = sum(all_deviations) / length(all_deviations)
+        expected = sum(x -> abs2(x - mean_deviation), all_deviations) / (length(all_deviations)-1)
+        actual = counted(() -> Tarang._global_var_val(data, field), np > 1 ? 1 : 0)
+        @test actual isa T
+        @test actual ≈ T(expected)
+    end
+
     # A view must retain its logical subset; parent(view) is not a local slab.
     data = [10000.0, members[rank+1] + 1.0, members[rank+1] + 2.0, -20000.0]
     v = @view data[2:3]

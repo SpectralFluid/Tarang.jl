@@ -25,9 +25,14 @@ real-valued, so the round trip is lossless.
 
 """Global shape, local shape, and 0-based local start of `field`'s grid data.
 
-Reuses the same helpers the NetCDF output handler uses, so reader and writer
-cannot drift apart."""
-function _field_slab_geometry(field::ScalarField)
+Pencils describe the actual local ownership, including transposed layouts.
+Other storage uses the field scales and distributor decomposition."""
+function _field_slab_geometry(field::ScalarField, grid=get_grid_data(field))
+    if grid isa PencilArrays.PencilArray
+        ranges = PencilArrays.range_local(grid, PencilArrays.LogicalOrder())
+        return (collect(Int, PencilArrays.size_global(grid, PencilArrays.LogicalOrder())),
+                Int[length(r) for r in ranges], Int[first(r) - 1 for r in ranges])
+    end
     domain_info = get_operator_domain(field)
     global_shape = collect(Int, get_global_shape(:g, domain_info, field.scales))
     local_shape = collect(Int, get_local_shape(:g, domain_info, field.scales, field.dist.rank))
@@ -35,92 +40,55 @@ function _field_slab_geometry(field::ScalarField)
     return global_shape, local_shape, local_start
 end
 
-"""Path this rank writes to: one file when serial, `<stem>/<stem>_p<rank>.nc` under MPI.
-
-Mirrors the rule `current_file` already uses for the output handler. Rank 0
-creates the directory and the others wait, so no two ranks race on `mkpath`.
-
-Rank 0's `mkpath` can throw (no permission, disk full, `stem` already exists as
-a plain file). If only rank 0 learned about that, it would propagate the
-exception and never reach `MPI.Barrier` below, while every other rank is
-already blocked inside that barrier — forever. `_abort_if_any_rank_failed`
-turns this into every rank throwing together instead of a deadlock. It is
-itself a collective (`MPI.Allreduce`), so it must run on EVERY rank — success
-or failure — before any rank reaches the `MPI.Barrier` collective: two
-different collectives, same order on every rank, so no rank ever reaches
-`Barrier` while another is still waiting in `Allreduce`. On failure,
-`_abort_if_any_rank_failed` throws on every rank before any of them gets to
-`Barrier`, so the barrier is simply never reached in that case — nobody waits
-on it.
-
-Rank 0 also removes stale `<stem>_p<r>.nc` for `r >= dist.size`. Writing to a
-path a LARGER run already used otherwise leaves that run's high-rank files
-behind: a np=4 run writes `p0..p3`, a later np=2 run to the same path rewrites
-`p0`/`p1` and leaves `p2`/`p3`, and the checkpoint is ruined at write time
-while the failure only surfaces hours later at restart as "has overlapping
-slabs". Only `r >= dist.size` is removed, never a blanket wipe: several
-variables legitimately share one rank's file (`save_field` called once per
-`VectorField` component, `save_state` looping over `solver.state`), and each of
-those calls comes back through here."""
-function _slab_output_path!(dist, path::AbstractString, context::AbstractString)
-    stem = endswith(path, ".nc") ? String(path[1:end-3]) : String(path)
-    if dist.size <= 1
-        # A leftover multi-rank checkpoint at this stem is a DIRECTORY of rank
-        # slabs, and the reader (`_slab_files`) prefers a directory over
-        # `<stem>.nc` — left in place it silently shadows the fresh serial
-        # checkpoint at restart, restoring the OLD state and clock. Remove it
-        # when it holds only slab artifacts; refuse loudly when it holds
-        # anything else rather than delete user data.
-        if isdir(stem)
-            prefix = string(basename(stem), "_p")
-            slab_like = all(e -> endswith(e, ".nc") && startswith(e, prefix),
-                            readdir(stem))
-            slab_like || error("$context: `$stem` exists as a directory with " *
-                               "non-checkpoint contents; refusing to replace it " *
-                               "with `$stem.nc`. Remove it or choose another path.")
-            rm(stem; recursive=true)
-        end
-        return string(stem, ".nc")
-    end
-
-    err = nothing
-    if dist.rank == 0
-        try
-            isdir(stem) || mkpath(stem)
-            _remove_stale_rank_files(stem, dist.size)
-            # Mirror of the serial branch: a stale SERIAL checkpoint file next
-            # to this run's slab directory is ambiguous at read time.
-            serial_file = string(stem, ".nc")
-            isfile(serial_file) && rm(serial_file)
-        catch e
-            err = e
-        end
-    end
-    _abort_if_any_rank_failed(dist, err, context)
-
-    if MPI.Initialized() && !MPI.Finalized()
-        MPI.Barrier(dist.comm)
-    end
-    return joinpath(stem, string(basename(stem), "_p", dist.rank, ".nc"))
+"""Resolve a common MPI slab path relative to rank zero's working directory."""
+function _shared_slab_path(dist, path)
+    dist.size == 1 && return path
+    requested = normpath(path)
+    absolute = abspath(requested)
+    root = MPI.bcast((; requested, absolute), 0, dist.comm)
+    agrees = requested == root.requested || absolute == root.absolute
+    MPI.Allreduce(agrees, MPI.LAND, dist.comm) ||
+        error("All ranks must request the same slab path as rank zero ('$(root.requested)')")
+    return root.absolute
 end
 
-"""Delete `<stem>/<name>_p<r>.nc` for every `r >= nranks`.
+"""Stage a complete serial file or MPI slab directory and publish it as one generation.
 
-Files for `r < nranks` belong to a rank in the current run and are that rank's
-own business (`save_state` rewrites its file; `save_field` appends to it). Only
-the ranks that no longer exist leave orphans, and an orphan is indistinguishable
-from a live slab to a reader."""
-function _remove_stale_rank_files(stem::AbstractString, nranks::Integer)
-    isdir(stem) || return nothing
-    prefix = string(basename(stem), "_p")
-    suffix = ".nc"
-    for entry in readdir(stem)
-        (startswith(entry, prefix) && endswith(entry, suffix)) || continue
-        rank_index = tryparse(Int, chop(entry; head = length(prefix), tail = length(suffix)))
-        rank_index === nothing && continue
-        rank_index >= nranks && rm(joinpath(stem, entry); force = true)
+Each rank writes its staged file through `f(staged_file, target)`. The shared
+lock covers reading an existing generation for additive writes as well as
+publishing its replacement. A failed rank write discards the staging directory.
+"""
+function _with_staged_slabs(f, dist, stem)
+    serial = dist.size == 1
+    stem = _shared_slab_path(dist, stem)
+    generation = _collectively(dist, "create slab generation identifier") do
+        dist.rank == 0 ? randstring(RandomDevice(), 32) : ""
     end
-    return nothing
+    serial || (generation = MPI.bcast(generation, 0, dist.comm))
+    filename = serial ? basename(stem) * ".nc" : string(basename(stem), "_p", dist.rank, ".nc")
+    target = serial ? stem * ".nc" : joinpath(stem, filename)
+    journal = stem * ".tarang-publish"
+    stage = joinpath(journal, "writing")
+    staged_file = joinpath(stage, filename)
+    _with_checkpoint_lock(dist, stem) do
+        try
+            _collectively(dist, "create slab staging directory") do
+                dist.rank == 0 && mkpath(stage)
+            end
+            _collectively(dist, "write staged slab") do
+                f(staged_file, target)
+                ncputatt(staged_file, "global", Dict(_SLAB_GENERATION_ATTRIBUTE => generation))
+            end
+            _collectively(dist, "publish staged slabs") do
+                dist.rank == 0 && _publish_checkpoint_locked!(serial ? staged_file : stage, stem, dist.size)
+            end
+        finally
+            _collectively(dist, "complete slab publication") do
+                dist.rank == 0 && _recover_checkpoint_publication!(stem)
+            end
+        end
+    end
+    return target
 end
 
 """Copy a host slab into `field`'s grid storage.
@@ -129,9 +97,19 @@ NetCDF reads into host memory, so a device-resident field needs one explicit
 upload. That `copyto!` is deliberate one-shot I/O staging, not a silent CPU
 fallback — file I/O cannot read into device memory at all."""
 function _store_local_grid_data!(field::ScalarField, host::Array)
-    target = get_local_data(get_grid_data(field))
-    _check_slab_grid_shape(target, host)
-    copyto!(target, host)
+    grid = get_grid_data(field)
+    target = _logical_local_grid(grid)
+    if field.dist.size == 1 && field.current_layout !== :g && size(target) != size(host)
+        # An inactive serial grid may have been released, or still be at the
+        # previous scale. The complete incoming slab supplies its new contents.
+        grid = similar(grid, size(host))
+        copyto!(grid, host)
+        set_grid_data!(field, grid)
+    else
+        _check_slab_grid_shape(target, host)
+        copyto!(target, host)
+    end
+    field.current_layout = :g
     return field
 end
 
@@ -156,55 +134,61 @@ function _read_field_slab(field::ScalarField, src::SlabSource, filename::Abstrac
     return read_local_slab!(host, src, dataset_name, local_start)
 end
 
-"""Save `field` to NetCDF, one file per rank under MPI. Returns the path written.
-
-`write_local_slab` is additive — several variables can share one file (a
-`VectorField`'s components, saved one call per component into the same path
-under different `dataset_name`s, is exactly this case). `save_field` only
-clears the target when clearing is actually required:
-- target absent -> write it.
-- target present but does not hold `dataset_name` yet -> append; whatever else
-  the file already holds is untouched.
-- target present and already holds `dataset_name` -> this call is a rewrite of
-  that one variable. NetCDF cannot replace a variable in place, so the file
-  has to be deleted and rewritten from scratch — safe only when `dataset_name`
-  is the only variable it holds. If the file holds others too, deleting it
-  would destroy their data, so this throws instead, naming `dataset_name` and
-  the variable(s) that would have been lost.
-
-`_slab_output_path!` runs FIRST, before anything else that can fail. It owns
-the only collectives inside `save_field` other than the guard's own
-(`Allreduce` then `Barrier`, in that fixed order on every rank), so resolving
-the path before any per-rank work means no rank can throw its way past them
-while its peers are still inside. Everything after it — reading the existing
-file's variable list, the "would discard other variables" refusal, and the
-write itself (ENOSPC on one node, a corrupt leftover `.nc`) — is per-rank
-fallible and sits inside `_collectively`."""
-function save_field(field::ScalarField, filename::String, dataset_name::String="field")
-    target = _slab_output_path!(field.dist, filename, "save_field")
-
-    return _collectively(field.dist, "save_field") do
-        ensure_layout!(field, :g)
-        global_shape, _, local_start = _field_slab_geometry(field)
-        host = Array(get_local_data(get_grid_data(field)))
-
-        if isfile(target)
-            existing = [v.name for v in netcdf_file_info(target).vars]
-            if dataset_name in existing
-                others = filter(!=(dataset_name), existing)
-                if isempty(others)
-                    rm(target)
-                else
-                    error("save_field: '$dataset_name' already exists in '$target' together " *
-                          "with other variable(s) $(join(others, ", ")); NetCDF cannot replace " *
-                          "a variable in place, and deleting the file would discard those too. " *
-                          "Remove '$target' first if you intend to overwrite '$dataset_name'.")
-                end
+# Files copied during an additive save retain their old slab metadata. When
+# the rank count changes, copying a subset cannot preserve a second dataset.
+function _check_field_repartition(stem, nranks, dataset)
+    displaced = String[]
+    if isdir(stem) && !islink(stem)
+        ranks = Int[]
+        for name in readdir(stem)
+            rank = _rank_slab_file(stem, name, basename(stem) * "_p")
+            if rank !== nothing
+                push!(ranks, rank)
+            elseif nranks == 1
+                error("save_field: '$stem' contains non-slab data")
             end
         end
+        if nranks == 1 || sort!(ranks) != 0:(nranks - 1)
+            append!(displaced, (joinpath(stem, "$(basename(stem))_p$r.nc") for r in ranks))
+        end
+    end
+    serial = stem * ".nc"
+    nranks > 1 && isfile(serial) && push!(displaced, serial)
+    for file in displaced
+        others = [v.name for v in netcdf_file_info(file).vars if v.name != dataset]
+        isempty(others) || error("save_field: changing rank count would discard dataset(s) " *
+            "$(join(others, ", ")) in '$file'. Use a separate output path for '$dataset'.")
+    end
+end
 
-        write_local_slab(target, dataset_name, host, local_start, global_shape)
-        target
+"""Save `field` to NetCDF, one file per rank under MPI. Returns the path written.
+
+A new dataset is appended to a staged copy of the current file. An existing
+dataset may be replaced when it is the only variable in that file. The previous
+generation stays available if preparing any rank's staged slab fails. Changing
+the rank count requires a separate path when the old files contain other datasets.
+"""
+function save_field(field::ScalarField, filename::String, dataset_name::String="field")
+    stem = chopsuffix(filename, ".nc")
+    ensure_layout!(field, :g)
+    return _with_staged_slabs(field.dist, stem) do staged, target
+        field.dist.rank == 0 && _check_field_repartition(stem, field.dist.size, dataset_name)
+        islink(target) && error("save_field: refusing to replace symbolic link: $target")
+        if isfile(target)
+            existing = [v.name for v in netcdf_file_info(target).vars]
+            if dataset_name ∉ existing
+                cp(target, staged)
+            elseif length(existing) > 1
+                others = filter(!=(dataset_name), existing)
+                error("save_field: '$dataset_name' already exists in '$target' together " *
+                      "with other variable(s) $(join(others, ", ")); replacing this file would discard them.")
+            end
+        end
+        global_shape, local_shape, local_start = _field_slab_geometry(field)
+        data = _logical_local_grid(get_grid_data(field))
+        size(data) == Tuple(local_shape) || error(
+            "save_field: grid storage $(size(data)) disagrees with local slab shape $local_shape")
+        write_local_slab(staged, dataset_name, data, local_start, global_shape)
     end
 end
 
@@ -214,11 +198,10 @@ For time-series output, load the latest committed record. Legacy files without
 commit metadata use their last stored record.
 """
 function load_field!(field::ScalarField, filename::String, dataset_name::String="field")
-    host = _collectively(field.dist, "load_field! read") do
+    host = _read_checkpoint_generation(field.dist, filename) do filename
         _read_field_slab(field, open_slab_source(filename), filename, dataset_name)
     end
     return _collectively(field.dist, "load_field!") do
-        ensure_layout!(field, :g)
         _store_local_grid_data!(field, host)
     end
 end

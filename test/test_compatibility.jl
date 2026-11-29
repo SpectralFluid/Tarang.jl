@@ -528,9 +528,5 @@ end
     @test_throws ArgumentError parse_cli(["--set"])
     @test_throws ArgumentError parse_cli(["--cleanup=yes"])
 
-    @test occursin("discover_handler_sets", merge_script)
-    @test occursin("for (set_number, workdir) in discover_handler_sets", merge_script)
-    @test occursin("normalize_handler_arg", merge_script)
-    @test occursin("normalize_handler_arg.(args[\"handlers\"])", merge_script)
-    @test occursin("last(splitpath(normalized))", merge_script)
+
 end

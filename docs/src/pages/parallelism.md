@@ -188,9 +188,8 @@ get_grid_data(u) .= sin.(xg) .* cos.(yg')
 ensure_layout!(u, :c)
 ```
 
-`set!(field, ::Function)` is **serial only** — it builds the global meshgrid and broadcasts it
-into the local slab, which throws `DimensionMismatch` under MPI. Use the `local_grids` form
-above. `set!(field, ::Number)` and `fill_random!` are safe in parallel.
+`set!(u, (x, y) -> sin(x) * cos(y))` evaluates the initializer on each rank's local
+grid and copies the result to the field's device.
 
 ### Restrictions under MPI
 
@@ -263,6 +262,11 @@ global_sum_val = MPI.Allreduce(local_sum, MPI.SUM, MPI.COMM_WORLD)
     supported on non-Intel architectures"*. Always reduce `parent(gd)`, or use the helpers above.
 
 ## Output Strategies
+
+For an MPI restart, register a `Checkpointer`. By default, each save replaces
+the checkpoint in the same directory, with one NetCDF file per rank. Pass the
+directory to `pickup` to read the rank files directly. Use `overwrite=false`
+to keep a directory for each saved iteration. See [Checkpoint and restart](../api/io.md#Checkpoint-and-restart).
 
 ### NetCDF File Handler
 

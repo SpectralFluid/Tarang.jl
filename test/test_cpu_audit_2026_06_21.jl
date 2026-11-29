@@ -20,24 +20,12 @@ using Tarang
     # Euler/RK2 correctly subtract it. (-Δ)^α has POSITIVE eigenvalues, so the
     # default RK4 stepper was anti-diffusive (high-k blow-up).
     @testset "QG RK4 surface dissipation decays (not grows) high-k modes" begin
-        # The buggy line lives inside qg_step_rk4!'s `compute_rhs` closure, which first
-        # calls qg_invert! (a SEPARATE, pre-existing, universally-broken 3D Fourier-Cheb
-        # LinearBoundaryValueProblem solve that throws DimensionMismatch at every resolution). To reach the
-        # dissipation line we neutralize ONLY that broken inversion: leave ψ = 0, so the
-        # induced surface velocity is 0 and the u·∇θ advection term vanishes -> the surface
-        # buoyancy evolves under dissipation alone. (Seeding a single x-dependent mode also
-        # makes advection identically 0 even with nonzero ψ, so this isolation is clean.)
-        @eval Tarang function qg_invert!(qg::QGSystem)
-            get_grid_data(qg.ψ) .= 0.0
-            return qg.ψ
-        end
-
         qg = Tarang.qg_system_setup(Lx = 2π, Ly = 2π, H = 1.0,
                                     Nx = 8, Ny = 8, Nz = 8,
                                     f0 = 1.0, N = 1.0, κ = 0.5, α = 1.0)
 
-        # Seed a high-wavenumber, x-only surface buoyancy mode: cos(3x). With ψ ≡ 0 the
-        # advection is zero, so any amplitude change is purely the κ(-Δ)^α dissipation.
+        # With a single x-dependent mode the inverted flow points along y.
+        # Its advection of θ vanishes, leaving only dissipation at |k| = 3.
         X = Tarang.local_grids(qg.θ_bot.dist, qg.θ_bot.bases...)[1]
         get_grid_data(qg.θ_bot) .= cos.(3 .* X)
         get_grid_data(qg.θ_top) .= cos.(3 .* X)
@@ -45,10 +33,8 @@ using Tarang
 
         amp0 = maximum(abs, get_grid_data(qg.θ_bot))
 
-        # invokelatest so the just-@eval'd qg_invert! override (and, post-fix, qg_step_rk4!)
-        # are dispatched despite the @testset's fixed world age.
         for _ in 1:5
-            Base.invokelatest(Tarang.qg_step_rk4!, qg, 0.01)
+            qg_step!(qg, 0.01; timestepper=:RK4)
         end
 
         amp1 = maximum(abs, get_grid_data(qg.θ_bot))

@@ -84,6 +84,7 @@ const TEST_FILES = [
     "test_stochastic_forcing.jl",
     "test_separable_stochastic_forcing.jl",
     "test_stochastic_checkpoint_restart.jl",
+    "test_filter_checkpoint.jl",
     "test_temporal_filters.jl",
     "test_temporal_filters_extended.jl",
     "test_arithmetic.jl",
@@ -156,6 +157,8 @@ const TEST_FILES = [
     "test_bvp_fourier_forcing.jl",            # an unassemblable BVP operator must refuse, not skip a block and return a confident wrong answer
     "test_group_vara_bounds.jl",              # group_ncread/ncwrite must validate start/count before the ccall — a short vector was read past its end
     "test_slab_io.jl",                        # NetCDF slab index math + serial file round-trip
+    "test_run_pickup.jl",
+    "test_solver_and_boundary_review.jl",
     "test_checkpoint_restart.jl",             # save_field/load_field! + solver save_state/load_state!
     "test_gpu_checkpoint_staging.jl",         # checkpoint load uploads to device storage (JLArray, no GPU needed)
     "test_gpu_output_parity_jlarray.jl",      # CPU vs device NetCDF files must be bit-identical across grid/scales/postprocess/expression/coeff-layout tasks over 3 records — device output coverage was 1-D, grid-layout, single-record

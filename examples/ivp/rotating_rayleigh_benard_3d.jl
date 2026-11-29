@@ -38,7 +38,7 @@ Prandtl     = 1.0
 Ekman       = 1e-3
 dealias     = 3/2
 stop_time   = 100.0
-max_dt      = 1e-3
+max_dt      = 1e-6
 
 Ra  = Rayleigh
 Pr  = Prandtl
@@ -85,7 +85,7 @@ grad_θ = grad(θ) + ez * τ_lift(tau_θ1)
 problem = InitialValueProblem([p, θ, u, tau_p, tau_θ1, tau_θ2, tau_u1, tau_u2])
 
 add_parameters!(problem,
-    Ra=Ra, Ek=Ek, EPr=EPr, Lz=Lz, ez=ez,
+    Ra=Ra, Ek=Ek, EPr=EPr, Lz=Lz, ex=ex, ey=ey, ez=ez,
     grad_u=grad_u, grad_θ=grad_θ, τ_lift=τ_lift)
 
 # Continuity (first-order form)
@@ -95,7 +95,7 @@ add_equation!(problem, "trace(grad_u) + tau_p = 0")
 add_equation!(problem, "∂t(θ) - div(grad_θ) + τ_lift(tau_θ2) = -u⋅∇(θ)")
 
 # Momentum: E/Pr ∂t(u) - E Δu + ∇p + ez×u = Ra θ ez - u⋅∇u
-add_equation!(problem, "EPr*∂t(u) - Ek*div(grad_u) + ∇(p) + curl(u) + τ_lift(tau_u2) = Ra*θ*ez - u⋅∇(u)")
+add_equation!(problem, "EPr*∂t(u) - Ek*div(grad_u) + ∇(p) + ey*component(u, 1) - ex*component(u, 2) + τ_lift(tau_u2) = Ra*θ*ez - u⋅∇(u)")
 
 # Boundary conditions
 add_bc!(problem, "θ(z=0) = Lz")
@@ -105,14 +105,12 @@ add_bc!(problem, "u(z=Lz) = 0")
 add_bc!(problem, "integ(p) = 0")
 
 # ─── Solver ───────────────────────────────────────────────────
-solver = InitialValueSolver(problem, ETD_RK222(); dt=max_dt)
+solver = InitialValueSolver(problem, RK222(); dt=max_dt)
 
 @root_only diagnose(solver)
 
 # ─── Output ──────────────────────────────────────────────────
-snapshots = add_file_handler("snapshots", dist,
-    Dict("θ" => θ, "ux" => u.components[1], "uy" => u.components[2], "uz" => u.components[3]);
-    sim_dt=1.0, max_writes=100)
+snapshots = add_file_handler("snapshots", solver; sim_dt=1.0, max_writes=100)
 add_task!(snapshots, θ;                name="temperature")
 add_task!(snapshots, u.components[1];  name="ux")
 add_task!(snapshots, u.components[2];  name="uy")
@@ -134,7 +132,7 @@ add_velocity!(cfl, u)
 @root_only println("Starting main loop")
 
 run!(solver;
-     stop_time=stop_time,
+     stop_time=stop_time, cfl=cfl,
      log_interval=100,
      callbacks=[
          on_interval(10) do s

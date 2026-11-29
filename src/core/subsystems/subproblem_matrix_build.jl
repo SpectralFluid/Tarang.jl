@@ -290,6 +290,16 @@ function build_matrices!(sp::Subproblem, names, solver)
         end
     end
 
+    # Full-field algebraic constraints (e.g. q = forcing) have the same size
+    # as evolution equations. The Woodbury geometry describes spatial extent
+    # only. Use the compressed mass matrix to identify actual constraint rows.
+    sp.constraint_rows = if sp.problem isa InitialValueProblem && haskey(matrices, "M")
+        _zero_mass_rows(matrices["M"])
+    else
+        sp.bc_rows
+    end
+    sp.runtime.bc_rows_device = nothing
+
     # Store expanded matrices for IMEX in-place LHS updates (mode-wise pattern).
     # Pre-allocate sp.LHS with the union of M and L sparsity patterns, then
     # store M_exp and L_exp that have this same pattern. At timestep time,

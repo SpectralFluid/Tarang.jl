@@ -210,8 +210,7 @@ end
 ```
 
 `local_grids` returns each rank's **local** slice of the coordinate axes, so the same code is correct
-in serial and under MPI. (`set!(field, ::Function)` builds the *global* meshgrid and therefore throws a
-`DimensionMismatch` when the field is distributed.)
+in serial and under MPI. The function form `set!(field, f)` also uses local coordinates.
 
 ### Random Initial Conditions
 

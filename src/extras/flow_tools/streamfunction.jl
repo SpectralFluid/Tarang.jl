@@ -12,8 +12,9 @@
 
     Args:
         velocity: 2D VectorField
-        boundary_condition: :periodic, :no_slip, or :free_slip
-        gauge_condition: Apply ∫ψ dA = 0 constraint
+        boundary_condition: Fourier axes are periodic. Bounded axes default to zero
+            streamfunction (:no_slip); :free_slip selects zero normal derivative.
+        gauge_condition: Apply ∫ψ dA = 0 when an additive constant is undetermined.
 
     Returns:
         ScalarField containing stream"""
@@ -62,36 +63,19 @@ end
     """
 function streamfunction_spectral_invert(vorticity::ScalarField, apply_gauge::Bool=true)
 
-    # Ensure vorticity is in spectral space
+    # A scaled field may still hold coefficients formed on its previous grid.
+    _has_nonunit_arithmetic_scale(vorticity) && ensure_layout!(vorticity, :g)
     ensure_layout!(vorticity, :c)
 
     # Create streamfunction field
-    streamfunction_field = ScalarField(vorticity.dist, "streamfunction", vorticity.bases, vorticity.dtype)
-    ensure_layout!(streamfunction_field, :c)
-
-    # Get wavenumber information for Poisson inversion
-    kx_grid, ky_grid = get_2d_wavenumber_grids(vorticity)
-    k_squared = kx_grid.^2 .+ ky_grid.^2
-
-    # Spectral Poisson inversion ψ̂ = -ω̂/k² as ONE broadcast over the coefficients,
-    # so a device field is never scalar-indexed. The k=0 (mean) mode is undetermined
-    # by the Poisson equation and is set to zero whether or not `apply_gauge` is
-    # requested; zero is the ∫ψ dA = 0 gauge.
-    vorticity_spec = get_coeff_data(vorticity)
-    # k² is built in Float64 on the host; upload it in the widest precision the
-    # device supports (Float64, or Float32 on Metal), with a matching threshold.
-    R = _widest_real_type(vorticity_spec)
-    k2 = _logical_multiplier(vorticity_spec, convert(AbstractArray{R}, k_squared))
-    gauge = zero(eltype(vorticity_spec)) / one(R)   # both branches one type
-    threshold = R(1e-12)
-    psi_spec = get_coeff_data(streamfunction_field)
-    psi_spec .= ifelse.(k2 .> threshold, .-vorticity_spec ./ k2, gauge)
-
-    # NOTE: MPI reduction is NOT needed here.
-    # Each rank computes its local spectral coefficients from local vorticity.
-    # The spectral Poisson inversion is fully local (no cross-rank dependencies).
-    # Previous code incorrectly used MPI.Allreduce! which would corrupt the data.
-
+    streamfunction_field = _allocate_field_arithmetic_result(vorticity, vorticity.dtype, "streamfunction")
+    psi = get_local_data(coeff_data!(streamfunction_field))
+    omega = get_local_data(get_coeff_data(vorticity))
+    k2 = get_local_data(compute_wavenumber_squared_grid(vorticity))
+    # A periodic Poisson inversion chooses a zero constant coefficient. Every
+    # nonzero frequency is invertible, including on very large physical domains.
+    gauge = zero(eltype(psi))
+    @. psi = ifelse(iszero(k2), gauge, -omega / k2)
     return streamfunction_field
 end
 
@@ -104,58 +88,16 @@ end
     """
 function get_2d_wavenumber_grids(field::ScalarField)
 
-    # Extract domain size from field bases
-    if field.domain !== nothing && length(field.domain.bases) >= 2
-        Lx = field.domain.bases[1].meta.bounds[2] - field.domain.bases[1].meta.bounds[1]
-        Ly = field.domain.bases[2].meta.bounds[2] - field.domain.bases[2].meta.bounds[1]
-    else
-        # Fallback for fields without domain info
-        Lx = 2π
-        Ly = 2π
-        @warn "get_2d_wavenumber_grids: domain bounds not available, assuming Lx=Ly=2π" maxlog=1
-    end
-
-    # Get spectral shape and MPI offsets
-    coeff_data = coeff_data!(field)
-    local_nx, local_ny = size(coeff_data)[1:2]
-
-    global_nx, global_ny = _get_global_coeff_shape_internal(field)
-    offset_x, offset_y = _get_pencil_array_offsets_internal(field)
-    bases = field.bases
+    data = coeff_data!(field)
+    shape, ranges, _ = _coefficient_geometry(field, data)
     bundle = _field_transform_bundle(field)
-
-    # X-direction wavenumbers (with proper offset for MPI)
-    if isa(bases[1], RealFourier) && _axis_uses_rfft(bundle, 1)
-        # RFFT: wavenumbers are 0, 1, 2, ..., N/2
-        kx_indices = offset_x:(offset_x + local_nx - 1)
-        kx_1d = 2π / Lx * kx_indices
-    else  # ComplexFourier
-        # FFT: wavenumbers are -N/2, ..., -1, 0, 1, ..., N/2-1 (after fftshift)
-        # For distributed FFT, need to map local indices to global wavenumbers
-        global_k_indices = fftshift(-global_nx ÷ 2:(global_nx ÷ 2 - 1))
-        local_k_indices = global_k_indices[(offset_x + 1):(offset_x + local_nx)]
-        kx_1d = 2π / Lx * local_k_indices
+    return ntuple(2) do axis
+        basis = field.bases[axis]
+        L = basis.meta.bounds[2] - basis.meta.bounds[1]
+        modes = _axis_uses_rfft(bundle, axis) ? (0:shape[axis]-1) : FFTW.fftfreq(shape[axis], shape[axis])
+        k = (2π / L) .* modes[ranges[axis]]
+        axis == 1 ? reshape(k, :, 1) : reshape(k, 1, :)
     end
-
-    # Y-direction wavenumbers (with proper offset for MPI)
-    # Only the FIRST real-Fourier axis is stored as a half-spectrum rfft
-    # (monotonic 0..N/2). A RealFourier axis that is NOT the first real axis
-    # (e.g. y when x is also RealFourier) is a full complex FFT and must use
-    # fft-frequency ordering [0,1,…,N/2-1,-N/2,…,-1] — same as ComplexFourier.
-    if isa(bases[2], RealFourier) && _axis_uses_rfft(bundle, 2)
-        ky_indices = offset_y:(offset_y + local_ny - 1)
-        ky_1d = 2π / Ly * ky_indices
-    else  # ComplexFourier, or a non-first RealFourier axis (full complex FFT)
-        global_k_indices = fftshift(-global_ny ÷ 2:(global_ny ÷ 2 - 1))
-        local_k_indices = global_k_indices[(offset_y + 1):(offset_y + local_ny)]
-        ky_1d = 2π / Ly * local_k_indices
-    end
-
-    # Create 2D grids
-    kx_grid = reshape(collect(kx_1d), length(kx_1d), 1)
-    ky_grid = reshape(collect(ky_1d), 1, length(ky_1d))
-
-    return kx_grid, ky_grid
 end
 
 """
@@ -190,97 +132,119 @@ function _get_pencil_array_offsets_internal(field::ScalarField)
     return ntuple(d -> first(local_indices(field.dist, d, shape[d])) - 1, ndims(coeff))
 end
 
-"""
-    Solve streamfunction BVP for bounded/mixed domains.
-
-    Solves ∇²ψ = ω with appropriate boundary conditions using Jacobi iteration.
-    This is an iterative solver suitable for domains with physical boundaries.
-    """
-function streamfunction_bvp_solve(vorticity::ScalarField, bc_type::Symbol, apply_gauge::Bool=true)
-
-    streamfunction_field = ScalarField(vorticity.dist, "streamfunction", vorticity.bases, vorticity.dtype)
-    ensure_layout!(streamfunction_field, :g)
-
-    # Solve using Jacobi iteration with boundary conditions
-    psi = streamfunction_jacobi_solve(vorticity, bc_type, apply_gauge)
-
-    get_grid_data(streamfunction_field) .= psi
-    return streamfunction_field
+# Represent the two highest polynomial coefficients using the two wall
+# conditions. The remaining coefficients are the unknowns in a square Poisson
+# system. Both the derivative and wall rows use the field's stored normalization.
+function _streamfunction_wall_operator(basis::JacobiBasis, neumann::Bool)
+    n = basis.meta.size
+    if n <= 2
+        # A linear or constant polynomial vanishing at both ends is zero.
+        # With homogeneous Neumann walls only the constant survives.
+        modes = Int(neumann)
+        return Matrix{Float64}(I, n, modes), zeros(modes, modes)
+    end
+    low = 1:(n-2)
+    wall = evaluate_stored_basis(basis, collect(basis.meta.bounds), 0:n-1)
+    neumann && (wall = wall * spectral_derivative_matrix(basis, 1))
+    extend = vcat(Matrix{Float64}(I, n-2, n-2), -(wall[:, n-1:n] \ wall[:, low]))
+    lap = spectral_derivative_matrix(basis, 2)[low, :] * extend
+    return extend, lap
 end
 
-function streamfunction_jacobi_solve(vorticity::ScalarField, bc_type::Symbol, apply_gauge::Bool;
-                                   max_iter::Int=1000, tolerance::Float64=1e-8)
-    """
-    Jacobi iteration solver for the Poisson equation ∇²ψ = ω.
+# Rows are polynomial degrees and columns are uncoupled Fourier modes.
+function _streamfunction_channel!(psi, omega, k, wall_basis, neumann)
+    extend, lap = _streamfunction_wall_operator(wall_basis, neumann)
+    isempty(lap) && return fill!(psi, 0)
+    for (j, kj) in enumerate(k)
+        # For the horizontal Neumann zero mode the constant is free. Choose
+        # zero for that coefficient before applying the requested physical gauge.
+        low = (neumann && iszero(kj) ? 2 : 1):size(lap, 1)
+        modes = (lap[low, low] - kj^2 * I) \ omega[low, j]
+        psi[:, j] = extend[:, low] * modes
+    end
+end
 
-    Uses classical Jacobi relaxation with configurable boundary conditions.
-    Converges to tolerance or max_iter, whichever comes first.
-    """
-
-    omega = grid_data!(vorticity)
-    nx, ny = size(omega)
-
-    # Initialize streamfunction
-    psi = zeros(Float64, nx, ny)
-    psi_new = similar(psi)
-
-    # Extract grid spacing from domain, or fall back to 2π assumption
-    if vorticity.domain !== nothing && length(vorticity.domain.bases) >= 2
-        Lx = vorticity.domain.bases[1].meta.bounds[2] - vorticity.domain.bases[1].meta.bounds[1]
-        Ly = vorticity.domain.bases[2].meta.bounds[2] - vorticity.domain.bases[2].meta.bounds[1]
+# With walls on both axes the tensor-product Laplacian gives a Sylvester
+# equation Ax*U + U*Ayᵀ = F, solved using only the two 1D operators.
+function _streamfunction_box(omega, bases, neumann)
+    (ex, ax), (ey, ay) = map(b -> _streamfunction_wall_operator(b, neumann), bases)
+    f = omega[axes(ax, 1), axes(ay, 1)]
+    isempty(f) && return zeros(eltype(omega), size(omega))
+    if neumann
+        # The first column of each derivative operator vanishes for Neumann
+        # walls. Solve all positive x degrees first, then the remaining y
+        # degrees of the x-constant row. Only the joint constant is free.
+        u = zeros(eltype(f), size(f))
+        if size(ax, 1) > 1
+            u[2:end, :] = sylvester(ax[2:end, 2:end], transpose(ay), -f[2:end, :])
+        end
+        if size(ay, 1) > 1
+            rhs = f[1, 2:end] - transpose(u[2:end, 2:end]) * ax[1, 2:end]
+            u[1, 2:end] = ay[2:end, 2:end] \ rhs
+        end
     else
-        Lx = 2π
-        Ly = 2π
-        @warn "streamfunction_jacobi_solve: domain bounds not available, assuming Lx=Ly=2π" maxlog=1
+        u = sylvester(ax, transpose(ay), -f)
     end
-    dx = Lx / nx
-    dy = Ly / ny
-    dx2 = dx^2
-    dy2 = dy^2
+    return ex * u * transpose(ey)
+end
 
-    # Jacobi iteration coefficients for the 5-point Poisson stencil ∇²ψ = ω:
-    #   (ψW+ψE-2ψ)/dx² + (ψS+ψN-2ψ)/dy² = ω  ⇒  ψ = (βx(ψW+ψE)+βy(ψS+ψN)-ω)/α
-    # with α = 2/dx² + 2/dy² (NOT 2/(dx²+dy²)). With this α the interior row-sum is
-    # exactly 1, so the iteration is diagonally dominant and converges; the source
-    # enters with a MINUS sign (∇²ψ=ω, not -ω).
-    alpha = 2.0 / dx2 + 2.0 / dy2
-    beta_x = 1.0 / dx2
-    beta_y = 1.0 / dy2
+"""Solve the bounded streamfunction Poisson equation using the field's spectral bases."""
+function streamfunction_bvp_solve(vorticity::ScalarField, bc_type::Symbol, apply_gauge::Bool=true)
+    bc_type in (:periodic, :no_slip, :free_slip) || throw(ArgumentError("Unknown boundary condition: $bc_type"))
+    bases = vorticity.bases
+    length(bases) == 2 || throw(ArgumentError("The streamfunction requires a two-dimensional field"))
+    all(is_fourier_basis, bases) && return streamfunction_spectral_invert(vorticity, apply_gauge)
+    neumann = bc_type === :free_slip
+    _has_nonunit_arithmetic_scale(vorticity) && ensure_layout!(vorticity, :g)
+    source = coeff_data!(vorticity)
+    shape, ranges, order = _coefficient_geometry(vorticity, source)
+    local_modes = on_architecture(CPU(), get_local_data(source))
+    logical = PermutedDimsArray(local_modes, Tuple(invperm(collect(order))))
 
-    for iter in 1:max_iter
-        # Jacobi update: psi_new[i,j] = (beta_x*(psi[i-1,j] + psi[i+1,j]) + beta_y*(psi[i,j-1] + psi[i,j+1]) - omega[i,j]) / alpha
-
-        for i in 2:(nx - 1), j in 2:(ny - 1)
-            psi_new[i, j] = (beta_x * (psi[i - 1, j] + psi[i + 1, j]) +
-                           beta_y * (psi[i, j - 1] + psi[i, j + 1]) -
-                           omega[i, j]) / alpha
-        end
-
-        # Apply boundary conditions
-        apply_streamfunction_bc!(psi_new, bc_type)
-
-        # Check convergence
-        residual = maximum(abs.(psi_new - psi))
-        if residual < tolerance
-            break
-        end
-
-        # Update
-        psi, psi_new = psi_new, psi
+    # Global polynomial coefficients are coupled. Replicate only when a wall
+    # axis is split; Fourier-only decomposition can solve owned modes directly.
+    coupled_split = any(i -> bases[i] isa JacobiBasis && length(ranges[i]) != shape[i], 1:2)
+    if coupled_split
+        omega = zeros(eltype(logical), shape)
+        view(omega, ranges...) .= logical
+        MPI.Allreduce!(omega, +, vorticity.dist.comm)
+        owned = axes(omega)
+    else
+        omega = logical
+        owned = ranges
+    end
+    fourier = findfirst(is_fourier_basis, bases)
+    if fourier === nothing
+        psi = _streamfunction_box(omega, bases, neumann)
+    else
+        wall_axis = 3 - fourier
+        n = shape[fourier]
+        full = !_axis_uses_rfft(_field_transform_bundle(vorticity), fourier)
+        modes = full ? FFTW.fftfreq(n, n) : (0:n-1)
+        a, b = bases[fourier].meta.bounds
+        k = (2π / (b-a)) .* modes[owned[fourier]]
+        psi = similar(omega)
+        _streamfunction_channel!(PermutedDimsArray(psi, (wall_axis, fourier)),
+                                 PermutedDimsArray(omega, (wall_axis, fourier)), k, bases[wall_axis], neumann)
     end
 
-    # Apply gauge condition if requested
-    if apply_gauge
-        psi .-= mean(psi)  # Set mean to zero
+    result = _allocate_field_arithmetic_result(vorticity, vorticity.dtype, "streamfunction")
+    destination = get_local_data(coeff_data!(result))
+    slab = coupled_split ? view(psi, ranges...) : psi
+    host_slab = Array{eltype(destination)}(PermutedDimsArray(slab, order))
+    copyto!(destination, on_architecture(architecture(destination), host_slab))
+    grid = grid_data!(result)
+    if neumann && apply_gauge
+        mean_value = evaluate(integrate(result, Tuple(vorticity.dist.coordsys[b.meta.element_label] for b in bases))) / volume(result.domain)
+        get_local_data(grid) .-= convert(eltype(grid), mean_value)
     end
+    return result
+end
 
-    # NOTE: MPI reduction is NOT needed here.
-    # This function operates on a local Array (not a distributed field).
-    # The Jacobi iteration works on the local grid; if distributed execution is needed,
-    # proper halo exchange should be implemented instead of Allreduce.
-    # Previous code incorrectly used MPI.Allreduce! which would corrupt the data.
-
-    return psi
+"""Return the bounded Poisson solution on the grid (legacy Jacobi solver entry point)."""
+function streamfunction_jacobi_solve(vorticity::ScalarField, bc_type::Symbol, apply_gauge::Bool;
+                                     max_iter::Int=1000, tolerance::Float64=1e-8)
+    return grid_data!(streamfunction_bvp_solve(vorticity, bc_type, apply_gauge))
 end
 
 """Apply boundary conditions to streamfunction"""
@@ -390,6 +354,8 @@ function perp_grad(ψ::ScalarField)
 
     # Create result vector field
     result = VectorField(ψ.dist, coords, "perp_grad_$(ψ.name)", ψ.bases, ψ.dtype)
+
+    preset_scales!(result, ψ.scales)
 
     # u_x = -∂ψ/∂y (second coordinate)
     dpsi_dy = evaluate_differentiate(Differentiate(ψ, coord2, 1), :g)

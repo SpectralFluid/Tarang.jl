@@ -410,24 +410,10 @@ end
 Perform local FFT along dimension `dim` using CUFFT, on the device holding `data`.
 """
 function Tarang.local_fft_dim!(data::CuArray, dim::Int, dfft::DistributedGPUFFT)
-    # A rank whose slab is empty (more ranks than points along an axis) has
-    # nothing to transform, and cuFFT cannot plan an empty batch. Return the
-    # empty result in the transform's element type so the rank's transpose
-    # buffers match its peers'.
-    isempty(data) && return similar(data, complex(float(eltype(data))))
-    # CUFFT plans are device-specific: run on the DATA's device. This used to be
-    # `CuDevice(dfft.config.device_id)`, i.e. the MPI rank.
     data_device = CUDA.device(data)
     Tarang._distributed_fft_device_id(CUDA.deviceid(data_device), dfft.config.device_id)
-    prev_device = CUDA.device()
-    try
-        CUDA.device!(data_device)
-        result = CUFFT.fft(data, (dim,))
-        CUDA.synchronize()
-        return result
-    finally
-        CUDA.device!(prev_device)
-    end
+    result = eltype(data) <: Complex ? data : complex.(data)
+    return Tarang.fft_in_dim!(result, dim, :forward, Tarang.architecture(data))
 end
 
 """
@@ -436,18 +422,10 @@ end
 Perform local inverse FFT along dimension `dim` using CUFFT, on the device holding `data`.
 """
 function Tarang.local_ifft_dim!(data::CuArray, dim::Int, dfft::DistributedGPUFFT)
-    isempty(data) && return similar(data, complex(float(eltype(data))))  # see local_fft_dim!
     data_device = CUDA.device(data)
     Tarang._distributed_fft_device_id(CUDA.deviceid(data_device), dfft.config.device_id)
-    prev_device = CUDA.device()
-    try
-        CUDA.device!(data_device)
-        result = CUFFT.ifft(data, (dim,))
-        CUDA.synchronize()
-        return result
-    finally
-        CUDA.device!(prev_device)
-    end
+    result = eltype(data) <: Complex ? data : complex.(data)
+    return Tarang.fft_in_dim!(result, dim, :backward, Tarang.architecture(data))
 end
 
 """

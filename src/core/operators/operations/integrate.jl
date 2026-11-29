@@ -34,14 +34,12 @@ function evaluate_integrate(int_op::Integrate, layout::Symbol=:g)
     # Start with the operand
     result_field = copy(operand)
 
-    # MPI-distributed grid data needs its own paths: the serial per-axis loop
-    # below applies GLOBAL-length quadrature weights to LOCAL slabs, and
-    # PencilArrays' generic mapreduce is unavailable on non-Intel MPI builds.
-    # Full integration reduces to a scalar Allreduce; partial integration
-    # gathers the (analysis-sized) field and reuses the serial reduction.
+    # Reduce a full distributed integral with one scalar collective.
     gdata = grid_data!(result_field)
-    if isa(gdata, PencilArrays.PencilArray) && length(coords) == length(operand.bases)
-        return _integrate_full_distributed(result_field, gdata)
+    if (result_field.dist.size > 1 || gdata isa PencilArrays.PencilArray) &&
+       length(coords) == length(operand.bases) &&
+       all(b -> any(c -> c.name == b.meta.element_label, coords), operand.bases)
+        return _integrate_full_grid(result_field, gdata)
     end
 
     # Integrate over each coordinate in sequence
@@ -88,49 +86,34 @@ function integrate_along_coord(field::ScalarField, coord::Coordinate)
 
     basis = field.bases[basis_index]
 
-    # Work in grid space for integration
-    ensure_layout!(field, :g)
-
-    # Apply weighted sum along the axis. Distributed fields are gathered to a
-    # replicated global array first (analysis-sized; cold path), so the serial
-    # reduction below applies and the reduced result is identical on all ranks
-    # — mirroring the serial return semantics. The reduced field is built on a
-    # COMM_SELF distributor: each rank holds the full result, and reduced
-    # sub-domains (e.g. 1D) cannot be MPI-transform-planned anyway.
-    data = get_grid_data(field)
-    result_dist = field.dist
-    if isa(data, PencilArrays.PencilArray)
-        data = _allgather_global_grid(data, field.dist.comm)
-        result_dist = _serial_replica_distributor(field.dist, field.dtype)
-    end
-
-    # Scales change the collocation grid, but not basis.meta.size. Construct
-    # quadrature for the actual global grid (after any MPI gather).
-    # Weights are built in Float64; use the widest precision the data's device
-    # supports (Float64, or Float32 on Metal) before they meet the data.
-    weights = convert(Vector{_widest_real_type(data)},
-                      get_integration_weights(basis, size(data, basis_index)))
-    result_data = integrate_weighted_sum(data, weights, basis_index)
-
-    # Create result field with reduced dimensionality
-    if ndims(data) == 1
-        return result_data
-    else
-        # Create new field without the integrated dimension
-        nb = length(field.bases)
-        new_bases = ntuple(i -> field.bases[i < basis_index ? i : i + 1], nb - 1)
-        if nb == 1
-            return sum(result_data)
+    data = grid_data!(field)
+    distributed = field.dist.size > 1 || data isa PencilArrays.PencilArray
+    if distributed
+        shape, ranges, order = _quadrature_geometry(field, data)
+        physical_axis = findfirst(==(basis_index), order)
+        local_data = get_local_data(data)
+        weights = _local_quadrature_weights(basis, shape[basis_index], ranges[basis_index], local_data)
+        piece = integrate_weighted_sum(local_data, weights, physical_axis)
+        if piece isa Number
+            return MPI.Allreduce(piece, +, field.dist.comm)
         end
-
-        result = ScalarField(result_dist, "int_$(field.name)", new_bases, field.dtype)
-        result.scales = field.scales === nothing ? nothing :
-            Tuple(field.scales[i] for i in 1:nb if i != basis_index)
-        # A Float32 field reduces in wider precision; store at the field's dtype.
-        set_grid_data!(result, convert(AbstractArray{field.dtype}, result_data))
-        result.current_layout = :g
-        return result
+        result_data = _replicate_reduced_slice(field, piece, basis_index, shape, ranges, order)
+        result_dist = _serial_replica_distributor(field.dist, field.dtype)
+    else
+        weights = convert(Vector{_widest_real_type(data)},
+                          get_integration_weights(basis, size(data, basis_index)))
+        result_data = integrate_weighted_sum(data, weights, basis_index)
+        result_data isa Number && return result_data
+        result_dist = field.dist
     end
+
+    remaining = Tuple(d for d in eachindex(field.bases) if d != basis_index)
+    new_bases = map(d -> field.bases[d], remaining)
+    result = ScalarField(result_dist, "int_$(field.name)", new_bases, field.dtype)
+    result.scales = field.scales === nothing ? nothing : map(d -> field.scales[d], remaining)
+    set_grid_data!(result, convert(AbstractArray{field.dtype}, result_data))
+    result.current_layout = :g
+    return result
 end
 
 # Serial (COMM_SELF) distributors for rank-replicated reduction results,
@@ -164,9 +147,9 @@ function _allgather_global_grid(pdata::PencilArrays.PencilArray, comm)
 end
 
 """
-    _integrate_full_distributed(field, pdata)
+    _integrate_full_grid(field, pdata)
 
-Integral over ALL coordinates of an MPI-distributed field: weight each rank's
+Integral over all coordinates of a field: weight each rank's
 local slab with its slice of the global quadrature weights, sum locally, then
 `MPI.Allreduce` the scalar (built-in `+` op — safe on all architectures, unlike
 PencilArrays' generic mapreduce).
@@ -176,29 +159,35 @@ axis, while `parent(pdata)` is stored in PHYSICAL order, so each weight vector
 is reshaped along `findfirst(==(logical), permutation)` (same convention as
 `_apply_spectral_derivative_distributed!`).
 """
-function _integrate_full_distributed(field::ScalarField, pdata::PencilArrays.PencilArray)
-    local_data = parent(pdata)
-    pencil = PencilArrays.pencil(pdata)
-    local_axes = pencil.axes_local
-    nd = ndims(local_data)
-    # Tuple(NoPermutation()) is `nothing`, not the identity tuple
-    perm_raw = Tuple(PencilArrays.permutation(pdata))
-    perm_tuple = perm_raw === nothing ? ntuple(identity, nd) : perm_raw
-
+function _integrate_full_grid(field::ScalarField, data)
+    shape, ranges, order = _quadrature_geometry(field, data)
+    local_data = get_local_data(data)
     weighted = local_data
-    for l in 1:length(field.bases)
-        w_local = get_integration_weights(field.bases[l])[local_axes[l]]
-        if is_gpu_array(local_data)
-            w_local = copy_to_device(w_local, local_data)
-        end
-        p = findfirst(==(l), perm_tuple)
-        p === nothing && (p = l)
-        shape = ntuple(i -> i == p ? length(w_local) : 1, nd)
-        weighted = weighted .* reshape(w_local, shape)
+    for (physical_axis, axis) in enumerate(order)
+        weights = _local_quadrature_weights(field.bases[axis], shape[axis], ranges[axis], local_data)
+        device_weights = is_gpu_array(local_data) ? copy_to_device(weights, local_data) : weights
+        weight_shape = ntuple(d -> d == physical_axis ? length(weights) : 1, ndims(data))
+        weighted = weighted .* reshape(device_weights, weight_shape)
     end
+    local_integral = sum(weighted)
+    return field.dist.size == 1 ? local_integral : MPI.Allreduce(local_integral, +, field.dist.comm)
+end
 
-    local_sum = sum(weighted)
-    return MPI.Allreduce(local_sum, +, field.dist.comm)
+function _quadrature_geometry(field, data::PencilArrays.PencilArray)
+    perm = Tuple(PencilArrays.permutation(data))
+    order = perm === nothing ? ntuple(identity, ndims(data)) : perm
+    return Tuple(PencilArrays.size_global(data)), PencilArrays.pencil(data).axes_local, order
+end
+
+function _quadrature_geometry(field, data)
+    shape = get_scaled_shape(field)
+    ranges = ntuple(d -> local_indices(field.dist, d, shape[d]), length(shape))
+    return shape, ranges, ntuple(identity, length(shape))
+end
+
+function _local_quadrature_weights(basis, global_size, indices, data)
+    weights = get_integration_weights(basis, global_size)
+    return convert(Vector{_widest_real_type(data)}, weights[indices])
 end
 
 """
@@ -447,7 +436,7 @@ function evaluate_average(avg_op::Average, layout::Symbol=:g)
     # Integrate and divide by interval length
     int_result = integrate_along_coord(operand, coord)
 
-    if isa(int_result, Real)
+    if int_result isa Number
         return int_result / L
     else
         # Scale only the active layout's data to avoid corrupting stale buffers

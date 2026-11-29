@@ -21,6 +21,18 @@ function _scale_slice_along_axis!(data::AbstractArray, axis::Int, index::Int, fa
     slice .*= factor
 end
 
+@inline function _cheb_slab(data::AbstractArray{T,N}, axis, indices::UnitRange{Int}) where {T,N}
+    return CartesianIndices(ntuple(d -> d == axis ? indices : (1:size(data, d)), Val(N)))
+end
+
+function _scale_slice_along_axis!(data::Array, axis::Int, index::Int, factor)
+    checkbounds(axes(data, axis), index)
+    @inbounds for I in _cheb_slab(data, axis, index:index)
+        data[I] *= factor
+    end
+    return data
+end
+
 """
     _flip_odd_indices_along_axis!(data, axis)
 
@@ -469,22 +481,22 @@ function _apply_forward_kernel!(out::AbstractArray, in::AbstractArray,
 
     # ── Copy leading `coeff_size` slab into `out` (truncation) ────
     ncopy = min(grid_size, coeff_size)
-    src_idx = ntuple(i -> i == ax ? (1:ncopy) : Colon(), ndims(in))
-    dst_idx = ntuple(i -> i == ax ? (1:ncopy) : Colon(), ndims(out))
-
+    slab = _cheb_slab(out, ax, 1:ncopy)
     if in_eltype <: Complex
-        @inbounds @views @. out[dst_idx...] = complex(scratch.tmp_real[src_idx...],
-                                                      scratch.tmp_imag[src_idx...])
+        imag_part = scratch.tmp_imag::Array{FT,N}
+        @inbounds for I in slab
+            out[I] = complex(scratch.tmp_real[I], imag_part[I])
+        end
     else
-        # Real-to-real path: `out` has the same real type.
-        @inbounds @views copyto!(out[dst_idx...], scratch.tmp_real[src_idx...])
+        copyto!(out, slab, scratch.tmp_real, slab)
     end
 
     # Zero the trailing slab along the axis if coeff_size > grid_size
     # (zero-padding on the coefficient side — rare but legal).
     if coeff_size > grid_size
-        pad_idx = ntuple(i -> i == ax ? ((grid_size + 1):coeff_size) : Colon(), ndims(out))
-        @inbounds @views fill!(out[pad_idx...], zero(eltype(out)))
+        @inbounds for I in _cheb_slab(out, ax, (grid_size + 1):coeff_size)
+            out[I] = zero(eltype(out))
+        end
     end
 
     return out
@@ -555,15 +567,19 @@ function _apply_backward_kernel!(out::AbstractArray, in::AbstractArray,
     half = real_T(0.5)
 
     # ── Real part: copy, zero-pad, undo endpoint halving ──────────
-    fill!(scratch.real_in, zero(real_T))
     ncopy = min(coeff_size, grid_size)
-    src_idx = ntuple(i -> i == ax ? (1:ncopy) : Colon(), ndims(in))
-    dst_idx = ntuple(i -> i == ax ? (1:ncopy) : Colon(), length(size(scratch.real_in)))
-
+    slab = _cheb_slab(in, ax, 1:ncopy)
+    grid_size > coeff_size && fill!(scratch.real_in, zero(real_T))
     if in_eltype <: Complex
-        @inbounds @views @. scratch.real_in[dst_idx...] = real(in[src_idx...])
+        imag_part = scratch.imag_in::Array{FT,N}
+        grid_size > coeff_size && fill!(imag_part, zero(real_T))
+        @inbounds for I in slab
+            value = in[I]
+            scratch.real_in[I] = real(value)
+            imag_part[I] = imag(value)
+        end
     else
-        @inbounds @views copyto!(scratch.real_in[dst_idx...], in[src_idx...])
+        copyto!(scratch.real_in, slab, in, slab)
     end
     # Reverse the Tarang convention bridge: flip odd-degree coefficients
     # so the DCT-I IDCT sees what it expects (coefficients of f(-x) in
@@ -585,8 +601,6 @@ function _apply_backward_kernel!(out::AbstractArray, in::AbstractArray,
 
     # ── Imag part if complex ──────────────────────────────────────
     if in_eltype <: Complex
-        fill!(scratch.imag_in, zero(real_T))
-        @inbounds @views @. scratch.imag_in[dst_idx...] = imag(in[src_idx...])
         _flip_odd_indices_along_axis!(scratch.imag_in, ax)
         _scale_first_along_axis!(scratch.imag_in, ax, two)
         if grid_size > 1 && grid_size <= coeff_size

@@ -15,6 +15,11 @@ using Tarang
     set!(qg.θ_top, (x, y) -> 6cos(x))
 
     ψ = qg_invert!(qg)
+    modes = qg.interior_solver.subproblems
+    initial_factors = [sp.runtime.bvp_solver.factor for sp in modes]
+    initial_buffers = [(sp.runtime.rk_buffers[(:bvp_rhs, 0)],
+                        sp.runtime.rk_buffers[(:bvp_algebraic_rhs, 0)],
+                        sp.runtime.rk_buffers[(:bvp_solution, 0)]) for sp in modes]
     ensure_layout!(ψ, :g)
 
     X, _, Z = Tarang.local_grids(ψ.dist, ψ.bases...)
@@ -58,4 +63,22 @@ using Tarang
 
     @test got_dc ≈ expected_dc atol = 1e-9 rtol = 1e-9
     @test abs(integrate(ψ_dc)) < 1e-10
+    @test all(sp.runtime.bvp_solver.factor === factor for (sp, factor) in zip(modes, initial_factors))
+    @test all(all(sp.runtime.rk_buffers[(kind, 0)] === buffer
+                  for (kind, buffer) in zip((:bvp_rhs, :bvp_algebraic_rhs, :bvp_solution), buffers))
+              for (sp, buffers) in zip(modes, initial_buffers))
+
+    # Changing the public operator or the solver configuration must invalidate
+    # the previously computed factor. Changing only the RHS above must reuse it.
+    sp = last(modes)
+    sp.L_min.nzval .*= 2
+    rebuilt = Tarang._bvp_lhs_solver(sp)
+    @test rebuilt !== initial_factors[end]
+    @test Tarang._bvp_lhs_solver(sp) === rebuilt
+    sp.L_min = copy(sp.L_min)
+    replaced = Tarang._bvp_lhs_solver(sp)
+    @test replaced !== rebuilt
+    sp.solver.base.matsolver = Tarang.MatSolvers.DenseLUSolver
+    @test Tarang._bvp_lhs_solver(sp) isa Tarang.MatSolvers.DenseLUSolver
+    close(ψ.dist)
 end

@@ -598,20 +598,30 @@ end
             source_decomp = (2,)  # y distributed
             dest_decomp = (1,)    # x distributed
 
-            fields = [field]
-
-            # Forward transpose
+            fields = [field, ScalarField(dist, "second", (xbasis, ybasis))]
+            Tarang.get_grid_data(fields[2]) .= 2 .* local_data
+            sources = Tarang.get_grid_data.(fields)
             Tarang.group_transpose_fields!(fields, dist, source_decomp, dest_decomp)
-
-            # Verify PencilArray preserved
-            @test Tarang.get_grid_data(field) isa PencilArrays.PencilArray
-
-            # Backward transpose
+            destinations = Tarang.get_grid_data.(fields)
             Tarang.group_transpose_fields!(fields, dist, dest_decomp, source_decomp)
+            @test all(map(===, sources, Tarang.get_grid_data.(fields)))
+            for _ in 1:3
+                Tarang.group_transpose_fields!(fields, dist, source_decomp, dest_decomp)
+                @test all(map(===, destinations, Tarang.get_grid_data.(fields)))
+                Tarang.group_transpose_fields!(fields, dist, dest_decomp, source_decomp)
+            end
+            @test all(map(===, sources, Tarang.get_grid_data.(fields)))
+            @test Array(Tarang.get_grid_data(fields[2])) ≈ 2 .* original
+            cache = Tarang.get_transpose_cache(dist)
+            @test length(cache.field_grids) == 2
+            @test length(Tarang._grouped_pencil_transpose_cache!(dist)) == 2
 
             # Data should be restored after round-trip
             result = Array(Tarang.get_grid_data(field))
             @test isapprox(result, original, rtol=1e-10)
+            close(dist)
+            @test isempty(cache.field_grids)
+            @test !haskey(Tarang._DISTRIBUTOR_TRANSPOSE_CACHES, dist)
         end
     end
 

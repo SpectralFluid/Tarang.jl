@@ -300,3 +300,10 @@ using Random
     end
 
 end
+
+@testset "Seeded complex noise is independent of the requested slice" begin
+    a = Tarang.ChunkedRandomArray((128,); seed=1, chunk_size=32, distribution=:complex_normal)
+    @test a[1] == a[:][1:1]
+    @test a[30:35] == a[:][30:35]
+    @test Tarang.rng_element(0, 1, 32, :complex_normal) == only(a[1])
+end

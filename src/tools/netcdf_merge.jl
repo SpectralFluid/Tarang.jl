@@ -75,29 +75,13 @@ struct NetCDFMerger
         # out/snap_s1/snap_s1_p<rank>.nc instead of silently finding nothing.
         set_pattern = "$(base_name)_s$(set_number)"
         set_name = basename(set_pattern)
-        search_dir = "."
-        
-        # Look for files in set directory
-        set_dir = joinpath(search_dir, set_pattern)
-        if isdir(set_dir)
-            search_dir = set_dir
-        end
-        
-        processor_files = String[]
-        for file in readdir(search_dir, join=true)
-            # Match pattern more precisely: handler_s#_p#.nc
-            m = match(r"_p(\d+)\.nc$", basename(file))
-            if occursin("$(set_name)_p", basename(file)) && m !== nothing
-                push!(processor_files, file)
-            end
-        end
+        set_dir = set_pattern
+        search_dir = isdir(set_dir) ? set_dir : dirname(abspath(set_pattern))
+        processor_files = isdir(search_dir) ?
+            [file for file in readdir(search_dir; join=true)
+             if isfile(file) && _merge_rank_filename(basename(file), set_name)] : String[]
+        sort!(processor_files; by=_processor_rank_from_path)
 
-        # Sort by processor number (safe: we already verified match exists)
-        sort!(processor_files, by=f -> begin
-            m = match(r"_p(\d+)\.nc$", basename(f))
-            m !== nothing ? parse(Int, m.captures[1]) : 0
-        end)
-        
         # Determine output filename (matching Tarang convention)
         if isempty(output_name)
             if isdir(set_dir)
@@ -112,6 +96,11 @@ struct NetCDFMerger
         new(base_name, set_number, processor_files, output_file, 
             merge_mode, cleanup, verbose)
     end
+end
+
+function _merge_rank_filename(name::AbstractString, set_name::AbstractString)
+    prefix = set_name * "_p"
+    return startswith(name, prefix) && occursin(r"^[0-9]+\.nc\z", chopprefix(name, prefix))
 end
 
 function _processor_rank_from_path(path::String)
@@ -197,6 +186,37 @@ function validate_merger_inputs!(merger::NetCDFMerger)
     return infos
 end
 
+# Use the committed prefix for every record-bearing variable, including the
+# time coordinates. Legacy sets with no commit markers use their stored length.
+function _merge_record_counts(files, infos)
+    commits = [(_global_integer_attribute(info, "committed_writes"),
+                _global_integer_attribute(info, "committed_total_writes")) for info in infos]
+    all(==(first(commits)), commits) || error("Processor files disagree on committed write counts")
+    committed, total = first(commits)
+    counts = Dict{Tuple{String,String},Vector{Int}}()
+    if committed === nothing
+        total === nothing || error("Missing committed_writes for merge")
+        return counts
+    end
+    committed > 0 || error("No committed records to merge")
+    total === nothing || total >= committed || error("Invalid committed_total_writes for merge")
+    for (file, info) in zip(files, infos), var in info.vars
+        isempty(var.dim_names) && continue
+        first(var.dim_names) == "sim_time" || continue
+        committed <= first(var.dim_lengths) || error(
+            "'$file' has fewer than $committed committed records for '$(var.name)'")
+        count = copy(var.dim_lengths)
+        count[1] = committed
+        counts[(file, var.name)] = count
+    end
+    return counts
+end
+
+function _read_merge_variable(file, name, file_info)
+    count = get(file_info["record_counts"], (file, name), nothing)
+    return read_netcdf_variable(file, name; count)
+end
+
 function netcdf_file_info(file::String)
     NetCDF.open(file) do nc
         dims = [
@@ -205,7 +225,7 @@ function netcdf_file_info(file::String)
         ]
         vars = Any[
             (
-                name=var.name,
+                name=var.name, group="", element_type=eltype(var),
                 atts=Dict{Any, Any}(var.atts),
                 dim_names=[dim.name for dim in var.dim],
                 dim_lengths=[Int(dim.dimlen) for dim in var.dim],
@@ -213,12 +233,19 @@ function netcdf_file_info(file::String)
             for var in values(nc.vars)
         ]
 
-        known_names = Set(v.name for v in vars)
+        positions = Dict(v.name => i for (i, v) in pairs(vars))
+        # Match read_netcdf_variable when a legacy root variable and a grouped
+        # variable share a name. Keep the original enumeration position.
         for group in (NETCDF_TIME_GROUP, NETCDF_GRIDS_GROUP, NETCDF_VARS_GROUP)
             for var_name in group_variable_names(file, group)
-                var_name in known_names && continue
-                push!(vars, group_variable_metadata(file, group, var_name))
-                push!(known_names, var_name)
+                metadata = group_variable_metadata(file, group, var_name)
+                i = get(positions, var_name, 0)
+                if i == 0
+                    push!(vars, metadata)
+                    positions[var_name] = length(vars)
+                else
+                    vars[i] = metadata
+                end
             end
         end
 
@@ -362,12 +389,7 @@ function reconstruct_spatial_coordinate(merger::NetCDFMerger, coord_var::String,
         indices = coordinate_indices(var_info, coord_var)
         indices === nothing && continue
 
-        data_shape = try
-            size(read_netcdf_variable(file, source_var))
-        catch err
-            _netcdf_absence(err) || rethrow()
-            continue
-        end
+        data_shape = Tuple(var_info.dim_lengths)
         global_shape = normalize_global_shape(get(var_info.atts, "global_shape", nothing), data_shape)
         global_shape === nothing && continue
         indices.global_dim_index <= length(global_shape) || continue
@@ -402,7 +424,7 @@ end
 """
 Get metadata from all processor files to understand data structure
 """
-function analyze_processor_files(merger::NetCDFMerger)
+function analyze_processor_files(merger::NetCDFMerger, infos=netcdf_file_info.(merger.processor_files))
     if isempty(merger.processor_files)
         error("No processor files found for $(merger.base_name)_s$(merger.set_number)")
     end
@@ -413,7 +435,9 @@ function analyze_processor_files(merger::NetCDFMerger)
     
     # Analyze first file to get structure
     first_file = merger.processor_files[1]
-    info = netcdf_file_info(first_file)
+    info = first(infos)
+    file_info["source_metadata"] = infos
+    file_info["record_counts"] = _merge_record_counts(merger.processor_files, infos)
     
     if merger.verbose
         println("  Sample file: $(basename(first_file))")
@@ -437,16 +461,26 @@ function analyze_processor_files(merger::NetCDFMerger)
     time_info = Dict{String, Int}()
     
     for coord in time_coords
-        try
-            data = read_netcdf_variable(first_file, coord)
-            time_info[coord] = length(data)
-        catch err
-            # An absent coordinate has length 0; any other failure is real.
-            _netcdf_absence(err) || rethrow()
-            time_info[coord] = 0
+        present = [any(v -> v.name == coord, source.vars) for source in infos]
+        first_present = first(present)
+        if coord != "wall_time"
+            all(==(first_present), present) ||
+                error("Processor files disagree on the presence of '$coord'")
+        end
+        time_info[coord] = 0
+        first_present || continue
+        data = _read_merge_variable(first_file, coord, file_info)
+        time_info[coord] = length(data)
+        # Each process has its own wall clock. All simulation clocks identify
+        # the same committed records on every rank, including legacy flat files.
+        if coord != "wall_time"
+            for file in Iterators.drop(merger.processor_files, 1)
+                _read_merge_variable(file, coord, file_info) == data ||
+                    error("Processor '$file' disagrees on committed '$coord' records")
+            end
         end
     end
-    
+
     # Find data variables (exclude coordinate variables)
     data_vars = String[]
     coord_vars = String[]
@@ -466,7 +500,7 @@ function analyze_processor_files(merger::NetCDFMerger)
     expected_output_shapes = Dict{String, Tuple}()
     for var_name in data_vars
         var_info = only(filter(v -> v.name == var_name, info.vars))
-        source_shape = Tuple(var_info.dim_lengths)
+        source_shape = Tuple(get(file_info["record_counts"], (first_file, var_name), var_info.dim_lengths))
         if merger.merge_mode == SIMPLE_CONCAT
             expected_output_shapes[var_name] = (source_shape..., length(merger.processor_files))
         else
@@ -501,7 +535,7 @@ function merge_time_coordinates!(merger::NetCDFMerger, output_file::String, file
     for coord_name in time_coords
         if get(file_info["time_info"], coord_name, 0) > 0
             # Read time data from first processor (should be identical across all)
-            time_data = read_netcdf_variable(merger.processor_files[1], coord_name)
+            time_data = _read_merge_variable(merger.processor_files[1], coord_name, file_info)
 
             # Create time coordinate (nccreate must be called before ncwrite)
             group_nccreate(output_file, NETCDF_TIME_GROUP, coord_name, "sim_time", length(time_data),
@@ -595,18 +629,18 @@ function verify_merged_output!(output_file::String, file_info::Dict)
         "found $(sort!(collect(actual)))")
     for (coord_name, expected_count) in file_info["time_info"]
         expected_count > 0 || continue
-        actual_count = length(vec(read_netcdf_variable(output_file, coord_name)))
+        actual_count = prod(group_variable_metadata(output_file, NETCDF_TIME_GROUP, coord_name).dim_lengths)
         actual_count == expected_count || error(
             "Merged '$coord_name' has $actual_count records; expected $expected_count")
     end
     sim_records = get(file_info["time_info"], "sim_time", 0)
     for var_name in expected
-        data = read_netcdf_variable(output_file, var_name)
+        shape = Tuple(group_variable_metadata(output_file, NETCDF_VARS_GROUP, var_name).dim_lengths)
         expected_shape = file_info["expected_output_shapes"][var_name]
-        size(data) == expected_shape || error(
-            "Merged '$var_name' has shape $(size(data)); expected $expected_shape")
-        sim_records == 0 || size(data, 1) == sim_records || error(
-            "Merged '$var_name' has $(size(data, 1)) records; expected $sim_records")
+        shape == expected_shape || error(
+            "Merged '$var_name' has shape $shape; expected $expected_shape")
+        sim_records == 0 || first(shape) == sim_records || error(
+            "Merged '$var_name' has $(first(shape)) records; expected $sim_records")
     end
     return true
 end
@@ -642,7 +676,7 @@ function merge_variable_concat!(merger::NetCDFMerger, output_file::String, var_n
     dim_names = String[]
     
     for (i, file) in enumerate(merger.processor_files)
-        data = read_netcdf_variable(file, var_name)
+        data = _read_merge_variable(file, var_name, file_info)
         push!(all_data, data)
 
         if i == 1
@@ -705,240 +739,119 @@ function merge_variable_concat!(merger::NetCDFMerger, output_file::String, var_n
     merger.verbose && println("    Concatenated $(length(all_data)) processor datasets")
 end
 
-"""
-Reconstruction merge: reconstruct global field from distributed data following Tarang patterns.
-This reconstructs the global field using spatial domain decomposition information from each processor.
-Based on Tarang post:merge_data() function (lines 317-342).
-"""
+# Slabs must be disjoint and contained in the declared domain. Under those two
+# conditions equality of volumes proves complete coverage, even for irregular
+# multidimensional decompositions; no field-sized coverage mask is needed.
+function _reconstruction_slabs(files, var_name, file_info, shape)
+    volume = foldl(Base.checked_mul, shape; init=1)
+    covered = 0
+    slabs = map(files, file_info["source_metadata"]) do file, info
+        var = only(v for v in info.vars if v.name == var_name)
+        local_shape = get(file_info["record_counts"], (file, var_name), var.dim_lengths)
+        declared = normalize_global_shape(get(var.atts, "global_shape", nothing), Tuple(local_shape))
+        if declared === nothing
+            length(files) == 1 || error("Missing global_shape for '$var_name' in '$file'")
+        else
+            declared == shape || error("Processor files disagree on global_shape for '$var_name'")
+        end
+        start = _int_vector_from_attr(get(var.atts, "start", get(var.atts, "domain_start", nothing)))
+        count = _int_vector_from_attr(get(var.atts, "count", get(var.atts, "domain_count", nothing)))
+        if start === nothing && count === nothing && length(files) == 1
+            start, count = zeros(Int, length(shape)), local_shape
+        end
+        start !== nothing && count !== nothing || error("Missing start/count for '$var_name' in '$file'")
+        n = length(shape)
+        length(local_shape) == n && length(start) == length(count) <= n ||
+            error("Invalid slab rank for '$var_name' in '$file'")
+        leading = n - length(start)
+        offset = vcat(zeros(Int, leading), start)
+        for d in 1:n
+            extent = local_shape[d]
+            expected = d <= leading ? shape[d] : count[d-leading]
+            extent == expected && 0 <= extent <= shape[d] && 0 <= offset[d] <= shape[d] - extent ||
+                error("Invalid slab extent for '$var_name' in '$file'")
+        end
+        return (; file, var, offset, extent=local_shape)
+    end
+    for (i, slab) in pairs(slabs)
+        slab_volume = foldl(Base.checked_mul, slab.extent; init=1)
+        slab_volume == 0 && continue
+        covered = Base.checked_add(covered, slab_volume)
+        for j in 1:i-1
+            other = slabs[j]
+            overlap = all(eachindex(slab.offset)) do d
+                max(slab.offset[d], other.offset[d]) <
+                    min(slab.offset[d] + slab.extent[d], other.offset[d] + other.extent[d])
+            end
+            overlap && error("Overlapping slabs for '$var_name' in '$(slab.file)' and '$(other.file)'")
+        end
+    end
+    covered == volume || error("Incomplete reconstruction of '$var_name': $covered of $volume points covered")
+    return slabs, volume
+end
+
+# Transfer contiguous Julia-order tiles through one host buffer. The input and
+# output variable ranks and extents on their open handles are checked before any
+# C call receives index pointers. Only the committed prefix enters the iterator.
+function _stream_reconstruction_slab!(buffer, output, global_shape, slab, var_name)
+    isempty(buffer) && return
+    with_netcdf_file(slab.file, NetCDF.NC_NOWRITE) do ncid
+        input = group_var_id(ncid, slab.var.group, var_name)
+        nc_type, stored = _group_var_type_and_shape(input...)
+        T = NetCDF.nctype2jltype[nc_type]
+        # Preserve Julia's checked conversions for legacy rank files with
+        # differing numeric types, including rejection of fractional integers.
+        source = T === eltype(buffer) ? buffer : Vector{T}(undef, length(buffer))
+        extent = slab.extent
+        _validate_vara_indices(ones(Int, length(extent)), extent, stored, var_name)
+        _validate_vara_indices(slab.offset .+ 1, extent, global_shape, var_name)
+        any(iszero, extent) && return
+        capacity = length(buffer)
+        tile = copy(extent)
+        for d in eachindex(tile)
+            tile[d] = min(tile[d], capacity)
+            capacity = div(capacity, tile[d])
+        end
+        ranges = map((t, n) -> 0:t:n-1, tile, extent)
+        rank = length(extent)
+        src, dst, counts = (Vector{Csize_t}(undef, rank) for _ in 1:3)
+        for origin in Iterators.product(ranges...)
+            for d in 1:rank
+                index = rank + 1 - d
+                src[index] = origin[d]
+                dst[index] = origin[d] + slab.offset[d]
+                counts[index] = min(tile[d], extent[d] - origin[d])
+            end
+            _group_get_vara!(input..., src, counts, source)
+            if source !== buffer
+                copyto!(buffer, 1, source, 1, Int(prod(counts)))
+            end
+            _group_put_vara(output..., dst, counts, buffer)
+        end
+    end
+end
+
+"""Reconstruct a distributed field into the staged output using a bounded transfer buffer."""
 function merge_variable_reconstruct!(merger::NetCDFMerger, output_file::String, var_name::String, file_info::Dict)
-    merger.verbose && println("    Reconstructing global field for $var_name")
-    
-    # Determine global field shape and collect processor data with domain info
-    processor_data = Any[]
-    var_attrs = Dict{String, Any}()
-    data_type = Float64
-    global_shape = nothing
-    dim_names = String[]
-    
-    # First pass: collect metadata and determine global shape
-    for (i, file) in enumerate(merger.processor_files)
-        try
-            # Read variable data
-            data = read_netcdf_variable(file, var_name)
-            
-            # Try to read domain decomposition information (Tarang style)
-            start_indices = nothing
-            count_indices = nothing
-            source_dim_names = nothing
-            source_global_shape = nothing
-            
-            try
-                # Look for Tarang-style attributes: 'start' and 'count'
-                info = netcdf_file_info(file)
-                for var_info in info.vars
-                    if var_info.name == var_name
-                        source_dim_names = var_info.dim_names
-                        # Try different attribute name conventions
-                        start_indices = _int_vector_from_attr(get(var_info.atts, "start", nothing))
-                        count_indices = _int_vector_from_attr(get(var_info.atts, "count", nothing))
-                        
-                        if start_indices === nothing
-                            start_indices = _int_vector_from_attr(get(var_info.atts, "domain_start", nothing))
-                            count_indices = _int_vector_from_attr(get(var_info.atts, "domain_count", nothing))
-                        end
-                        
-                        # If we have global shape info, use it
-                        if haskey(var_info.atts, "global_shape")
-                            source_global_shape = normalize_global_shape(
-                                var_info.atts["global_shape"], size(data))
-                            global_shape = source_global_shape
-                        end
-                        break
-                    end
-                end
-            catch e
-                merger.verbose && println("      Warning: Could not read domain info from $(basename(file)): $e")
-            end
-            
-            # Store processor data with domain information
-            proc_info = Dict(
-                "data" => data,
-                "start" => start_indices,
-                "count" => count_indices,
-                "global_shape" => source_global_shape,
-                "file" => file
-            )
-            push!(processor_data, proc_info)
-            
-            # Set up metadata from first file
-            if i == 1
-                var_attrs["long_name"] = var_name
-                var_attrs["standard_name"] = var_name
-                var_attrs["reconstruction_method"] = "spatial_domain_decomposition"
-                data_type = eltype(data)
-                
-                # Create dimension names following NetCDF conventions
-                data_shape = size(data)
-                if source_dim_names !== nothing && length(source_dim_names) == length(data_shape)
-                    dim_names = String.(source_dim_names)
-                else
-                    dim_names = ["sim_time"]  # First dimension is usually time
-                    for j in 2:length(data_shape)
-                        push!(dim_names, "$(var_name)_dim$(j-1)")
-                    end
-                end
-                
-                # If no global shape found, warn and fall back to first processor's shape.
-                # This likely means only 1/N of the domain is captured.
-                if global_shape === nothing
-                    global_shape = data_shape
-                    @warn "No global_shape metadata found for '$var_name'. " *
-                          "Using single-processor shape $data_shape — the merged file " *
-                          "may contain only a fraction of the full domain." maxlog=1
-                end
-            end
-            
-        catch e
-            error("Could not read '$var_name' from '$(basename(file))': " *
-                  sprint(showerror, e))
+    shape = file_info["expected_output_shapes"][var_name]
+    slabs, volume = _reconstruction_slabs(merger.processor_files, var_name, file_info, shape)
+    first_var = first(slabs).var
+    attrs = Dict("long_name" => var_name, "standard_name" => var_name,
+                 "reconstruction_method" => "spatial_domain_decomposition",
+                 "reconstruction_coverage" => "$volume/$volume points covered")
+    dims = collect(Iterators.flatten(zip(first_var.dim_names, shape)))
+    T = first_var.element_type
+    group_nccreate(output_file, NETCDF_VARS_GROUP, var_name, dims...; t=T, atts=attrs)
+    capacity = min(maximum(s -> prod(s.extent), slabs), div(1024^2, sizeof(T)))
+    buffer = Vector{T}(undef, capacity)
+    with_netcdf_file(output_file, NetCDF.NC_WRITE) do ncid
+        output = group_var_id(ncid, NETCDF_VARS_GROUP, var_name)
+        _, actual = _group_var_type_and_shape(output...)
+        Tuple(actual) == shape || error("Invalid output dimensions for '$var_name'")
+        for slab in slabs
+            _stream_reconstruction_slab!(buffer, output, actual, slab, var_name)
         end
     end
-    
-    if isempty(processor_data)
-        merger.verbose && println("    No data found for $var_name")
-        return
-    end
-
-    if length(processor_data) > 1
-        all(p -> p["start"] !== nothing && p["count"] !== nothing,
-            processor_data) || error(
-                "Cannot reconstruct '$var_name' from multiple processors without " *
-                "explicit start/count slab metadata; use SIMPLE_CONCAT for rank-wise data")
-        all(p -> p["global_shape"] !== nothing, processor_data) || error(
-                "Cannot verify reconstruction of '$var_name': one or more processors " *
-                "lack global_shape metadata")
-        length(unique([p["global_shape"] for p in processor_data])) == 1 || error(
-                "Processor files disagree on global_shape for '$var_name'")
-    end
-
-    # Attempt to infer start/count metadata if missing
-    has_domain_info = any(p["start"] !== nothing && p["count"] !== nothing for p in processor_data)
-    if !has_domain_info
-        inferred_shape = infer_slab_decomposition!(processor_data, merger)
-        if inferred_shape !== nothing
-            merger.verbose && println("      Inferred slab decomposition for missing domain info")
-            if global_shape === nothing
-                global_shape = inferred_shape
-            end
-        end
-    end
-    
-    # Determine final global shape
-    if global_shape === nothing
-        # Fall back to estimating global shape
-        merger.verbose && println("      No global shape info found, estimating...")
-        sample_shape = size(processor_data[1]["data"])
-        
-        # For spectral methods, spatial dimensions are often distributed
-        # Estimate by checking if we have spatial domain info
-        has_domain_info = any(p["start"] !== nothing && p["count"] !== nothing for p in processor_data)
-        
-        if has_domain_info
-            # Try to determine global shape from domain decomposition
-            max_extents = collect(sample_shape)  # Convert tuple to mutable array
-            for proc_info in processor_data
-                if proc_info["start"] !== nothing && proc_info["count"] !== nothing
-                    start = proc_info["start"]
-                    count = proc_info["count"]
-                    # Update maximum extents (skip time dimension)
-                    for i in 2:length(max_extents)
-                        if i-1 <= length(start)
-                            max_extents[i] = max(max_extents[i], start[i-1] + count[i-1])
-                        end
-                    end
-                end
-            end
-            global_shape = tuple(max_extents...)
-        else
-            global_shape = sample_shape
-        end
-    end
-    
-    # Initialize global reconstructed field
-    reconstructed_data = zeros(data_type, global_shape)
-    coverage_mask = falses(global_shape)
-    
-    merger.verbose && println("      Reconstructing to global shape: $global_shape")
-    
-    # Reconstruct global field following Tarang merge_data pattern
-    for proc_info in processor_data
-        data = proc_info["data"]
-        start_indices = proc_info["start"]
-        count_indices = proc_info["count"]
-        
-        if start_indices !== nothing && count_indices !== nothing
-            # Use Tarang-style spatial slicing (post:339)
-            try
-                # Skip time dimension (index 1), apply to spatial dimensions
-                spatial_slices = Any[]
-                push!(spatial_slices, Colon())  # Time dimension - take all
-                
-                for (s, c) in zip(start_indices, count_indices)
-                    push!(spatial_slices, (s+1):(s+c))  # Convert to 1-based indexing
-                end
-                
-                # Fill global array at correct spatial location
-                slices = tuple(spatial_slices...)
-                if size(data) == size(reconstructed_data[slices...])
-                    any(coverage_mask[slices...]) && error(
-                        "Overlapping slabs while reconstructing '$var_name': " *
-                        "$(basename(proc_info["file"])) overlaps prior coverage at $slices")
-                    reconstructed_data[slices...] = data
-                    coverage_mask[slices...] .= true
-                    merger.verbose && println("        Placed data from $(basename(proc_info["file"])) at $slices")
-                else
-                    error("Slab shape mismatch for '$var_name' in " *
-                          "$(basename(proc_info["file"])): expected " *
-                          "$(size(reconstructed_data[slices...])), got $(size(data))")
-                end
-            catch e
-                error("Could not place '$var_name' slab from " *
-                      "'$(basename(proc_info["file"]))': $(sprint(showerror, e))")
-            end
-        else
-            # No domain decomposition info - fall back to simple overlay/averaging
-            merger.verbose && println("        No spatial decomposition info for $(basename(proc_info["file"])), using fallback")
-            if size(data) == size(reconstructed_data)
-                # Add data where we don't have coverage
-                mask = .!coverage_mask
-                reconstructed_data[mask] = data[mask]
-                coverage_mask[mask] .= true
-            end
-        end
-    end
-    
-    # Handle uncovered regions
-    uncovered_count = count(!, coverage_mask)
-    if uncovered_count > 0
-        error("Incomplete reconstruction of '$var_name': $uncovered_count of " *
-              "$(length(coverage_mask)) points are not covered by any processor")
-    end
-
-    # Create variable in output file
-    var_attrs["reconstruction_coverage"] = "$(count(coverage_mask))/$(length(coverage_mask)) points covered"
-    dim_sizes = [size(reconstructed_data)...]
-
-    # Build alternating dim_name, dim_size pairs for nccreate
-    dim_args = Any[]
-    for (dn, ds) in zip(dim_names, dim_sizes)
-        push!(dim_args, dn)
-        push!(dim_args, ds)
-    end
-    group_nccreate(output_file, NETCDF_VARS_GROUP, var_name, dim_args..., t=data_type, atts=var_attrs)
-    
-    group_ncwrite(reconstructed_data, output_file, NETCDF_VARS_GROUP, var_name)
-    
-    merger.verbose && println("    Reconstructed global field from $(length(processor_data)) processors")
 end
 
 """
@@ -968,7 +881,7 @@ function merge_variable_domain_decomp!(merger::NetCDFMerger, output_file::String
     for (i, file) in enumerate(merger.processor_files)
         try
             # Read variable data
-            data = read_netcdf_variable(file, var_name)
+            data = _read_merge_variable(file, var_name, file_info)
             
             # Read layout information (following Tarang post:281)
             layout_info = Dict{String, Any}()
@@ -1093,7 +1006,7 @@ function merge_files!(merger::NetCDFMerger)
 
     # Validate every source, the declared rank set, and output/source separation
     # before removing or creating anything. A failed preflight must be read-only.
-    try
+    infos = try
         validate_merger_inputs!(merger)
     catch e
         @error "Refusing unsafe/incomplete merge: $e"
@@ -1101,40 +1014,21 @@ function merge_files!(merger::NetCDFMerger)
     end
     
     try
-        # Analyze input files
-        file_info = analyze_processor_files(merger)
-        
-        # Remove existing output file
-        if isfile(merger.output_file)
-            rm(merger.output_file)
+        file_info = analyze_processor_files(merger, infos)
+        output_dir = dirname(abspath(merger.output_file))
+        mkpath(output_dir)
+        mktempdir(output_dir) do staging
+            file = joinpath(staging, "merged.nc")
+            create_empty_netcdf4_file!(file)
+            merge_time_coordinates!(merger, file, file_info)
+            merge_spatial_coordinates!(merger, file, file_info)
+            merge_data_variables!(merger, file, file_info)
+            attrs = Dict(string(k) => string(v) for (k, v) in file_info["global_attrs"])
+            ncputatt(file, "global", attrs)
+            verify_merged_output!(file, file_info)
+            _rename_output_path(file, merger.output_file)
         end
-        
-        # Create output directory if needed
-        output_dir = dirname(merger.output_file)
-        if !isempty(output_dir) && !isdir(output_dir)
-            mkpath(output_dir)
-        end
-        create_empty_netcdf4_file!(merger.output_file)
-        
-        # Merge time coordinates
-        merge_time_coordinates!(merger, merger.output_file, file_info)
-        
-        # Merge spatial coordinates
-        merge_spatial_coordinates!(merger, merger.output_file, file_info)
-        
-        # Merge data variables
-        merge_data_variables!(merger, merger.output_file, file_info)
-        
-        # Add global attributes to merged file. Failure means the artifact is not
-        # complete and therefore must not authorize source cleanup.
-        string_attrs = Dict{String, Any}()
-        for (att_name, att_value) in file_info["global_attrs"]
-            string_attrs[string(att_name)] = string(att_value)
-        end
-        ncputatt(merger.output_file, "global", string_attrs)
 
-        verify_merged_output!(merger.output_file, file_info)
-        
         merger.verbose && println("Merge completed successfully!")
         merger.verbose && println("   Output file size: $(round(filesize(merger.output_file)/1024/1024, digits=2)) MB")
         
@@ -1147,10 +1041,6 @@ function merge_files!(merger::NetCDFMerger)
         
     catch e
         @error "Failed to merge files: $e"
-        # Clean up partial output file
-        if isfile(merger.output_file)
-            rm(merger.output_file)
-        end
         return false
     end
 end
@@ -1177,7 +1067,8 @@ function cleanup_source_files!(merger::NetCDFMerger)
     # Try to remove empty set directory
     if !isempty(merger.processor_files)
         set_dir = dirname(merger.processor_files[1])
-        if isdir(set_dir) && isempty(readdir(set_dir))
+        if abspath(set_dir) == abspath("$(merger.base_name)_s$(merger.set_number)") &&
+           isdir(set_dir) && isempty(readdir(set_dir))
             try
                 rm(set_dir)
                 merger.verbose && println("   Removed empty directory: $(basename(set_dir))")
@@ -1296,48 +1187,24 @@ Returns a dictionary mapping handler names to available set numbers.
 """
 function find_mergeable_handlers(directory::String=".")
     handlers = Dict{String, Vector{Int}}()
-    
-    # Look for handler directories and files
-    for entry in readdir(directory, join=true)
-        entry_name = basename(entry)
-        
-        # Look for set directories (handler_s1, handler_s2, etc.)
-        # Use regex to match the last _s followed by digits to avoid ambiguity
-        # when handler names contain "_s" (e.g., "my_simulation_s1")
+    for entry in readdir(directory; join=true)
+        name = basename(entry)
         if isdir(entry)
-            match_result = match(r"^(.+)_s(\d+)$", entry_name)
-            if match_result !== nothing && !isempty(readdir(entry))
-                handler_name = match_result.captures[1]
-                set_number = parse(Int, match_result.captures[2])
-                if !haskey(handlers, handler_name)
-                    handlers[handler_name] = Int[]
-                end
-                push!(handlers[handler_name], set_number)
-            end
+            m = match(r"^(.+)_s([0-9]+)\z", name)
+            m === nothing && continue
+            any(file -> isfile(file) && _merge_rank_filename(basename(file), name),
+                readdir(entry; join=true)) || continue
+        else
+            m = match(r"^(.+)_s([0-9]+)_p[0-9]+\.nc\z", name)
+            m === nothing && continue
+            isfile(entry) || continue
         end
-        
-        # Also look for direct processor files (handler_s1_p0.nc format)
-        if isfile(entry) && occursin("_s", entry_name) && occursin("_p", entry_name) && endswith(entry_name, ".nc")
-            # Extract handler name and set number
-            match_result = match(r"^(.+)_s(\d+)_p\d+\.nc$", entry_name)
-            if match_result !== nothing
-                handler_name = match_result.captures[1]
-                set_number = parse(Int, match_result.captures[2])
-                if !haskey(handlers, handler_name)
-                    handlers[handler_name] = Int[]
-                end
-                if !(set_number in handlers[handler_name])
-                    push!(handlers[handler_name], set_number)
-                end
-            end
-        end
+        sets = get!(handlers, String(m.captures[1]), Int[])
+        push!(sets, parse(Int, m.captures[2]))
     end
-    
-    # Sort set numbers for each handler
-    for (handler, sets) in handlers
-        sort!(sets)
+    for sets in values(handlers)
+        sort!(unique!(sets))
     end
-    
     return handlers
 end
 

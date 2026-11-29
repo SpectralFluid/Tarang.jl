@@ -22,6 +22,12 @@ that survived is the rotating result pools, whose contract is documented in
 allocates, which is the intended behaviour, not a fallback.
 """
 function step!(solver::InitialValueSolver, dt::Real=solver.dt)
+    _advance_step!(solver, dt)
+    _write_scheduled_checkpoints!(solver)
+    return solver
+end
+
+function _advance_step!(solver::InitialValueSolver, dt::Real)
     dt = _checked_timestep(dt, solver.sim_time)
     start_time = time()
 
@@ -59,14 +65,25 @@ function step!(solver::InitialValueSolver, dt::Real=solver.dt)
     # Filters read public field handles; commit the state and clock first so
     # they see the completed solution even if a filter update then throws.
     _update_temporal_filters!(solver, dt)
-
     return solver
 end
 
-_callback_should_fire(interval::Integer, solver::InitialValueSolver, _::Float64) =
-    solver.iteration % interval == 0
-_callback_should_fire(interval::AbstractFloat, solver::InitialValueSolver, last_time::Float64) =
-    solver.sim_time - last_time >= interval
+function _write_scheduled_checkpoints!(solver::InitialValueSolver)
+    for writer in solver.checkpointers
+        if solver.iteration % writer.interval == 0
+            _write_checkpoint!(solver, writer)
+        end
+    end
+    return nothing
+end
+
+# Ordinals keep simulation-time callbacks anchored to the run's starting clock.
+# Allow a few ulps of clock error at an interval boundary.
+function _callback_period(interval::AbstractFloat, time, origin)
+    interval > 0 || throw(ArgumentError("simulation-time callback interval must be positive"))
+    elapsed = (time - origin) / interval
+    return floor(elapsed + 8eps(max(abs(time), abs(origin), interval)) / interval)
+end
 
 # Wall-time stop is checked (and Bcast for rank agreement) only every
 # `_WALL_CHECK_CADENCE` iterations rather than every step. The wall-clock budget
@@ -74,6 +91,10 @@ _callback_should_fire(interval::AbstractFloat, solver::InitialValueSolver, last_
 # and it cuts the per-step latency-bound Bcast by ~cadence×. `solver.iteration`
 # is rank-lockstep, so the gate is rank-uniform (no deadlock from divergence).
 const _WALL_CHECK_CADENCE = 16
+
+# A controller provided by the caller may carry its own restart policy.
+_resume_cfl_clock!(controller, solver) = nothing
+_begin_output_run!(handler, pickup) = nothing
 
 # Solver execution control
 """Check if solver should continue"""
@@ -105,7 +126,7 @@ end
 
 """
     run!(solver; stop_time=Inf, stop_iteration=typemax(Int), stop_wall_time=Inf,
-         callbacks=[], log_interval=100, progress=true)
+         callbacks=[], log_interval=100, progress=true, pickup=false, checkpoint_at_end=false)
 
 Run a simulation loop to completion with optional callbacks and progress reporting.
 
@@ -124,13 +145,24 @@ Use:
 run!(solver; stop_time=10.0, log_interval=100)
 ```
 
+# Checkpoint restart
+
+Register a `Checkpointer` with `add_checkpointer!`. Pass `pickup=true` to
+restore the writer's latest checkpoint, or `pickup=N` for a
+specific saved iteration. A checkpoint path can also be passed directly as
+`pickup=path`. Recreate the problem and its forcing before pickup. Stop times
+and iterations are absolute. A picked-up run begins output on its next step.
+Set `checkpoint_at_end=true` to save the final iteration, including when it
+falls between scheduled writes. With no registered writer this replaces
+`checkpoint.nc` (the `checkpoint/` directory under MPI).
+
 # Callbacks
 
 Callbacks are `(interval, function)` tuples. The function receives the solver:
 ```julia
 run!(solver; stop_time=10.0, callbacks=[
     (10,  s -> @info "Energy: \$(energy(s))"),
-    (100, s -> save_checkpoint(s))
+    (100, s -> @info "Reached iteration \$(s.iteration)")
 ])
 ```
 
@@ -146,7 +178,26 @@ function run!(solver::InitialValueSolver;
               outputs::AbstractVector=Any[],
               callbacks::Vector=Pair[],
               log_interval::Integer=0,
-              progress::Bool=true)
+              progress::Bool=true,
+              pickup::Union{Bool,Integer,AbstractString}=false,
+              checkpoint_at_end::Bool=false)
+
+    if pickup !== false
+        if pickup isa AbstractString
+            load_state!(solver, pickup)
+        else
+            length(solver.checkpointers) == 1 || throw(ArgumentError(
+                "pickup by iteration requires exactly one registered Checkpointer; " *
+                "use add_checkpointer! or pass a checkpoint path to pickup"))
+            iteration = pickup === true ? :latest : pickup
+            restart!(solver, only(solver.checkpointers); iteration)
+        end
+        _resume_cfl_clock!(cfl, solver)
+        if progress
+            @info "Resuming from checkpoint at iteration $(solver.iteration), t=$(solver.sim_time)"
+        end
+    end
+    start_iteration = solver.iteration
 
     solver.stop_sim_time = Float64(stop_time)
     solver.stop_iteration = Int(stop_iteration)
@@ -162,8 +213,11 @@ function run!(solver::InitialValueSolver;
         end
     end
 
+    foreach(h -> _begin_output_run!(h, pickup), all_outputs)
+
     # Track last callback times for time-based intervals
-    last_callback_times = Float64[solver.sim_time for _ in callbacks]
+    callback_origin = solver.sim_time
+    callback_periods = zeros(Float64, length(callbacks))
 
     if progress
         @info "Starting simulation: dt=$(solver.dt), stop_time=$stop_time, stop_iteration=$stop_iteration"
@@ -173,14 +227,16 @@ function run!(solver::InitialValueSolver;
 
     # Write an initial snapshot (iteration 0) so the first frame is captured,
     # matching the typical manual `process!(h)` placed before the loop.
-    for h in all_outputs
-        process!(h)
+    if pickup === false
+        for h in all_outputs
+            process!(h)
+        end
     end
 
     while proceed(solver)
         # Adaptive timestep from a CFL controller, if supplied — lets CFL-driven
         # runs use run! too (no manual while-loop just to call compute_timestep).
-        step!(solver, cfl === nothing ? solver.dt : compute_timestep(cfl))
+        _advance_step!(solver, cfl === nothing ? solver.dt : compute_timestep(cfl))
 
         # Auto-process registered output handlers. Each handler gates its own
         # cadence (sim_dt/iter/wall_dt) via should_write, so this is a no-op on
@@ -193,7 +249,7 @@ function run!(solver::InitialValueSolver;
         # Log progress
         if log_interval > 0 && solver.iteration % log_interval == 0
             elapsed = time() - wall_start
-            rate = solver.iteration / max(elapsed, 1e-10)
+            rate = (solver.iteration - start_iteration) / max(elapsed, 1e-10)
             @info "Step $(solver.iteration), t=$(round(solver.sim_time; digits=6)), " *
                   "wall=$(round(elapsed; digits=1))s, rate=$(round(rate; digits=1)) steps/s"
         end
@@ -201,10 +257,28 @@ function run!(solver::InitialValueSolver;
         # Execute callbacks
         for (idx, cb) in enumerate(callbacks)
             interval, func = cb
-            should_fire = _callback_should_fire(interval, solver, last_callback_times[idx])
-            if should_fire
-                func(solver)
-                last_callback_times[idx] = solver.sim_time
+            if interval isa Integer
+                solver.iteration % interval == 0 && func(solver)
+            else
+                period = _callback_period(interval, solver.sim_time, callback_origin)
+                if period > callback_periods[idx]
+                    func(solver)
+                    callback_periods[idx] = period
+                end
+            end
+        end
+        _write_scheduled_checkpoints!(solver)
+    end
+
+    if checkpoint_at_end
+        if isempty(solver.checkpointers)
+            _write_checkpoint!(solver, Checkpointer("checkpoint"))
+        else
+            for writer in solver.checkpointers
+                # A step on the writer's cadence already published this generation.
+                if solver.iteration == start_iteration || solver.iteration % writer.interval != 0
+                    _write_checkpoint!(solver, writer)
+                end
             end
         end
     end
@@ -221,7 +295,7 @@ function run!(solver::InitialValueSolver;
 
     elapsed = time() - wall_start
     if progress
-        @info "Simulation complete: $(solver.iteration) steps, " *
+        @info "Simulation complete: $(solver.iteration - start_iteration) steps, iteration=$(solver.iteration), " *
               "t=$(round(solver.sim_time; digits=6)), wall=$(round(elapsed; digits=1))s"
     end
 
@@ -240,7 +314,7 @@ function solve!(solver::BoundaryValueSolver)
 end
 
 function _solve_bvp!(solver::BoundaryValueSolver, ::LinearBoundaryValueProblem)
-    solution = solve_linear!(solver)
+    solution = solve_linear!(solver; collect_scattered=false)
     solution === nothing || copy_solution_to_fields!(solver.state, solution)
 end
 
@@ -258,14 +332,14 @@ square tau system over the coupled (Chebyshev) dimension for one separable mode,
 so the single-mode operator matrices are correct. Falls back to the (legacy)
 global `L \\ F` solve only when no per-mode subproblems are available.
 """
-function solve_linear!(solver::BoundaryValueSolver)
+function solve_linear!(solver::BoundaryValueSolver; collect_scattered::Bool=true)
     sps = solver.subproblems
     gpu_state = any(_field_uses_gpu, solver.state)
     if !isempty(sps) && any(sp -> sp.L_min !== nothing, sps)
         _solve_bvp_per_subproblem!(solver)
-        # The per-subproblem solve has already scattered its solution into the
-        # fields. Avoid downloading it merely to satisfy the legacy vector return.
-        return gpu_state ? nothing : fields_to_vector(solver.state)
+        # The state is already updated. Only a direct CPU caller requesting
+        # the legacy solution vector needs to pack all the fields again.
+        return collect_scattered && !gpu_state ? fields_to_vector(solver.state) : nothing
     end
     gpu_state && error(
         "GPU linear boundary-value solve has no device-native subproblem path; " *
@@ -293,13 +367,14 @@ end
 
 # Build a solver for a subproblem's L_min, with SPQR → dense fallbacks for
 # rank-revealing / awkward tau systems (mirrors the InitialValueProblem `_get_or_build_lhs!`).
-function _bvp_lhs_solver(sp::Subproblem)
-    st = _subproblem_solver_type(sp.solver.base.matsolver)
+function _factor_bvp_matrix(sp::Subproblem, choice)
+    st = _subproblem_solver_type(choice)
+    kwargs = _subproblem_solver_kwargs(choice)
     try
-        return MatSolvers.solver_instance(st, sp.L_min)
+        return MatSolvers.solver_instance(st, sp.L_min; kwargs...)
     catch err
         if _gpu_subproblem_execution(sp)
-            pinned = _gpu_singular_factorization(sp, st, sp.L_min, (;), "boundary-value system")
+            pinned = _gpu_singular_factorization(sp, st, sp.L_min, kwargs, "boundary-value system")
             pinned !== nothing && return pinned
             error("GPU BVP factorization with $(st) failed; CPU SPQR/dense fallback is disabled. " *
                   "Original error: $(sprint(showerror, err))")
@@ -316,80 +391,74 @@ function _bvp_lhs_solver(sp::Subproblem)
     end
 end
 
+function _same_bvp_entries(A::SparseMatrixCSC, saved::SparseMatrixCSC)
+    return A.colptr == saved.colptr && rowvals(A) == rowvals(saved) &&
+           isequal(nonzeros(A), nonzeros(saved))
+end
+
+function _bvp_lhs_solver(sp::Subproblem)
+    choice = sp.solver.base.matsolver
+    # A Newton step builds a fresh Jacobian on every iteration.
+    sp.problem isa NonlinearBoundaryValueProblem && return _factor_bvp_matrix(sp, choice)
+    L = sp.L_min
+    cached = sp.runtime.bvp_solver
+    if cached !== nothing && cached.matrix === L && cached.choice === choice &&
+       _same_bvp_entries(L, cached.snapshot)
+        return cached.factor
+    end
+    factor = _factor_bvp_matrix(sp, choice)
+    # L_min is publicly mutable. Equality with an independent snapshot also
+    # detects in-place edits, including changes to its sparsity pattern.
+    sp.runtime.bvp_solver = _BVPFactorization(L, copy(L), choice, factor)
+    return factor
+end
+
 # Per-Fourier-mode steady solve: assemble each subproblem RHS (PDE forcing via
 # gather_eqn_F!, BC rows via gather_alg_F!/apply_bc_override!), solve, scatter.
-"""
-    _bvp_bulk_target_vars(state) -> Vector{Int}
+# A separate slot per RHS component keeps vector and scalar equation blocks
+# independent of state-variable order (including auxiliary tau variables).
+function _bulk_forcing_fields(problem, state, equations, rhs_key)
+    fields = ScalarField[]
+    targets = [Int[] for _ in problem.equation_data]
+    slots = IdDict{Any,Int}()
+    template = argmax(f -> length(f.bases), state)
+    for i in equations
+        eq = problem.equation_data[i]
+        expr = get(eq, rhs_key, nothing)
+        rhs_key == "F_expr" && expr === nothing && (expr = get(eq, "F", nothing))
+        _is_zero_F_expr(expr) && continue
+        value = evaluate_solver_expression(expr, problem.variables; layout=:g, template)
+        components = scalar_components(value)
+        n = sum(_coeff_space_dofs, components)
+        repetitions = value isa ScalarField && n > 0 ? div(eq.equation_size, n) : 1
+        n * repetitions == eq.equation_size || throw(DimensionMismatch(
+            "equation $i has $(eq.equation_size) rows, but its forcing has $n coefficients"))
+        for _ in 1:repetitions, component in components
+            slot = get!(slots, component) do
+                push!(fields, component)
+                length(fields)
+            end
+            push!(targets[i], slot)
+        end
+    end
+    return fields, targets
+end
 
-Indices of the state fields a steady BVP may use as forcing containers, one per
-bulk PDE equation.
-
-The containers only need to be DISTINCT and of the bulk shape — `gather_eqn_F!`
-places each one onto its own equation's rows, so the container's variable identity
-is irrelevant. For a coupled (Fourier×Chebyshev) problem the non-Fourier variables
-are the natural choice: they carry the coupled dimension, and picking them keeps a
-multi-field system from collapsing every equation's RHS onto one slot.
-
-A PURE-FOURIER problem has no non-Fourier variable, and selecting on that alone
-returned an empty list — so no equation got a target, no forcing was ever gathered,
-and `Δu = f` solved to exactly zero with no error and no warning, for a field, a
-scaled field, a sum, or a negation alike. Only a bare numeric literal survived,
-because it takes a different branch. Fall back to the spatial state fields, which
-already have the bulk shape.
-
-Zero-dimensional tau variables are excluded: they carry no spatial data and are not
-valid forcing containers.
-"""
-function _bvp_bulk_target_vars(state::Vector{<:ScalarField})
-    coupled = findall(f -> any(b -> !is_fourier_axis(b), f.bases), state)
-    isempty(coupled) || return coupled
-    return findall(f -> !isempty(f.bases), state)
+function _bulk_equation_indices(sp)
+    cheb = _subproblem_cheb_basis_from_sp(sp)
+    sizes = _subproblem_eqn_sizes(sp)
+    return findall(eachindex(sizes)) do i
+        cheb === nothing ? _equation_output_dofs(sp.problem.equation_data[i].lhs) > 1 :
+                           _is_bulk_eqn_size(sizes[i], cheb.meta.size)
+    end
 end
 
 function _solve_bvp_per_subproblem!(solver::BoundaryValueSolver)
     problem = solver.problem
     state = solver.state
     sps = solver.subproblems
-
-    # The InitialValueProblem forcing path is M-term-gated (`_subproblem_eqn_targets` returns []
-    # for equations without a time derivative), so for a steady BVP it places
-    # nothing. We therefore build BVP targets directly: the "bulk" PDE equations
-    # are the largest equation blocks (full coupled-dimension size); the small
-    # blocks are algebraic BC/constraint rows (handled by gather_alg_F! +
-    # apply_bc_override! below). Each bulk equation's RHS forcing is gathered onto
-    # the coupled (non-Fourier) variable's rows. The forcing is solution-
-    # independent for a linear BVP, so evaluating on the current state is exact.
-    # Each BULK PDE equation needs its OWN forcing container — a distinct field of
-    # the coupled/bulk shape. Targeting every bulk equation at a single `udix`
-    # (the first coupled field) made them overwrite one pde_F slot, so in a COUPLED
-    # MULTI-FIELD system every bulk equation received the LAST equation's RHS. Map
-    # the k-th bulk equation to the k-th coupled (non-Fourier) variable: distinct
-    # containers of the right shape. The container's variable identity is
-    # irrelevant — gather_eqn_F! places pde_F[ti] onto THIS equation's rows — only
-    # distinctness + shape matter. Single-field problems map to the same one var.
-    bulk_vars = _bvp_bulk_target_vars(state)
-    eqn_sizes = _subproblem_eqn_sizes(sps[1])
-    maxsz = isempty(eqn_sizes) ? 0 : maximum(eqn_sizes)
-
-    pde_F = Vector{Any}(nothing, length(state))
-    bvp_targets = Vector{Vector{Int}}(undef, length(problem.equation_data))
-    bulk_seen = 0
-    for (eq_idx, eq_data) in enumerate(problem.equation_data)
-        es = eq_idx <= length(eqn_sizes) ? eqn_sizes[eq_idx] : 0
-        if es == maxsz && es > 1 && !isempty(bulk_vars)
-            bulk_seen += 1
-            ti = bulk_vars[min(bulk_seen, length(bulk_vars))]
-            bvp_targets[eq_idx] = [ti]
-            F_expr = get(eq_data, "F_expr", nothing)
-            F_expr === nothing && (F_expr = get(eq_data, "F", nothing))
-            if F_expr !== nothing && !_is_zero_F_expr(F_expr)
-                pde_F[ti] = evaluate_solver_expression(F_expr, problem.variables;
-                                                       layout = :g, template = state[ti])
-            end
-        else
-            bvp_targets[eq_idx] = Int[]
-        end
-    end
+    pde_F, bvp_targets = _bulk_forcing_fields(problem, state,
+                                               _bulk_equation_indices(first(sps)), "F_expr")
 
     # Distributed Cheb-Fourier: the per-mode gather/scatter needs each rank to own
     # a subset of Fourier modes with FULL Chebyshev-COEFF columns, but the coeff
@@ -408,13 +477,13 @@ function _solve_bvp_per_subproblem!(solver::BoundaryValueSolver)
         # Override the M-gated target cache with the BVP bulk-equation targets.
         sp.runtime.eqn_targets = bvp_targets
         n_eq = size(sp.L_min, 1)
-        rhs = zeros(sp.dist.architecture, _subproblem_eltype(sp.dist.architecture), n_eq)
+        rhs = _sp_stage_vector!(sp, :bvp_rhs, n_eq)
         gather_eqn_F!(rhs, sp, solver, pde_F, state)
-        alg_f = similar(rhs)
+        alg_f = _sp_stage_vector!(sp, :bvp_algebraic_rhs, n_eq)
         gather_alg_F!(alg_f, sp)
         apply_bc_override!(rhs, alg_f, sp, 1.0)
 
-        x = similar(rhs, size(sp.L_min, 2))
+        x = _sp_stage_vector!(sp, :bvp_solution, size(sp.L_min, 2))
         _solve_cached_system!(x, _bvp_lhs_solver(sp), rhs)
         scatter_inputs(sp, x, state)
     end
@@ -474,25 +543,7 @@ function solve_nonlinear!(solver::BoundaryValueSolver)
                      ((fr === 0 || fr === nothing) ? origL[i] : origL[i] - fr)
     end
 
-    # PDE forcing targets: the largest equation block is the bulk PDE (targets the
-    # coupled variable); the small blocks are algebraic BC rows (left empty).
-    # Distinct forcing container per bulk equation (see solve_linear! above): map
-    # the k-th bulk PDE equation to the k-th coupled variable so a coupled
-    # multi-field system does not collapse every equation's RHS onto one slot.
-    bulk_vars = _bvp_bulk_target_vars(state)
-    eqn_sizes = _subproblem_eqn_sizes(sps[1])
-    maxsz = isempty(eqn_sizes) ? 0 : maximum(eqn_sizes)
-    bvp_targets = Vector{Vector{Int}}(undef, length(eqd))
-    bulk_seen = 0
-    for i in eachindex(eqd)
-        es = i <= length(eqn_sizes) ? eqn_sizes[i] : 0
-        if es == maxsz && es > 1 && !isempty(bulk_vars)
-            bulk_seen += 1
-            bvp_targets[i] = [bulk_vars[min(bulk_seen, length(bulk_vars))]]
-        else
-            bvp_targets[i] = Int[]
-        end
-    end
+    bulk_equations = _bulk_equation_indices(first(sps))
 
     x = fields_to_vector(state)
     converged = false
@@ -502,15 +553,8 @@ function solve_nonlinear!(solver::BoundaryValueSolver)
 
         # --- Residual F_sp (sp.L_min holds the LINEAR operator here) ---
         # nonlinear RHS forcing fields (e.g. u²+g) evaluated at the current state
-        pde_F = Vector{Any}(nothing, length(state))
-        for (i, ed) in enumerate(eqd)
-            isempty(bvp_targets[i]) && continue
-            rhs_expr = get(ed, "rhs", nothing)
-            rhs_expr === nothing && continue
-            ti = bvp_targets[i][1]
-            pde_F[ti] = evaluate_solver_expression(rhs_expr, problem.variables; layout=:g, template=state[ti])
-        end
-        F = Vector{Vector{ComplexF64}}(undef, length(sps))
+        pde_F, bvp_targets = _bulk_forcing_fields(problem, state,
+                                                   bulk_equations, "rhs")
         resnorm = 0.0
         # Distributed: state + forcing into the Cheb-local solve pencil, ONCE,
         # OUTSIDE the loop. State is read-only in this residual pass, so restore
@@ -518,24 +562,21 @@ function solve_nonlinear!(solver::BoundaryValueSolver)
         # collective); same for the discarded forcing fields.
         _res_state = to_solve_layout!(state, dist)
         _res_F = to_solve_layout!(pde_F, dist)
-        for (k, sp) in enumerate(sps)
-            if sp.L_min === nothing
-                F[k] = ComplexF64[]
-                continue
-            end
+        for sp in sps
+            sp.L_min === nothing && continue
             n_eq = size(sp.L_min, 1)
-            x_sp = zeros(ComplexF64, size(sp.L_min, 2))
+            x_sp = _sp_stage_vector!(sp, :bvp_state, size(sp.L_min, 2))
             gather_inputs!(x_sp, sp, state)
-            Lx = zeros(ComplexF64, n_eq)
-            _apply_subproblem_operator!(Lx, _subproblem_operator(sp, :L, x_sp), x_sp)
-            rhs = zeros(ComplexF64, n_eq)
+            residual = _sp_stage_vector!(sp, :bvp_residual, n_eq)
+            _apply_subproblem_operator!(residual, _subproblem_operator(sp, :L, x_sp), x_sp)
+            rhs = _sp_stage_vector!(sp, :bvp_rhs, n_eq)
             sp.runtime.eqn_targets = bvp_targets
             gather_eqn_F!(rhs, sp, solver, pde_F, state)
-            alg = zeros(ComplexF64, n_eq)
+            alg = _sp_stage_vector!(sp, :bvp_algebraic_rhs, n_eq)
             gather_alg_F!(alg, sp)
             apply_bc_override!(rhs, alg, sp, 1.0)
-            F[k] = Lx .- rhs
-            resnorm = max(resnorm, norm(F[k]))
+            _sp_axpy!(residual, -1.0, rhs)
+            resnorm = max(resnorm, norm(residual))
         end
         for (f, fft_pa) in _res_state; set_coeff_data!(f, fft_pa); end
         for (f, fft_pa) in _res_F; set_coeff_data!(f, fft_pa); end
@@ -566,13 +607,15 @@ function solve_nonlinear!(solver::BoundaryValueSolver)
         # State is gathered AND scattered (modified) here, so transpose into the
         # solve pencil before and back after (the scatter wrote the new coeffs).
         _step_state = to_solve_layout!(state, dist)
-        for (k, sp) in enumerate(sps)
+        for sp in sps
             sp.L_min === nothing && continue
-            x_sp = zeros(ComplexF64, size(sp.L_min, 2))
+            n_var = size(sp.L_min, 2)
+            x_sp = _sp_stage_vector!(sp, :bvp_state, n_var)
             gather_inputs!(x_sp, sp, state)
-            δ = Vector{ComplexF64}(undef, size(sp.L_min, 2))
-            _solve_cached_system!(δ, _bvp_lhs_solver(sp), F[k])
-            scatter_inputs(sp, x_sp .- δ, state)
+            δ = _sp_stage_vector!(sp, :bvp_correction, n_var)
+            _solve_cached_system!(δ, _bvp_lhs_solver(sp), sp.runtime.rk_buffers[(:bvp_residual, 0)])
+            _sp_axpy!(x_sp, -1.0, δ)
+            scatter_inputs(sp, x_sp, state)
         end
         from_solve_layout!(_step_state, dist)
 
@@ -653,7 +696,7 @@ function _eig_order(λ::AbstractVector, which::Symbol, target)
     return sortperm(λ; by = key)
 end
 
-"""Solve the generalized eigenvalue problem `L v = λ M v`.
+"""Solve the generalized eigenvalue problem `-L v = λ M v`.
 
 Solves PER-FOURIER-MODE on the square per-subproblem tau matrices (`sp.L_min`,
 `sp.M_min`), mirroring the BVP solver. The GLOBAL `L`/`M` are

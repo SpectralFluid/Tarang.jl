@@ -25,6 +25,13 @@ struct _SubproblemAlgebraicBlock
     bulk::Bool
 end
 
+struct _BVPFactorization
+    matrix::SparseMatrixCSC
+    snapshot::SparseMatrixCSC
+    choice::Any
+    factor::Any
+end
+
 mutable struct SubproblemRuntimeCache
     M_backend::Any
     L_backend::Any
@@ -67,6 +74,7 @@ mutable struct SubproblemRuntimeCache
     bc_fourier_indices::Union{Nothing, Tuple{Vararg{Int}}}
     bc_fourier_group::Union{Nothing, Tuple}
     mass_solver::Any
+    bvp_solver::Union{Nothing, _BVPFactorization}
     lhs_dirty::Dict{Float64, Bool}
     rk_buffers::Dict{_SubproblemRKBufferKey, _SubproblemVector}
     # Per-(subproblem,field) memo of the per-mode DOF count and coeff-select index.
@@ -93,6 +101,7 @@ mutable struct SubproblemRuntimeCache
     # (the per-mode IMEX LX stage history). Keyed by objectid(field); only state
     # fields that are actually scattered into ever get an entry.
     zero_dim_stash::Dict{UInt, _SubproblemVector}
+    bulk_constraint_rhs::Union{Nothing, _SubproblemVector}
 end
 
 SubproblemRuntimeCache() = SubproblemRuntimeCache(
@@ -103,13 +112,13 @@ SubproblemRuntimeCache() = SubproblemRuntimeCache(
     nothing, 0, nothing,
     nothing, nothing, false,
     nothing, nothing, nothing,
-    nothing,
+    nothing, nothing,
     Dict{Float64, Bool}(),
     Dict{_SubproblemRKBufferKey, _SubproblemVector}(),
     Dict{UInt, Int}(),
     Dict{UInt, Any}(),
     Dict{UInt, Union{Nothing, Tuple{Int, Int, Int}}}(),
-    Dict{UInt, _SubproblemVector}(),
+    Dict{UInt, _SubproblemVector}(), nothing,
 )
 
 # Cap for the per-field memo Dicts (field_size_cache / coeff_index_cache) so a long
@@ -182,6 +191,8 @@ mutable struct Subproblem
     bc_rows::Vector{Int}
     bulk_cols::Vector{Int}
     bc_cols::Vector{Int}
+    # Equation rows overridden by the algebraic RHS of an implicit stage.
+    constraint_rows::Vector{Int}
 end
 
 function combined_range(ranges)
@@ -247,7 +258,7 @@ function Subproblem(solver, subsystems::Tuple{Vararg{Subsystem}}, group::Tuple=S
         nothing, nothing,  # Buffers
         SubproblemRuntimeCache(),
         Dict{Float64, Any}(),  # LHS_solvers (keyed by a_ii for ESDIRK reuse)
-        Int[], Int[], Int[], Int[]  # bulk_rows, bc_rows, bulk_cols, bc_cols
+        Int[], Int[], Int[], Int[], Int[]  # geometric partition and constraint rows
     )
 
     # Set back-reference

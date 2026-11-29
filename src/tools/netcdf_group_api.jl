@@ -16,6 +16,23 @@
 # the ccalls it protects, reviewable as one unit.
 # ---------------------------------------------------------------------------
 
+# Julia 1.10 and 1.11 may fall back to copying after a failed filesystem rename.
+# Publish complete output in one operation, preserving the previous file on failure.
+function _rename_output_path(src, dst)
+    err = ccall(:jl_fs_rename, Int32, (Cstring, Cstring), src, dst)
+    @static if Sys.iswindows()
+        # Windows readers can briefly deny rename while HDF5 holds a handle.
+        # Keep publication atomic and allow a closing reader to release it.
+        for _ in 1:100
+            err in (Base.UV_EACCES, Base.UV_EBUSY, Base.UV_EPERM) || break
+            sleep(0.02)
+            err = ccall(:jl_fs_rename, Int32, (Cstring, Cstring), src, dst)
+        end
+    end
+    Base.uv_error("renaming output '$src' to '$dst'", err)
+    return nothing
+end
+
 function create_empty_netcdf4_file!(filename::String)
     ncid = Int32[0]
     NetCDF.nc_create(filename, NetCDF.NC_NETCDF4 | NetCDF.NC_CLOBBER, ncid)
@@ -220,36 +237,31 @@ function group_ncwrite(data::AbstractArray, filename::String, group::String, var
     return nothing
 end
 
-function _group_var_type_and_shape(gid::Integer, varid::Integer)
-    typep, shape, _ = _group_var_layout(gid, varid)
-    return typep, shape
+# Reading only needs the current dimensions. Unlimited flags are used for writes
+# that can extend a dimension and require an additional walk up the group tree.
+function _group_var_dimensions(gid::Integer, varid::Integer)
+    typep, rank = Int32[0], Int32[0]
+    dimids = Vector{Int32}(undef, NetCDF.NC_MAX_VAR_DIMS)
+    NetCDF.nc_inq_var(gid, varid, C_NULL, typep, rank, dimids, C_NULL)
+    resize!(dimids, rank[1])
+    reverse!(dimids)
+    shape = map(dimids) do dimid
+        len = Ref{Csize_t}(0)
+        NetCDF.nc_inq_dimlen(gid, dimid, len)
+        Int(len[])
+    end
+    return typep[1], shape, dimids
 end
 
-"""Element type, current shape, and per-dimension unlimited flags for a group variable.
+function _group_var_type_and_shape(gid::Integer, varid::Integer)
+    t, shape, _ = _group_var_dimensions(gid, varid)
+    return t, shape
+end
 
-The unlimited flags matter because an unlimited dimension's *current* length is not
-a bound: writing past it is how the dimension grows. A `sim_time` axis sits at
-length 0 until the first write."""
 function _group_var_layout(gid::Integer, varid::Integer)
-    typep = Int32[0]
-    ndimsp = Int32[0]
-    dimids = zeros(Int32, NetCDF.NC_MAX_VAR_DIMS)
-    natts = Int32[0]
-    NetCDF.nc_inq_var(gid, varid, C_NULL, typep, ndimsp, dimids, natts)
-
-    var_dimids = dimids[1:ndimsp[1]]
-    unlim = _group_unlimited_dimids(gid)
-
-    c_shape = Int[]
-    c_unlimited = Bool[]
-    for dimid in var_dimids
-        len = Csize_t[0]
-        NetCDF.nc_inq_dimlen(gid, dimid, len)
-        push!(c_shape, Int(len[1]))
-        push!(c_unlimited, dimid in unlim)
-    end
-
-    return typep[1], reverse(c_shape), reverse(c_unlimited)
+    t, shape, ids = _group_var_dimensions(gid, varid)
+    unlimited = _group_unlimited_dimids(gid)
+    return t, shape, map(in(unlimited), ids)
 end
 
 """Dimension ids that are unlimited and visible from `gid` — its own and its ancestors'.
@@ -334,7 +346,7 @@ function group_variable_metadata(filename::String, group::String, var_name::Stri
         end
 
         return (
-            name=var_name,
+            name=var_name, group=group, element_type=NetCDF.nctype2jltype[typep[1]],
             atts=Dict{Any, Any}(NetCDF.getatts_all(gid, varid, natts[1])),
             dim_names=reverse(dim_names),
             dim_lengths=reverse(dim_lengths),
@@ -404,7 +416,7 @@ function _validate_vara_indices(start_indices::Vector{Int}, count_indices::Vecto
         # not (reads) get the full extent check, because reading past the current
         # length of an unlimited dimension is genuinely out of bounds.
         is_unlimited = unlimited !== nothing && unlimited[i]
-        if !is_unlimited && s + c - 1 > shape[i]
+        if !is_unlimited && c > shape[i] - (s - 1)
             throw(ArgumentError(
                 "$context: start[$i] = $s with count[$i] = $c reads through index " *
                 "$(s + c - 1) of dimension $i, which has length $(shape[i])."))

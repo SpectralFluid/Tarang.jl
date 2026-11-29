@@ -282,20 +282,6 @@ function _evaluate_local_fourier_derivative!(result::ScalarField, operand::Scala
     end
 end
 
-"""
-    _write_to_grid_data!(result, deriv_g)
-
-Helper function to write derivative result to grid data, handling PencilArrays.
-"""
-function _write_to_grid_data!(result::ScalarField, deriv_g::AbstractArray)
-    result_grid = get_grid_data(result)
-    if isa(result_grid, PencilArrays.PencilArray)
-        parent(result_grid) .= deriv_g
-    else
-        result_grid .= deriv_g
-    end
-end
-
 # Cached FFT plans + complex work buffers for the DEVICE Fourier derivative,
 # keyed by (device token, local shape, axis, complex eltype). This single-workspace
 # cache requires one transforming Julia task at a time on each device.
@@ -431,17 +417,16 @@ end
 # dims, and complex eltype. Checkout removes a workspace until its caller returns
 # it, so overlapping calls never share buffers or depend on task/thread identity.
 # Locks protect the pool only; allocation, planning, and FFT execution run outside.
-const _DERIV_FFT_WS = Dict{Tuple, Vector{Any}}()
 const _DERIV_FFT_WS_LOCK = ReentrantLock()
 
 _deriv_workspace_key(data_g::AbstractArray, axis::Int, dims::Int) =
     (size(data_g), axis, dims, complex(float(real(eltype(data_g)))))
 
 """Check out exclusive CPU derivative scratch; return it with `_return_deriv_workspace!`."""
-function _get_deriv_workspace!(data_g::AbstractArray, axis::Int, dims::Int)
+function _get_deriv_workspace!(dist::Distributor, data_g::AbstractArray, axis::Int, dims::Int)
     key = _deriv_workspace_key(data_g, axis, dims)
     workspace = lock(_DERIV_FFT_WS_LOCK) do
-        idle = get(_DERIV_FFT_WS, key, nothing)
+        idle = get(dist.derivative_fft_buffers, key, nothing)
         idle === nothing || isempty(idle) ? nothing : pop!(idle)
     end
     workspace === nothing || return workspace
@@ -449,20 +434,15 @@ function _get_deriv_workspace!(data_g::AbstractArray, axis::Int, dims::Int)
     # FFTW protects planning with its own lock. Keep that potentially expensive
     # work outside our pool lock so other shapes and completed calls can proceed.
     CT = key[4]
-    RT = real(CT)
-    cin  = Array{CT}(undef, size(data_g))
-    fhat = Array{CT}(undef, size(data_g))
-    rout = Array{RT}(undef, size(data_g))
-    pf  = dims == 1 ? plan_fft(cin)   : plan_fft(cin, axis)
-    pin = dims == 1 ? plan_ifft(fhat) : plan_ifft(fhat, axis)
-    return (cin, fhat, rout, pf, pin)
+    cin = Array{CT}(undef, size(data_g))
+    return (cin, plan_fft!(cin, axis), plan_ifft!(cin, axis))
 end
 
 """Return a checked-out workspace after its last read, including on error."""
-function _return_deriv_workspace!(data_g::AbstractArray, axis::Int, dims::Int, workspace)
+function _return_deriv_workspace!(dist::Distributor, data_g::AbstractArray, axis::Int, dims::Int, workspace)
     key = _deriv_workspace_key(data_g, axis, dims)
     lock(_DERIV_FFT_WS_LOCK) do
-        push!(get!(() -> Any[], _DERIV_FFT_WS, key), workspace)
+        push!(get!(() -> Any[], dist.derivative_fft_buffers, key), workspace)
     end
     return nothing
 end
@@ -505,6 +485,20 @@ function _apply_deriv_mult!(fhat::AbstractArray, deriv_mult::AbstractVector, axi
     return fhat
 end
 
+function _cpu_deriv_exec!(dst, real_output, data_g, deriv_mult, axis, dims, data_shape, workspace)
+    buffer, forward, backward = workspace
+    copyto!(buffer, data_g)
+    forward * buffer
+    _apply_deriv_mult!(buffer, deriv_mult, axis, dims, data_shape)
+    backward * buffer
+    if real_output
+        dst .= real.(buffer)
+    else
+        dst .= buffer
+    end
+    return nothing
+end
+
 """
     evaluate_fourier_derivative_cpu!(result, data_g, deriv_mult, axis, dims, data_shape, layout)
 
@@ -512,24 +506,15 @@ CPU-specific implementation using optimized loops.
 """
 function evaluate_fourier_derivative_cpu!(result::ScalarField, data_g::AbstractArray, deriv_mult::AbstractVector, axis::Int, dims::Int, data_shape::Tuple, layout::Symbol)
     if dims in (1, 2, 3)
-        workspace = _get_deriv_workspace!(data_g, axis, dims)
+        workspace = _get_deriv_workspace!(result.dist, data_g, axis, dims)
         try
-            cin, fhat, rout, pf, pin = workspace
-            copyto!(cin, data_g)
-            mul!(fhat, pf, cin)
-            # The deriv-multiplier loop runs through a function barrier so it is
-            # not boxed (the workspace pool stores heterogeneous FFT plan types).
-            _apply_deriv_mult!(fhat, deriv_mult, axis, dims, data_shape)
-            mul!(cin, pin, fhat)   # cin = ifft(fhat) along axis (normalized)
-            if result.dtype <: Real
-                @inbounds @. rout = real(cin)
-                _write_to_grid_data!(result, rout)
-            else
-                _write_to_grid_data!(result, cin)
-            end
+            grid = get_grid_data(result)
+            dst = grid isa PencilArrays.PencilArray ? parent(grid) : grid
+            _cpu_deriv_exec!(dst, result.dtype <: Real, data_g, deriv_mult, axis, dims,
+                             data_shape, workspace)
             result.current_layout = :g
         finally
-            _return_deriv_workspace!(data_g, axis, dims, workspace)
+            _return_deriv_workspace!(result.dist, data_g, axis, dims, workspace)
         end
     else
         throw(ArgumentError("Fourier derivative only implemented for 1D, 2D, and 3D"))

@@ -55,3 +55,56 @@ function check_steady_boundary(arch; T=Float64, expected_solver=nothing, alloc_b
         close(dist)
     end
 end
+
+include("solver_surface_cases.jl")
+include("periodic_forcing_cases.jl")
+
+function check_device_constraint_cases(arch)
+    check_solver_surface_cases(arch)
+    check_periodic_steady_forcing(arch)
+    T = Tarang._default_field_dtype(arch)
+    coords = CartesianCoordinates("x", "z")
+    dist = Distributor(coords; dtype=T, device=arch, comm=Tarang.MPI.COMM_SELF)
+    x = RealFourier(coords["x"]; size=8, bounds=(0.,2π))
+    z = ChebyshevT(coords["z"]; size=8, bounds=(0.,1.))
+    dom = Domain(dist, (x,z))
+    rtol = 1000eps(T)
+    @testset "Coupled full-field constraints" begin
+        for target in ("1", "f")
+            u, q, f = (ScalarField(dom,n) for n in ("u","q","f"))
+            set!(f, (x,z) -> 1+cos(x)*z)
+            expected = target == "1" ? ones(T,8,8) : Array(grid_data!(f))
+            copyto!(grid_data!(q), expected)
+            p = InitialValueProblem([u,q])
+            add_parameters!(p; f)
+            add_equation!(p,"dt(u) + u - q = 0")
+            add_equation!(p,"q = " * target)
+            step!(InitialValueSolver(p, RK222(); dt=0.1))
+            @test Tarang.is_gpu_array(grid_data!(q))
+            @test Array(grid_data!(q)) ≈ expected rtol=rtol
+            @test Array(grid_data!(u)) ≈ T(0.09519953635866225) .* expected rtol=rtol
+        end
+    end
+    @testset "Mixed vector and scalar steady forcing" begin
+        u, f = VectorField(dom,"u"), VectorField(dom,"f")
+        q, g = ScalarField(dom,"q"), ScalarField(dom,"g")
+        t1,t2 = (ScalarField(dist,n,(x,),T) for n in ("t1","t2"))
+        set!(f.components[1],(x,z)->1+sin(x))
+        set!(f.components[2],(x,z)->3+cos(x))
+        set!(g,-2)
+        p = LinearBoundaryValueProblem([u,q,t1,t2])
+        lift_basis = derivative_basis(z,2)
+        add_parameters!(p; f,g,l1=lift(t1,lift_basis,-1),l2=lift(t2,lift_basis,-2))
+        add_equation!(p,"u = f")
+        add_equation!(p,"lap(q) + l1 + l2 = g")
+        add_bc!(p,"q(z=0) = 0")
+        add_bc!(p,"q(z=1) = 0")
+        solve!(BoundaryValueSolver(p))
+        set!(g,(x,z)->z*(1-z))
+        @test Array(grid_data!(q)) ≈ Array(grid_data!(g)) rtol=rtol
+        for (a,b) in zip(u.components, f.components)
+            @test Array(grid_data!(a)) ≈ Array(grid_data!(b)) rtol=rtol
+        end
+    end
+    close(dist)
+end

@@ -55,6 +55,7 @@ mutable struct Distributor
     # bundle; transform execution resolves its bundle from the owning Domain and
     # field dtype instead of consuming that shared view.
     transform_plan_cache::Dict{Tuple, Any}
+    domain_cache::Dict{Tuple, Any}  # Basis identities to shared domains of this distributor
 
     pencil_fft_plan::Union{Nothing, PencilFFTs.PencilFFTPlan}  # Cached plan reference (avoids Vector{Any} scan)
 
@@ -83,6 +84,7 @@ mutable struct Distributor
     # OPTIMIZATION: Precomputed mesh coordinates to avoid O(ndim) computation per lookup
     mesh_coords::Vector{Int}  # Precomputed coordinates of this process in the mesh
     neighbor_ranks::Dict{Int, Tuple{Int, Int}}  # Cached neighbor ranks per dimension (left, right)
+    communication_buffers::Dict{Tuple, NamedTuple}  # Host or device halo buffers by shape and mesh axis
 
     # Nonlinear term evaluator (lazily initialized by nonlinear.jl)
     nonlinear_evaluator::Union{Nothing, AbstractNonlinearEvaluator}
@@ -110,6 +112,11 @@ mutable struct Distributor
     # silently reusing the pure-Fourier plan would FFT the Chebyshev axis and
     # never register its DCT or build `pencil_solve`.
     plan_basis_signature::Any
+
+    # A task may borrow several derivative results at once. FFT workspaces
+    # are separately leased for the duration of one transform.
+    derivative_result_pools::Dict{UInt, Tuple{WeakRef, Any}}
+    derivative_fft_buffers::Dict{Tuple, Vector{Any}}
 
     function Distributor(coordsys::CoordinateSystem;
                         comm::MPI.Comm=MPI.COMM_WORLD,
@@ -280,21 +287,21 @@ mutable struct Distributor
 
         dist = new(comm, size, rank, mesh, coordsys, coordsystems, coords_tuple, total_dim, dtype,
             architecture, _use_pencil_arrays, pencil_config, mpi_topology, false, pencil_cache, transforms,
-            transform_plan_cache,
+            transform_plan_cache, Dict{Tuple, Any}(),
             pencil_fft_plan, pencil_fft_input, pencil_fft_output, pencil_solve, layouts, perf_stats,
-            mesh_coords, neighbor_ranks, nothing, gpu_fft_plans, gpu_arrays,
+            mesh_coords, neighbor_ranks, Dict{Tuple, NamedTuple}(), nothing, gpu_fft_plans, gpu_arrays,
             architecture isa GPU ? WeakKeyDict{Task,Dict{Any,IdDict{Any,Any}}}() : nothing,
             distributed_gpu_config,
-            transpose_workspace_cache, nothing)
+            transpose_workspace_cache, nothing, Dict{UInt, Tuple{WeakRef, Any}}(),
+            Dict{Tuple, Vector{Any}}())
 
-        # Precompute neighbor ranks for all mesh dimensions
-        if mesh !== nothing && size > 1
-            precompute_neighbor_ranks!(dist)
-        end
-
-        # Initialize MPI topology for parallel runs (CPU only - GPU uses custom distribution)
+        # Pencil ranks follow the Cartesian topology. TransposableField ranks use
+        # the column-major mesh coordinates computed above.
         if size > 1 && !is_gpu(architecture)
             initialize_mpi_topology!(dist)
+        end
+        if mesh !== nothing && size > 1
+            precompute_neighbor_ranks!(dist)
         end
 
         return dist
@@ -405,17 +412,22 @@ function Base.close(dist::Distributor)
     dist.closed && return nothing
     _close_backend_plan_caches!(dist)
     _clear_grouped_pencil_transpose_cache!(dist)
+    _release_transpose_cache!(dist)
+    _forget_cached_domains!(dist)
     topology = dist.mpi_topology
 
     # Drop every cached plan even for serial/GPU distributors, which do not own
     # an MPI topology. Distributor objects are terminal after close.
     empty!(dist.pencil_cache)
+    clear_communication_buffers!(dist)
     empty!(dist.transforms)
     empty!(dist.transform_plan_cache)
     empty!(dist.layouts)
     empty!(dist.gpu_fft_plans)
     empty!(dist.gpu_arrays)
     clear_gpu_workspaces!(dist)
+    empty!(dist.derivative_result_pools)
+    empty!(dist.derivative_fft_buffers)
     # Transpose workspaces own two MPI sub-communicators each. Free them
     # explicitly here so the (collective) frees happen at a point every rank
     # reaches together, rather than whenever each rank's GC runs the
@@ -561,6 +573,12 @@ function coords_to_rank_fast(dist::Distributor, dim::Int, new_coord::Int)
         return -1
     end
 
+    if dist.use_pencil_arrays && dist.mpi_topology !== nothing
+        topology = dist.mpi_topology
+        coords = Base.setindex(topology.coords_local, new_coord + 1, dim)
+        return topology.ranks[coords...]
+    end
+
     # Start with precomputed coordinates, replace the specified dimension
     rank = 0
     stride = 1
@@ -589,6 +607,10 @@ function initialize_mpi_topology!(dist::Distributor)
         # Create MPI Cartesian topology using PencilArrays API
         # MPITopology(comm, pdims) where pdims is the process grid dimensions
         dist.mpi_topology = PencilArrays.MPITopology(dist.comm, dist.mesh)
+        if dist.use_pencil_arrays
+            dist.mesh_coords .= dist.mpi_topology.coords_local .- 1
+            empty!(dist.neighbor_ranks)
+        end
 
         if dist.rank == 0
             @info "Initialized MPI topology: $(dist.mesh) processes"

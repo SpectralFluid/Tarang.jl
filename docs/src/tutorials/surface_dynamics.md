@@ -16,7 +16,7 @@ Tarang provides a flexible `BoundaryAdvectionDiffusion` framework for these case
     The `BoundaryAdvectionDiffusion` framework declares an *interior-coupled* mode
     (`InteriorDerivedVelocity` + `interior_coupling=`), but that path is not yet
     implemented. The separate `QGSystem` API does run its interior inversion and
-    coupled surface step on serial CPU; its current MPI limitation is described below.
+    coupled surface step on one CPU rank or one GPU. Its MPI limitation is described below.
     Everything else on this page is verified working in serial and under MPI.
 
 ## The Advection-Diffusion Equation
@@ -440,7 +440,7 @@ horizontal tau fields for the surface Neumann rows, plus a scalar tau and
 Current surface-buoyancy arrays are projected into those boundary rows on every
 inversion, and the BVP solver is reused by subsequent calls and by `qg_step!`.
 
-This dedicated path is currently verified on serial CPU only. A distributed
+Use `device=GPU()` in `qg_system_setup` to run on a single GPU. The coupled step has been tested on CPU and Apple Metal. A distributed
 Fourier--Chebyshev field must keep the bounded Chebyshev axis local, while
 `QGSystem` still constructs its interior bases in `(x, y, z)` order. Therefore
 leave `mesh_xy=(1, 1)` and `mesh_z=1` for now; a nontrivial mesh is rejected by
@@ -452,7 +452,7 @@ the mixed-transform planner rather than producing an incorrect inversion.
 |----------|-----------------|--------|
 | SQG (surface buoyancy) | `SelfDerivedVelocity` | works, serial and MPI |
 | Passive tracer in a known flow | `PrescribedVelocity` | works, serial and MPI |
-| QG (dedicated coupled surface + interior) | `QGSystem` | works on serial CPU |
+| QG (dedicated coupled surface + interior) | `QGSystem` | single CPU rank or single GPU |
 | Framework-level interior coupling | `InteriorDerivedVelocity` | **not functional** |
 
 ## See Also
