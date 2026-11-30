@@ -31,7 +31,7 @@
 <div style="background: white; border: 1px solid #e2e8f0; border-radius: 12px; padding: 1.5rem;">
     <h3 style="color: #7c3aed; margin-top: 0;">GPU Acceleration</h3>
     <ul style="margin: 0; padding-left: 1.25rem; color: #475569;">
-        <li>NVIDIA cuFFT and AMD rocFFT</li>
+        <li>NVIDIA CUDA, AMD ROCm, and Apple Metal</li>
         <li>KernelAbstractions.jl backend</li>
         <li>Automatic CPU/GPU dispatch</li>
     </ul>
@@ -41,7 +41,7 @@
     <h3 style="color: #059669; margin-top: 0;">MPI Parallelization</h3>
     <ul style="margin: 0; padding-left: 1.25rem; color: #475569;">
         <li>PencilArrays pencil decomposition</li>
-        <li>Scalable to thousands of cores</li>
+        <li>Slab and pencil process meshes</li>
         <li>Efficient distributed FFTs</li>
     </ul>
 </div>
@@ -112,12 +112,9 @@ julia --project=. -e 'using Pkg; Pkg.add("MPI"); using MPI; MPI.install_mpiexecj
 On native Windows, launch through `MPI.mpiexec()` as shown in the
 [installation guide](getting_started/installation.md).
 
-GPU support is optional. Install AMDGPU.jl for AMD ROCm or CUDA.jl for NVIDIA.
-
-```bash
-julia --project=@v#.# -e 'using Pkg; Pkg.add("CUDA")' # enables TarangCUDAExt
-julia --project=@v#.# -e 'using Pkg; Pkg.add("AMDGPU")' # enables TarangAMDGPUExt
-```
+For GPU execution, install the package for your hardware in the same Julia
+environment as Tarang. See the [GPU installation options](#Installation-Options)
+below.
 
 ### 1D Diffusion
 
@@ -221,12 +218,11 @@ to machine precision: `max|T(z=0) − 1| = 3.6e-15`, `max|T(z=Lz)| = 8.1e-15`.
     exactly.
 
 !!! note "This example is serial"
-    Two things here are serial-only. Under MPI the Chebyshev axis must come **first**
-    (`Domain(dist, (zbasis, xbasis))`) because a decomposed axis cannot hold a Chebyshev
-    transform — and per-mode tau fields (`(xbasis,)`) need the Fourier axis first, so distributed
-    runs use bare `()` taus. `-u⋅∇(T)` also puts a Chebyshev derivative on the explicit side, which
-    the distributed solver rejects. Pure-Fourier problems parallelize with no changes at all; see
-    [Running with MPI](@ref running-with-mpi).
+    This two-dimensional example places the Chebyshev axis last. The default MPI
+    pencil layout splits that axis across ranks, while the Chebyshev transform
+    requires the entire axis on each rank. For a distributed mixed-basis setup
+    with a local Chebyshev axis, compatible tau fields, and a supported
+    right-hand side, see [Running with MPI](@ref running-with-mpi).
 
 !!! tip "Pro Tip"
     Use `diagnose(solver)` at any time to inspect field layout, compiled RHS status, dealiasing mode, and memory usage.
@@ -238,13 +234,16 @@ to machine precision: `max|T(z=0) − 1| = 3.6e-15`, `max|T(z=Lz)| = 8.1e-15`.
 ```julia
 using Tarang, CUDA
 
-# Just add device=GPU() — everything else stays the same
-domain = PeriodicDomain(128, 128; device=GPU(), dtype=Float32)
+domain = PeriodicDomain(128, 128; device=GPU(backend=:cuda), dtype=Float32)
 field = ScalarField(domain, "u")
 forward_transform!(field)   # Uses cuFFT automatically
 ```
 
-For AMD, load `using Tarang, AMDGPU` and pass `device=GPU(backend=:amdgpu)` to the same domain constructor. Use `device=CPU()` for a CPU run. All three backends produce `ComplexF32` Fourier coefficients for `dtype=Float32`.
+For AMD, load `using Tarang, AMDGPU` and select `GPU(backend=:amdgpu)`.
+For Apple silicon, load `using Tarang, Metal`, select `GPU(backend=:metal)`,
+and use `Float32` on a single MPI rank. The
+[decaying and forced QG tutorial](tutorials/qg_turbulence.md) includes two
+Metal simulations with animated potential vorticity and kinetic energy.
 
 ---
 
@@ -308,44 +307,12 @@ For AMD, load `using Tarang, AMDGPU` and pass `device=GPU(backend=:amdgpu)` to t
 
 ## Documentation
 
-```@raw html
-<div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 1rem; margin: 1.5rem 0;">
-
-<a href="getting_started/installation/" style="display: flex; align-items: center; gap: 0.75rem; padding: 1rem; background: white; border: 1px solid #e2e8f0; border-radius: 8px; text-decoration: none; color: #1e293b; transition: all 0.2s;">
-    <div>
-        <strong>Installation</strong>
-        <p style="margin: 0; font-size: 0.85rem; color: #64748b;">Setup and configuration</p>
-    </div>
-</a>
-
-<a href="tutorials/overview/" style="display: flex; align-items: center; gap: 0.75rem; padding: 1rem; background: white; border: 1px solid #e2e8f0; border-radius: 8px; text-decoration: none; color: #1e293b; transition: all 0.2s;">
-    <div>
-        <strong>Tutorials</strong>
-        <p style="margin: 0; font-size: 0.85rem; color: #64748b;">Step-by-step guides</p>
-    </div>
-</a>
-
-<a href="pages/gpu_computing/" style="display: flex; align-items: center; gap: 0.75rem; padding: 1rem; background: white; border: 1px solid #e2e8f0; border-radius: 8px; text-decoration: none; color: #1e293b; transition: all 0.2s;">
-    <div>
-        <strong>GPU Guide</strong>
-        <p style="margin: 0; font-size: 0.85rem; color: #64748b;">CUDA acceleration</p>
-    </div>
-</a>
-
-<a href="api/coordinates/" style="display: flex; align-items: center; gap: 0.75rem; padding: 1rem; background: white; border: 1px solid #e2e8f0; border-radius: 8px; text-decoration: none; color: #1e293b; transition: all 0.2s;">
-    <div>
-        <strong>API Reference</strong>
-        <p style="margin: 0; font-size: 0.85rem; color: #64748b;">Complete documentation</p>
-    </div>
-</a>
-
-</div>
-```
-
 ```@contents
 Pages = [
     "getting_started/installation.md",
     "tutorials/overview.md",
+    "tutorials/qg_turbulence.md",
+    "tutorials/analysis_and_output.md",
     "pages/gpu_computing.md",
     "pages/parallelism.md",
     "api/coordinates.md",
@@ -362,18 +329,21 @@ Depth = 1
 |-------|---------|----------|
 | **Default** | `Pkg.add(url="...")` | Single-process CPU |
 | **MPI** | Add `MPI`; use `mpiexecjl` (Unix/WSL) or `MPI.mpiexec()` (Windows) | Multi-process CPU with the matching MPI runtime |
-| **GPU** | `julia --project=@v#.# -e 'using Pkg; Pkg.add("CUDA")'` | NVIDIA GPU acceleration (loads `TarangCUDAExt`) |
+| **NVIDIA GPU** | `Pkg.add("CUDA")` | Load `CUDA` and select `GPU(backend=:cuda)` |
+| **AMD GPU** | `Pkg.add("AMDGPU")` | Load `AMDGPU` and select `GPU(backend=:amdgpu)` |
+| **Apple GPU** | `Pkg.add("Metal")` | Load `Metal` in a dedicated environment and select `GPU(backend=:metal)` |
 | **Cluster MPI** | `MPIPreferences.use_system_binary()` | Bind MPI.jl to the cluster's own MPI |
 
 Tarang installs MPI, MPIPreferences, PencilArrays, PencilFFTs and KernelAbstractions transitively.
 Julia scripts that import MPI directly must also add it to their active project. Then install
 MPI.jl's project-aware launcher once with `MPI.install_mpiexecjl()` on Unix/WSL and run
 `mpiexecjl --project=. -n 4 julia run.jl`; on Windows, use `MPI.mpiexec()` as described above.
-Only CUDA is a `[weakdeps]` package extension.
+CUDA, AMDGPU, and Metal are optional package extensions. See the
+[GPU guide](pages/gpu_computing.md) for supported layouts and precision.
 
 !!! note "Requirements"
     - Julia 1.10 or later
-    - For GPU: NVIDIA GPU with CUDA support
+    - For GPU execution, use hardware supported by the selected backend.
     - For MPI on a cluster: call `MPIPreferences.use_system_binary()` once so MPI.jl uses the
       site's MPI (and its launcher) instead of the bundled one — see
       [Running with MPI](@ref running-with-mpi).

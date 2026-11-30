@@ -6,7 +6,10 @@ This notebook demonstrates pressure-driven channel flow simulation.
 
 Channel flow (plane Poiseuille flow) is a fundamental benchmark for viscous flow simulations. Fluid flows between two parallel plates driven by a pressure gradient.
 
-The walls are resolved with a Chebyshev basis, the streamwise direction with a Fourier basis. Because the momentum equation carries the advection term `-u⋅∇(u)` on the explicit side, and that term contains a Chebyshev derivative, **this example is serial only** — a non-Fourier derivative in the explicit right-hand side is not supported under MPI (the solver raises a clear error on the first step). See [Running with MPI](../getting_started/running_with_mpi.md).
+The streamwise direction uses a Fourier basis and the wall-normal direction
+uses a Chebyshev basis. Run this example in serial. Its Fourier-first grid
+would split the Chebyshev axis across ranks under CPU MPI.
+[Running with MPI](../getting_started/running_with_mpi.md)
 
 ## Setup
 

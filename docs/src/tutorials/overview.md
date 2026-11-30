@@ -123,7 +123,7 @@ extends the workflow to hydrodynamic examples.
 - Advanced: [3D Turbulence](ivp_3d_turbulence.md), [Channel Flow](../notebooks/channel_flow.md)
 
 **Geophysical Flows**:
-- Start: [Surface Dynamics](surface_dynamics.md) (SQG, QG)
+- Start: [Decaying and forced QG turbulence](qg_turbulence.md) (barotropic QG on Metal), [Surface Dynamics](surface_dynamics.md) (SQG)
 - Intermediate: [Rotating Shallow Water](rotating_shallow_water.md) (wave-mean separation)
 - Advanced: [GQL Approximation](../pages/gql_approximation.md) (zonal jets, turbulence closure)
 
@@ -226,16 +226,17 @@ run!(solver; stop_iteration=20, cfl=cfl)
 
 # Custom diagnostics
 function compute_diagnostics(u, T)
-    ke = total_kinetic_energy(u)    # Float64: domain integral of ½|u|²
-    temp_mean = integrate(T)        # Float64: quadrature-weighted integral
-    return (ke=ke, temp=temp_mean)
+    ke = total_kinetic_energy(u)    # domain integral of ½|u|²
+    temp_integral = integrate(T)    # quadrature-weighted integral
+    return (ke=ke, temp=temp_integral)
 end
 ```
 
 Three things that trip people up here:
 
-- Pass **field or operator objects** to `add_task!`, never strings. `add_task!(h, "u*u")` is
-  accepted silently and then writes a scalar of zeros.
+- `add_task!` accepts fields, operators, field names such as `"T"`, and
+  supported scalar derivative expressions. Pass a field or operator for
+  products. A string such as `"u*u"` can write zeros.
 - The last component of the base path is the handler **name**, and each write set gets its own
   directory: `add_file_handler("outputs", …)` writes
   `outputs/outputs_s1/outputs_s1.nc`, and a new `_sN` set is started every `max_writes` writes
@@ -244,8 +245,8 @@ Three things that trip people up here:
   `NetCDF.ncread(file, "u")` will not find them — read them with
   `Tarang.group_ncread(file, "vars", "u")`. A `VectorField` task is stored with its component
   axis, e.g. `vars/u` has shape `(write, component, x, y)`.
-- `add_file_handler` also has a `(path, dist, vars)` form. That one is **not** registered with
-  the solver, so `run!` will not process it unless you also pass `outputs=[handler]`.
+- With `add_file_handler(path, dist, vars; solver=solver, ...)`, the handler
+  can read the solver clock. Pass `outputs=[handler]` to `run!` to schedule it.
 
 See [Analysis and Output](analysis_and_output.md) for the full output API.
 

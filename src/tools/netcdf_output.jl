@@ -79,13 +79,11 @@ function _stage_cpu_array!(cache::NetCDFStagingCache, key, data)
 end
 
 """
-NetCDF File Handler matching Tarang H5FileHandler structure
-
-Follows Tarang pattern:
-- base_path/handler_name_s1/handler_name_s1_p0.nc for processor files
-- base_path/handler_name_s1.nc for gathered files
-- /scales/ group with time coordinates
-- /tasks/ group with field data
+Write scheduled field snapshots and diagnostics to NetCDF-4. Each file set
+has its own directory. A single-rank handler with `parallel="gather"` writes
+`<name>_s1/<name>_s1.nc`. Multi-rank runs and `parallel="virtual"` write
+`<name>_s1/<name>_s1_p<rank>.nc`. Files store task data in `vars`, per-record
+metadata in `time` and coordinate arrays in `grids`.
 
 `staging_max_bytes` (default 256 MiB) and `staging_max_entries` (default 32)
 bound retained output scratch per handler. Setting either limit to zero disables

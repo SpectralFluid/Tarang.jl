@@ -29,10 +29,10 @@ add_task!(handler, T; name="T")
 run!(solver; stop_iteration=6, progress=false)   # writes at sim_time 0, 0.002, 0.004, 0.006
 ```
 
-**Distributor form.** Builds a handler that knows nothing about a solver: it does *not*
-auto-register (you must pass it in `outputs=`), and with no solver attached its
-`sim_time`/`iteration` are always `0`, so a `sim_dt` or `iter` cadence never advances and
-only the first write lands. Pass `solver=` if you drive it with `run!`:
+**Distributor form.** Pass `solver=solver` to supply the clock and pass the
+handler in `outputs=` so that `run!` calls it. In a manual loop, you can instead
+supply the clock explicitly with `process!(handler, solver)`. Without either
+source of clock metadata, `process!(handler)` uses iteration and time zero.
 
 ```julia
 handler = add_netcdf_handler(
@@ -57,6 +57,9 @@ run!(solver; stop_iteration=6, outputs=[handler], progress=false)   # outputs= i
 - `parallel`: `"gather"` or `"virtual"` — see the Parallel I/O section below
 - `mode`: `"overwrite"` (default) or `"append"`
 - `precision`: `Float32` or `Float64` (default), applied to stored task values
+- `staging_max_bytes` and `staging_max_entries`: retained output workspace per handler,
+  defaulting to 256 MiB and 32 entries. Set either to zero to disable retention.
+  A larger write uses temporary storage. `close!(handler)` releases the retained buffers.
 
 New output files track `committed_writes`. Append recovery retries an incomplete
 trailing record instead of treating its time metadata as a completed write.
@@ -102,9 +105,10 @@ Tarang.add_task
 
 Add a field output task (alternative syntax).
 
-Always pass the **field or operator object**, never a string expression: a string task
-(`add_task!(handler, "T*T")`) is accepted silently but writes a scalar of zeros instead of
-the field. Build the operator instead (`add_task!(handler, T*T; name="T2")`).
+Field names and single-axis derivatives such as `"∂x(T)"` resolve through the
+handler's variable dictionary. Pass products as operator objects, for example
+`add_task!(handler, T*T; name="T2")`. An unresolved string expression can write
+a zero-filled variable.
 
 ```julia
 add_task!(handler, field; name="field_name")
@@ -568,8 +572,9 @@ single-process CPU or single-GPU run keeps one NetCDF file. A multi-rank MPI
 run keeps one directory containing one NetCDF file per rank. Tarang finishes
 writing the new checkpoint before replacing the previous one.
 
-Register a `Checkpointer` on an initial-value solver to save every `interval`
-accepted steps. Both `step!` and `run!` trigger scheduled saves.
+Register a `Checkpointer` on an initial-value solver to save when the completed
+iteration is a multiple of `interval` (default `1`). Both `step!` and `run!`
+trigger scheduled saves.
 
 ```julia
 add_checkpointer!(solver, Checkpointer("checkpoints/heat"; interval=100))
@@ -642,8 +647,9 @@ julia --project=. examples/ivp/checkpoint_restart.jl resume checkpoints/heat 20
 
 ### Manual checkpoints
 
-`save_state` writes every evolved field in `solver.state` plus `sim_time`,
-`iteration` and `dt`. `load_state!` reads it back.
+`save_state` writes spatial fields in `solver.state` plus `sim_time`,
+`iteration` and `dt`. The solver recomputes zero-dimensional tau variables on
+the next step. `load_state!` restores the saved fields and clock.
 
 For registered `StochasticForcing` and `SeparableStochasticForcing`, checkpoints
 also preserve the RNG state, cached realization, forcing timestep, and cache
@@ -671,8 +677,9 @@ works out the range it needs and reads only the overlapping hyperslabs.
 
 ### GPU
 
-NetCDF reads into host memory, so the loader stages through a host buffer and
-then performs one explicit upload into the field's existing device storage.
+NetCDF reads slabs into host memory. During pickup, Tarang stages the restored
+grid in a new buffer on the field's device. It validates the checkpoint
+generation before installing the staged grids and clock in the live solver.
 
 Single-device staging is tested with JLArray emulation, including a 2-D Fourier
 solver checkpoint and stochastic forcing transferred from CPU to device and
@@ -704,7 +711,7 @@ the layer `save_state`/`load_state!` are built on, and are useful on their own
 for dumping one field outside the solver's checkpoint cadence.
 
 ```julia
-save_field(u, "dumps/u")            # -> "dumps/u.nc"; returns the path written
+save_field(u, "dumps/u", "u")       # -> "dumps/u.nc"; stores the variable "u"
 load_field!(v, "dumps/u", "u")      # v must have the same global shape
 ```
 
@@ -719,11 +726,10 @@ for (i, component) in enumerate(w.components)
 end
 ```
 
-`save_field` is additive. Writing a *new* variable into an existing file appends
-to it; re-writing a variable that is already there rewrites the file, which
-NetCDF can only do by deleting it — so that is allowed only when the variable is
-the file's sole occupant, and refused with an error naming what would be lost
-otherwise.
+`save_field` adds a new variable to a staged copy of an existing file. It can
+replace an existing variable if that variable is the only one in the file.
+When several variables share a file, use a separate path to replace one of
+them. The previous file remains available if staging fails.
 
 !!! note "Under MPI these are per-rank files, not one file"
     `save_field` returns `<stem>/<stem>_p<rank>.nc` on more than one rank, and
@@ -735,8 +741,9 @@ otherwise.
 
 `load_field!` also reads a `NetCDFFileHandler` output directory, since those
 variables carry the same `start`/`count`/`global_shape` attributes. Handler
-variables have a leading unlimited `sim_time` axis, and the **most recent write**
-is the one loaded.
+variables have a leading unlimited `sim_time` axis. The loader selects the
+**latest committed record**, or the last stored record in older files without
+commit metadata.
 
 ## Parallel I/O
 

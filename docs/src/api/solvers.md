@@ -15,7 +15,11 @@ InitialValueSolver(
     timestepper::TimeStepper;
     dt::Real=1e-3,
     device::String="cpu",
-    matsolver=:sparse
+    matsolver=:auto,
+    rhs_fallback=:auto,
+    batched_modes=nothing,
+    batched_modes_max_bytes::Int=1 << 30,
+    threaded_modes=nothing
 )
 ```
 
@@ -79,7 +83,7 @@ run!(solver;
 
 **Arguments**:
 - `stop_time`: stop when `sim_time >= stop_time`
-- `stop_iteration`: stop after N iterations
+- `stop_iteration`: stop when the absolute iteration count reaches this value
 - `stop_wall_time`: stop after N seconds of wall time
 - `cfl`: a `CFL` controller — if given, `dt = compute_timestep(cfl)` each step
 - `outputs`: extra output handlers to process each step (handlers created with the
@@ -87,9 +91,14 @@ run!(solver;
 - `callbacks`: vector of `interval => function` pairs; the function receives the solver
 - `log_interval`: print a built-in progress line every N iterations (0 to disable)
 - `progress`: print start/finish `@info` lines (default `true`)
+- `pickup`: restore the latest or a numbered checkpoint from the registered writer, or pass a checkpoint path directly
+- `checkpoint_at_end`: save the final state even between scheduled writes (default `false`). See [Checkpoint and restart](io.md#Checkpoint-and-restart).
 
-Callback (and output) intervals can be `Int` (every N iterations) or `Float64`
-(every T sim-time units). Custom diagnostics — time, timestep, and field maxima
+An integer callback interval counts solver iterations. A positive floating-point interval
+counts simulation time from the start of the current `run!` call, including after pickup.
+A callback fires on the first completed step that reaches or crosses its scheduled time.
+If a step crosses several intervals, the callback runs once for that step.
+Custom diagnostics — time, timestep, and field maxima
 via `global_max`/`global_min`/`global_sum` — go in a callback. Those three reducers
 take a **`ScalarField`**; for a `VectorField` pass a component (`u.components[1]`)
 or use an aggregate such as `total_kinetic_energy(u)`.
@@ -138,7 +147,7 @@ subproblem decomposition, stop conditions, and performance stats.
 
 ### [Compiled RHS](@id rhs-compilation)
 
-During solver construction, Tarang.jl compiles each equation's explicit right-hand side into a type-specialized expression tree (the "lazy" RHS). This eliminates runtime type dispatch and per-timestep allocation.
+During solver construction, Tarang.jl translates each supported explicit right-hand side into a type-specialized expression tree (the "lazy" RHS). Repeated evaluations reuse the plan and its work buffers.
 
 If **any** term fails to translate, the compiled plan is unavailable for the
 whole solver. Serial CPU solvers retain the interpreted compatibility path by
@@ -192,7 +201,7 @@ iteration with a symbolic Frechet Jacobian for an NonlinearBoundaryValueProblem)
 BoundaryValueSolver(
     problem::Union{LinearBoundaryValueProblem, NonlinearBoundaryValueProblem};
     device::String="cpu",
-    matsolver=:sparse,
+    matsolver=:auto,
     solver_type=nothing,
     tolerance::Real=1e-10,
     max_iterations::Int=100
@@ -481,8 +490,9 @@ See [I/O](io.md) for the file layout and how to read the results back.
 
 ### Matrix solver backend
 
-Every solver takes `matsolver`, which selects the backend used to factor the
-per-mode tau systems. Registered names:
+Initial-value and boundary-value solvers default to `matsolver=:auto`. This selects
+sparse LU for CPU fields and a backend-specific solver for coupled GPU systems.
+See [GPU API](gpu.md) for device backends. CPU matrix solver names include:
 
 | name | backend |
 |---|---|
@@ -496,34 +506,29 @@ per-mode tau systems. Registered names:
 solver = BoundaryValueSolver(problem; matsolver=:dense)
 ```
 
-`matsolver=:iterative` is accepted but warns and falls back to the sparse direct
-solver — there is no iterative or multigrid backend.
+On CPU, `matsolver=:iterative` issues a warning and selects sparse LU.
+CUDA provides named iterative backends `:cuda_cg` and `:cuda_gmres`.
 
 ### Batched Fourier-mode solve
 
-On a 2-D mixed Fourier-Chebyshev problem every Fourier mode is its own tau
-system, and all of them share a shape and a sparsity pattern. `batched_modes`
-solves them as one `(n, nmodes)` batch inside the IMEX Runge-Kutta stage loop —
-one kernel launch per operation instead of one per mode.
+On a single rank, the IMEX Runge–Kutta solver can group Fourier modes that have
+the same matrix dimensions and sparsity pattern. This works in 2-D Fourier–Chebyshev
+channels and 3-D channels with two Fourier axes and one coupled Chebyshev axis.
+Each eligible group of two or more modes uses one batched operation per RK stage
+operation, reducing kernel launches on a GPU.
 
-`batched_modes` accepts `nothing` (the default), `true` or `false`. The default
-means **batch on GPU, not on CPU**: what batching buys is a lower launch count,
-which is a GPU cost, so no existing CPU run changes behavior unless it asks.
-`true` opts a CPU run in (the test suite uses it to exercise the path without a
-GPU); `false` turns batching off everywhere, GPU included.
+`batched_modes=nothing` (the default) enables eligible GPU batches. Use
+`batched_modes=true` to opt in on CPU, or `false` to use individual mode solves.
+The batch uses `ComplexF64` matrix storage. Metal uses single-precision per-mode
+solves. MPI runs and groups with incompatible matrix or field layouts also use
+individual solves.
 
-`batched_modes_max_bytes` caps the memory one batch may allocate and defaults to
-`1 << 30` (1 GiB). A batch holds a dense stage matrix per mode plus the shared
-operator values, so its cost grows as `n^2 * nmodes` in the tau-system order `n`
-and the mode count; a bucket whose batch would exceed the cap logs an `@info`
-and stays on the per-mode loop rather than allocating.
-
-Batching engages only when the run is serial (`nprocs == 1`) and the problem has
-exactly one Fourier axis, i.e. is 2-D. MPI runs, 3-D runs, and buckets holding a
-single mode stay on the per-mode path silently.
+`batched_modes_max_bytes` defaults to `1 << 30` (1 GiB) and limits the combined
+matrix and RK workspace for all retained batches. A group that exceeds the
+remaining budget uses the per-mode loop.
 
 ```julia
-# force the batched path on a CPU run
+# Enable batching for eligible groups on CPU
 solver = InitialValueSolver(problem, RK222(); dt=1e-3, batched_modes=true)
 
 # raise the cap for a large-nz GPU run
@@ -637,12 +642,11 @@ that takes about 21,800 steps (a few minutes on one core) and ends with
     becomes `NaN` (silently — nothing throws). `1e-3` is stable; the CFL then pulls
     `dt` down to ~2e-5 once convection sets in.
 
-!!! warning "This example is serial-only"
-    Under MPI the Chebyshev axis must come **first**, and a Chebyshev derivative
-    cannot appear in the explicit RHS — which the `-u⋅∇(u)` and `-u⋅∇(T)` advection
-    terms above require. Distributed runs on a Chebyshev-Fourier domain need every
-    explicit derivative to be along a Fourier axis. See
-    [Parallelism](../pages/parallelism.md).
+!!! note "Running the example"
+    Use one rank with the Fourier-first grid shown here. A 2-D distributed channel
+    needs the Chebyshev axis first. Its explicit wall-normal derivatives also require
+    a CPU/MPI right-hand-side evaluator that supports the expression. See
+    [compiled RHS](@ref rhs-compilation) and [Parallelism](../pages/parallelism.md).
 
 ---
 

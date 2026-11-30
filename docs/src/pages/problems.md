@@ -318,11 +318,11 @@ add_bc!(problem, "integ(p) = 0")
 solver = InitialValueSolver(problem, RK222(); dt=1e-4)
 ```
 
-!!! warning "Chebyshev advection is serial-only"
-    The `-u⋅∇(u)` / `-u⋅∇(T)` terms differentiate along the Chebyshev axis on the explicit
-    side, which a distributed run cannot do — each rank owns only part of that axis. Both
-    patterns run in serial; under MPI the first step raises an error. See
-    [Parallelism](parallelism.md).
+!!! note "Distributed channels"
+    The two examples above use a serial grid. A distributed 2-D channel requires
+    the Chebyshev axis first. The default MPI RHS compiler rejects explicit
+    wall-normal derivatives at solver construction. See [compiled RHS](@ref rhs-compilation)
+    for supported CPU/MPI evaluations and [Parallelism](parallelism.md) for grid layouts.
 
 ### Poisson Equation (BVP)
 

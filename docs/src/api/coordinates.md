@@ -226,19 +226,17 @@ Tarang.pencil_local_range(dist, 1, dist.size, 32)  # (mesh dim, #procs, global s
 
 ### Choosing Process Mesh
 
-The process mesh determines how data is distributed across MPI processes. PencilFFTs
-requires at least one axis to stay local for the FFT, so the mesh must have **one fewer
-dimension than the domain**:
+With CPU PencilArrays/PencilFFTs, the grid's trailing axes are distributed.
+At least one axis must stay local for the FFT.
 
 | domain | valid mesh | auto mesh at np=4 |
 |---|---|---|
 | 2D | 1D, `(nprocs,)` | `(4,)` |
-| 3D | 2D, `(Px, Py)` with `Px*Py == nprocs` | `(2, 2)` |
+| 3D | 1D slab `(nprocs,)` or 2D pencil `(Py, Pz)` with `Py*Pz == nprocs` | `(2, 2)` |
 
-A mesh whose rank equals the domain dimension decomposes *every* axis and fails hard:
-a 2D domain with `mesh=(2, 2)` at np=4 aborts with
-*"PencilFFT plan creation failed with 4 MPI processes"* when the domain is built. A mesh
-with a unit factor (`(1, 4)`) is normalized to the equivalent slab mesh `(4,)`.
+Building a 2D spectral domain on `mesh=(2, 2)` raises an `ArgumentError`
+because both axes would be split. On the same 2D domain, `mesh=(1, 4)`
+is normalized to the slab mesh `(4,)`.
 
 **General rules**:
 1. Omit `mesh` unless you have a reason — the auto mesh is valid by construction
@@ -303,11 +301,11 @@ dist = Distributor(coords; dtype=Float64, device=CPU())
 
 ### Transpose Operations
 
-Pencil decomposition requires transpose operations to switch between orientations.
-PencilFFTs performs them inside the distributed FFT; there is no user-facing transpose
-call and nothing to configure. (`tarang.toml` accepts `parallelism.TRANSPOSE_LIBRARY` and
-`parallelism.GROUP_TRANSPOSES` keys, but no code path reads them — the CPU+MPI path always
-uses PencilArrays.)
+PencilFFTs exchanges grid and coefficient pencils during CPU distributed
+transforms. The solver can batch compatible RHS fields into one exchange.
+Set `Tarang.set_group_transforms!(false)` on every rank to compare timings
+using individual field transforms.
+[Parallelism](../pages/parallelism.md)
 
 ---
 
@@ -318,7 +316,7 @@ uses PencilArrays.)
 ```julia
 using Tarang, MPI
 
-MPI.Init()
+MPI.Initialized() || MPI.Init()
 
 # Define coordinate system
 coords = CartesianCoordinates("x", "y", "z")

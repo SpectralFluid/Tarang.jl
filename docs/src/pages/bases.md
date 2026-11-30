@@ -30,7 +30,7 @@ basis = RealFourier(x; size=128, bounds=(0.0, 2π), dealias=3/2)
 ```
 
 **Parameters:**
-- `size`: Number of modes (should be even)
+- `size`: Number of grid points along the periodic axis. Both odd and even lengths are supported.
 - `bounds`: Domain boundaries (min, max)
 - `dealias`: Padding factor, `3/2` by default (see the Dealiasing section below)
 
@@ -201,15 +201,12 @@ z_basis = ChebyshevT(coords["z"]; size=64, bounds=(0.0, 1.0))
 domain = Domain(dist, (x_basis, z_basis))
 ```
 
-Under MPI, two rules apply (see [Parallelism](parallelism.md)):
-
-- A **Chebyshev/Legendre axis must come first**, because the trailing axes are the ones
-  that get decomposed and a non-Fourier axis cannot be split across ranks. Ordering it
-  last raises a clear error.
-- A 2-D domain takes a **1-D** process mesh (`mesh=(nprocs,)`); a 3-D domain takes a 2-D
-  mesh. Omitting `mesh=` lets the distributor pick a valid one. A mesh whose size does not
-  match the process count is rejected (`mesh=(2,2)` with one process throws
-  `ArgumentError: Mesh size 4 does not match number of processes 1`).
+For CPU MPI transforms, use `ChebyshevT` for a bounded direction and keep that
+axis local in grid space. Put it first for a 2-D slab or a 3-D pencil. Legendre
+and other Jacobi transforms use a single rank. A 2-D grid uses a 1-D process
+mesh. A 3-D grid supports either a slab (1-D mesh) or a pencil (2-D mesh).
+The product of the process-mesh dimensions must equal the number of ranks.
+See [Parallelism](parallelism.md) for layout examples.
 
 ## Grid and Spectral Space
 

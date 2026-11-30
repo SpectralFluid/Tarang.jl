@@ -65,11 +65,11 @@ dist   = Distributor(coords; dtype=Float64, device=CPU())
 Leave `mesh` unset unless you have a reason: the distributor picks a valid process mesh for you
 (`(1, 2)` on 2 ranks, `(2, 2)` on 4 ranks).
 
-!!! warning "An N-dimensional domain takes an (N−1)-dimensional process mesh"
-    PencilFFTs must keep at least one axis process-local to transform it. A 3-element mesh over a 3D
-    domain decomposes all three axes and the run dies at plan creation with
-    `PencilFFT plan creation failed with 8 MPI processes`. For a 3D domain the mesh is a **2D pencil
-    grid**: `mesh=(2, 4)` on 8 ranks, `mesh=(8, 8)` on 64, `mesh=(16, 32)` on 512.
+!!! tip "Keep at least one grid axis local"
+    On eight CPU ranks, the default `mesh=(2, 4)` splits the last two axes into
+    pencils. An explicit `mesh=(8,)` splits only the last axis into slabs.
+    Domain construction rejects `mesh=(2, 2, 2)` because PencilFFTs needs a
+    local axis for each transform stage.
 
 ### Spectral Bases
 

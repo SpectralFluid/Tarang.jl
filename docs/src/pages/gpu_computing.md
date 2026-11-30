@@ -271,9 +271,9 @@ scale = KernelOperation(scale_kernel!) do y, x, α
 end
 
 arch = GPU()
-x = ones(arch, Float64, 1024)
+x = ones(arch, Float32, 1024)
 y = similar(x)
-scale(arch, y, x, 2.0)
+scale(arch, y, x, 2f0)
 ```
 
 `KernelOperation` accepts an architecture or an array as its first argument;

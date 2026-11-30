@@ -230,17 +230,11 @@ to roundoff (`max|T(z=0) - 1| ≈ 2e-15`):
 
 ## Running under MPI
 
-This problem is **serial-only**. The advection terms `-u⋅∇(T)` and `-u⋅∇(u)`
-put a Chebyshev derivative on the explicit right-hand side, and a distributed
-run cannot take it: each rank owns only part of the Chebyshev axis, so the
-first step errors with
-
-> Lazy RHS: cannot differentiate along the non-Fourier axis 1 (ChebyshevT) of a
-> DISTRIBUTED field …
-
-Distributed Chebyshev-Fourier runs are supported when every explicit derivative
-is along a Fourier axis (and then the Chebyshev axis must come *first* in the
-domain). See [Running with MPI](../getting_started/running_with_mpi.md).
+Run this notebook in serial. Its Fourier-first grid places the Chebyshev
+axis in the distributed direction, and its boundary tau fields use the
+horizontal Fourier basis. The MPI guide gives a Chebyshev-first diffusion
+example and explains the RHS evaluator options for a distributed domain.
+[Running with MPI](../getting_started/running_with_mpi.md)
 
 ## Exercises
 

@@ -213,9 +213,9 @@ an empty `0×0` eigenvector matrix.
 ### IMEX Runge-Kutta
 
 ```julia
-RK111()  # 1st order, 1 stage
+RK111()  # 1st order, explicit first stage and 1 implicit solve
 RK222()  # 2nd order, 3 stages: explicit first stage + 2 implicit stages (recommended)
-RK443()  # 3rd order, 4 stages (higher accuracy)
+RK443()  # 3rd order, explicit first stage and 4 implicit solves
 RKSMR()  # SMR: explicit 3rd order, implicit 2nd order
 ```
 

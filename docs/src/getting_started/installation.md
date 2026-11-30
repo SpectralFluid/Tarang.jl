@@ -233,10 +233,9 @@ mpiexecjl --project=. -n 4 julia your_script.jl
 
 **Problem**: FFTW planning errors
 
-**Solution**: Use a different FFTW planning rigor in your configuration:
-```julia
-ENV["FFTW_PLANNING_RIGOR"] = "FFTW_ESTIMATE"
-```
+For CPU FFTs, check the transform dimensions and the number of threads
+available to each MPI rank. To run with one FFTW thread per process, start
+Julia with `TARANG_FFTW_THREADS=1`. See [Configuration](../pages/configuration.md).
 
 ### NetCDF Issues
 
@@ -258,9 +257,12 @@ Now that Tarang.jl is installed, continue to:
 
 ## System-Specific Notes
 
-### macOS Apple Silicon (M1/M2)
+### macOS on Apple silicon
 
-Julia and all dependencies work natively on Apple Silicon. Use the ARM64 Julia build for best performance.
+Use the ARM64 Julia build. For GPU execution, install Metal.jl alongside
+Tarang in a dedicated environment and use `GPU(backend=:metal)` with
+`Float32`. The [QG tutorial](../tutorials/qg_turbulence.md) includes complete
+setup commands and two runnable examples.
 
 ### HPC Clusters
 

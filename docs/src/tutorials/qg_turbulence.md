@@ -17,7 +17,8 @@ Both simulations use single-precision fields on an Apple M5 GPU through Metal.jl
 
 Viscosity smooths the finest fluctuations first. The surviving vorticity
 organizes into larger patches. Mean kinetic energy falls from 0.2400 to
-0.1021 by ``t=8``, a loss of about 57%.
+0.1021 by ``t=8``, a loss of about 57%. The domain-mean PV stays within
+``2.4\times10^{-7}`` of zero in all 81 saved frames.
 [Final frame and full energy history (PNG)](../assets/figures/qg/decaying.png)
 
 ## Forced turbulence
@@ -55,6 +56,11 @@ E(t) = \tfrac12\langle |\boldsymbol{u}|^2\rangle
 
 The examples use the right-hand expression. For the decaying case, ``F=0``
 and the continuum energy budget gives ``dE/dt=-\nu\langle q^2\rangle``.
+On this periodic domain, the advection and diffusion terms each integrate
+to zero, so the spatial mean of PV is conserved. A moving fluid parcel obeys
+``Dq/Dt=\nu\Delta q`` and conserves its PV in the inviscid limit. Viscosity
+reduces the potential enstrophy ``\tfrac12\langle q^2\rangle``, which falls
+from 456.24 to 0.768 in the decaying simulation.
 The forced case uses Tarang’s `:vorticity_kinetic` injection metric, which
 weights each forced Fourier mode by ``1/|\boldsymbol{k}|^2``.
 [Stochastic forcing conventions](../api/stochastic_forcing.md)
