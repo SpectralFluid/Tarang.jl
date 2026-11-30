@@ -5,7 +5,7 @@ u = VectorField(domain, &quot;velocity&quot;)</code></pre><h2 id="ScalarField"><
 ScalarField(domain::Domain, name::String; dtype=domain.dist.dtype)
 
 # Full form
-ScalarField(distributor::Distributor, name::String, bases::Tuple, dtype::Type=Float64)</code></pre><p><strong>Example</strong>:</p><pre><code class="language-julia hljs"># Simple (using convenience API)
+ScalarField(dist::Distributor, name::String, bases::Tuple, dtype::Type=dist.dtype)</code></pre><p><strong>Example</strong>:</p><pre><code class="language-julia hljs"># Simple (using convenience API)
 domain = ChannelDomain(256, 64; Lx=4.0, Lz=1.0)
 T = ScalarField(domain, &quot;T&quot;)
 
@@ -14,13 +14,9 @@ coords = CartesianCoordinates(&quot;x&quot;, &quot;z&quot;)
 dist = Distributor(coords)
 xb = RealFourier(coords[&quot;x&quot;]; size=256, bounds=(0.0, 4.0))
 zb = ChebyshevT(coords[&quot;z&quot;]; size=64, bounds=(0.0, 1.0))
-T = ScalarField(dist, &quot;T&quot;, (xb, zb))</code></pre><h3 id="Data-Access"><a class="docs-heading-anchor" href="#Data-Access">Data Access</a><a id="Data-Access-1"></a><a class="docs-heading-anchor-permalink" href="#Data-Access" title="Permalink"></a></h3><pre><code class="language-julia hljs"># Grid-space data (physical values)
-ensure_layout!(field, :g)
-data = get_grid_data(field)         # AbstractArray
-
-# Coefficient-space data (spectral coefficients)
-ensure_layout!(field, :c)
-data = get_coeff_data(field)        # AbstractArray
+T = ScalarField(dist, &quot;T&quot;, (xb, zb))</code></pre><h3 id="Data-Access"><a class="docs-heading-anchor" href="#Data-Access">Data Access</a><a id="Data-Access-1"></a><a class="docs-heading-anchor-permalink" href="#Data-Access" title="Permalink"></a></h3><pre><code class="language-julia hljs"># Transform if needed and return the current local buffer
+data = grid_data!(field)            # physical values
+coeffs = coeff_data!(field)         # spectral coefficients
 
 # Shorthand (auto-transforms if needed)
 data_g = field[&quot;g&quot;]                  # Grid data
@@ -28,7 +24,7 @@ data_c = field[&quot;c&quot;]                  # Coeff data
 
 # Set data
 set_grid_data!(field, array)
-set_coeff_data!(field, array)</code></pre><h3 id="Layout-Management"><a class="docs-heading-anchor" href="#Layout-Management">Layout Management</a><a id="Layout-Management-1"></a><a class="docs-heading-anchor-permalink" href="#Layout-Management" title="Permalink"></a></h3><p>Fields live in either grid space (<code>:g</code>) or coefficient space (<code>:c</code>):</p><pre><code class="language-julia hljs">ensure_layout!(field, :g)           # Transform to grid space if needed
+set_coeff_data!(field, array)</code></pre><p>Use <code>get_grid_data</code> and <code>get_coeff_data</code> when the field is already in the requested layout. These accessors return the existing buffer directly.</p><h3 id="Layout-Management"><a class="docs-heading-anchor" href="#Layout-Management">Layout Management</a><a id="Layout-Management-1"></a><a class="docs-heading-anchor-permalink" href="#Layout-Management" title="Permalink"></a></h3><p>Fields live in either grid space (<code>:g</code>) or coefficient space (<code>:c</code>):</p><pre><code class="language-julia hljs">ensure_layout!(field, :g)           # Transform to grid space if needed
 ensure_layout!(field, :c)           # Transform to coefficient space if needed
 forward_transform!(field)           # Grid -&gt; coefficients
 backward_transform!(field)          # Coefficients -&gt; grid</code></pre><h3 id="Initial-Conditions"><a class="docs-heading-anchor" href="#Initial-Conditions">Initial Conditions</a><a id="Initial-Conditions-1"></a><a class="docs-heading-anchor-permalink" href="#Initial-Conditions" title="Permalink"></a></h3><pre><code class="language-julia hljs"># Fill with random data
@@ -41,7 +37,7 @@ data .= sin.(x_grid) .* cos.(y_grid)</code></pre><h2 id="VectorField"><a class="
 VectorField(domain::Domain, name::String; dtype=domain.dist.dtype)
 
 # Full form
-VectorField(dist::Distributor, coordsys::CoordinateSystem, name::String, bases::Tuple)</code></pre><p><strong>Example</strong>:</p><pre><code class="language-julia hljs">domain = PeriodicDomain(128, 128, 128)
+VectorField(dist::Distributor, coordsys::CoordinateSystem, name::String, bases::Tuple, dtype::Type=dist.dtype)</code></pre><p><strong>Example</strong>:</p><pre><code class="language-julia hljs">domain = PeriodicDomain(128, 128, 128)
 u = VectorField(domain, &quot;velocity&quot;)
 
 # Access components
@@ -68,4 +64,4 @@ tau_xx = tau.components[1, 1]
 tau_xy = tau.components[1, 2]</code></pre><h2 id="GPU-Fields"><a class="docs-heading-anchor" href="#GPU-Fields">GPU Fields</a><a id="GPU-Fields-1"></a><a class="docs-heading-anchor-permalink" href="#GPU-Fields" title="Permalink"></a></h2><p>All field operations work on GPU arrays when the domain uses <code>device=GPU()</code>:</p><pre><code class="language-julia hljs">using CUDA
 domain = PeriodicDomain(256, 256; device=GPU())
 u = ScalarField(domain, &quot;u&quot;)    # Data lives on GPU
-forward_transform!(u)            # Uses cuFFT</code></pre><h2 id="Type-Parameters"><a class="docs-heading-anchor" href="#Type-Parameters">Type Parameters</a><a id="Type-Parameters-1"></a><a class="docs-heading-anchor-permalink" href="#Type-Parameters" title="Permalink"></a></h2><p>Fields are parametric: <code>ScalarField{T, S}</code> where:</p><ul><li><code>T</code>: element type (<code>Float64</code>, <code>Float32</code>, etc.)</li><li><code>S</code>: storage backend (<code>SerialFieldStorage</code>, <code>TransposableFieldStorage</code>)</li></ul><p>This enables the compiler to specialize operations based on element type and storage strategy.</p></article><nav class="docs-footer"><a class="docs-footer-prevpage" href="../domains/">« Domains</a><a class="docs-footer-nextpage" href="../operators/">Operators »</a><div class="flexbox-break"></div><p class="footer-message">Powered by <a href="https://github.com/JuliaDocs/Documenter.jl">Documenter.jl</a> and the <a href="https://julialang.org/">Julia Programming Language</a>.</p></nav></div><div class="modal" id="documenter-settings"><div class="modal-background"></div><div class="modal-card"><header class="modal-card-head"><p class="modal-card-title">Settings</p><button class="delete"></button></header><section class="modal-card-body"><p><label class="label">Theme</label><div class="select"><select id="documenter-themepicker"><option value="auto">Automatic (OS)</option><option value="documenter-light">documenter-light</option><option value="documenter-dark">documenter-dark</option><option value="catppuccin-latte">catppuccin-latte</option><option value="catppuccin-frappe">catppuccin-frappe</option><option value="catppuccin-macchiato">catppuccin-macchiato</option><option value="catppuccin-mocha">catppuccin-mocha</option></select></div></p><hr/><p>This document was generated with <a href="https://github.com/JuliaDocs/Documenter.jl">Documenter.jl</a> version 1.20.0 on <span class="colophon-date" title="Sunday 29 November 2026 22:34">Sunday 29 November 2026</span>. Using Julia version 1.10.14.</p></section><footer class="modal-card-foot"></footer></div></div></div></body></html>
+forward_transform!(u)            # Uses cuFFT</code></pre><h2 id="Type-Parameters"><a class="docs-heading-anchor" href="#Type-Parameters">Type Parameters</a><a id="Type-Parameters-1"></a><a class="docs-heading-anchor-permalink" href="#Type-Parameters" title="Permalink"></a></h2><p>Fields are parametric: <code>ScalarField{T, S}</code> where:</p><ul><li><code>T</code>: element type (<code>Float64</code>, <code>Float32</code>, etc.)</li><li><code>S</code>: storage backend (<code>SerialFieldStorage</code>, <code>TransposableFieldStorage</code>)</li></ul><p>This enables the compiler to specialize operations based on element type and storage strategy.</p></article><nav class="docs-footer"><a class="docs-footer-prevpage" href="../domains/">« Domains</a><a class="docs-footer-nextpage" href="../operators/">Operators »</a><div class="flexbox-break"></div><p class="footer-message">Powered by <a href="https://github.com/JuliaDocs/Documenter.jl">Documenter.jl</a> and the <a href="https://julialang.org/">Julia Programming Language</a>.</p></nav></div><div class="modal" id="documenter-settings"><div class="modal-background"></div><div class="modal-card"><header class="modal-card-head"><p class="modal-card-title">Settings</p><button class="delete"></button></header><section class="modal-card-body"><p><label class="label">Theme</label><div class="select"><select id="documenter-themepicker"><option value="auto">Automatic (OS)</option><option value="documenter-light">documenter-light</option><option value="documenter-dark">documenter-dark</option><option value="catppuccin-latte">catppuccin-latte</option><option value="catppuccin-frappe">catppuccin-frappe</option><option value="catppuccin-macchiato">catppuccin-macchiato</option><option value="catppuccin-mocha">catppuccin-mocha</option></select></div></p><hr/><p>This document was generated with <a href="https://github.com/JuliaDocs/Documenter.jl">Documenter.jl</a> version 1.20.0 on <span class="colophon-date" title="Monday 30 November 2026 15:40">Monday 30 November 2026</span>. Using Julia version 1.10.14.</p></section><footer class="modal-card-foot"></footer></div></div></div></body></html>
