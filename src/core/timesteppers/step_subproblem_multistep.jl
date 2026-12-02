@@ -165,6 +165,7 @@ function step_subproblem_multistep!(
     c_hist_depth = length(c) - 1
 
     state_fields = _cached_state_fields!(state, problem)
+    _prepare_bulk_constraint_rhs!(state, solver, subproblems, state_fields)
     for f in state_fields
         ensure_layout!(f, :c)
     end

@@ -79,8 +79,9 @@ basis = RealFourier(x; size=16, bounds=(0.0, 2π), dealias=1.0)
 basis = RealFourier(x; size=32, bounds=(0.0, 4.0))
 ```
 
-Even `size` is recommended (fastest FFTs, symmetric spectrum), but odd sizes are supported
-and round-trip exactly.
+Both odd and even grid sizes are supported. The real FFT stores
+`fld(size, 2) + 1` coefficients along its compressed axis. Only even sizes
+have a Nyquist bin.
 
 **Properties**: basis metadata lives in `basis.meta`; the basis object itself has no `size`,
 `bounds` or `dealias` field.
@@ -339,11 +340,10 @@ domain3 = Domain(dist3, (xb3, yb3, zb3))
 ```
 
 !!! note "Basis order under MPI"
-    Serially the Chebyshev axis may sit anywhere. Under MPI it must come **first**: the
-    trailing axes are the decomposed ones, and a Chebyshev axis cannot be split (its DCT
-    needs the whole axis on each rank). Putting it last raises an error telling you to
-    reorder. So the distributed form of the example above is
-    `CartesianCoordinates("z", "x")` with `Domain(dist, (z_basis, x_basis))`.
+    On one rank the Chebyshev axis may sit anywhere. In a CPU MPI channel its
+    transform needs the complete bounded axis in grid space. Put the Chebyshev
+    axis first for a 2-D slab or a 3-D pencil. The corresponding coordinate
+    orders are `("z", "x")` and `("z", "x", "y")`.
 
 ---
 
@@ -390,8 +390,8 @@ ensure_layout!(T, :c)
 ```
 
 Broadcasting against `local_grids` is the idiom to use: it is correct serially and under MPI,
-where each rank owns only a slab of the grid. (`set!(field, ::Function)` builds the *global*
-meshgrid and therefore only works serially.)
+where each rank owns only a slab of the grid. Function-based `set!` uses the same
+local coordinates.
 
 ---
 
@@ -441,10 +441,12 @@ implicit side, written as `"∂t(T) - kappa*lap(T) = 0"`, with the wall conditio
 `add_bc!`. Because each boundary condition consumes an equation slot, such a problem also
 needs tau variables — see [Tau Method](../pages/tau_method.md).
 
-!!! warning "Keep non-Fourier derivatives off the explicit side under MPI"
-    A Chebyshev/Legendre derivative in the explicit (RHS) part of an equation cannot be
-    evaluated distributed — each rank owns only part of that axis. Serially it is fine; under
-    MPI, move the term to the implicit (L) side.
+!!! note "Explicit Chebyshev derivatives under MPI"
+    The strict RHS compiler rejects explicit distributed Chebyshev derivatives
+    during solver construction. For a linear term such as diffusion, put it on
+    the implicit side. For a supported CPU/MPI expression such as `lap(T)` on a
+    Chebyshev–Fourier grid, `rhs_fallback=:interpreted` evaluates it in grid
+    space, where the bounded axis is local. See [compiled RHS](@ref rhs-compilation).
 
 ---
 

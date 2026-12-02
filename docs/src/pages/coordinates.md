@@ -77,9 +77,8 @@ dist = Distributor(coords; dtype=Float64, device=CPU())
 The product of the mesh dimensions must equal the number of MPI processes; anything else
 is an `ArgumentError` ("Mesh size 4 does not match number of processes 1").
 
-The mesh must have **one dimension fewer than the domain**: a 2D domain takes a 1D mesh,
-a 3D domain takes a 2D mesh. The FFT needs at least one axis held whole on each rank, so
-a mesh that decomposes every axis has nothing left to transform.
+CPU PencilFFTs needs at least one whole axis on each rank. A 2D domain
+uses a 1D slab mesh. A 3D domain accepts a 1D slab or a 2D pencil mesh.
 
 ```julia
 coords_2d = CartesianCoordinates("x", "y")
@@ -97,10 +96,8 @@ dist = Distributor(coords_2d; mesh=(1,))
 
 (Each of those lines is only valid when the job is launched with that many ranks.)
 
-Passing a 2D mesh for a 2D domain — `mesh=(2, 2)` on 4 ranks — is a hard error:
-
-> `PencilFFT plan creation failed with 4 MPI processes. Local FFTW fallback would produce
-> incorrect results.`
+On four ranks, building a 2D spectral domain with `mesh=(2, 2)` raises
+an `ArgumentError` because the mesh leaves no local axis for the FFT.
 
 The defaults are the safe choice. Omitting `mesh` gives `(2,)`, `(4,)`, `(8,)` at 2, 4 and
 8 ranks for a 2D domain, and `(1, 2)`, `(2, 2)`, `(2, 4)` for a 3D domain.
@@ -230,10 +227,8 @@ x, y, z = local_grids(dist, xbasis, ybasis, zbasis)
 get_grid_data(v) .= sin.(x) .* cos.(y') .* sin.(reshape(z, 1, 1, :))
 ```
 
-This is the distributed-safe way to initialize a field, because each rank writes only its
-own slab. `set!(field, ::Function)` builds the *global* meshgrid and so is serial-only —
-under MPI it throws a `DimensionMismatch`. (`set!(field, ::Number)` and `fill_random!` are
-fine distributed.)
+Each rank writes its own slab. The equivalent function form is
+`set!(v, (x, y, z) -> sin(x) * cos(y) * sin(z))`.
 
 ## Best Practices
 

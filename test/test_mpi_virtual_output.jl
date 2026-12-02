@@ -74,6 +74,26 @@ MPI.Barrier(comm)
         MPI.Barrier(comm)
     end
 
+    @testset "non-Pencil grid slabs retain GPU-layout offsets" begin
+        dist = Distributor(coords; comm, mesh=(nprocs,), dtype=ComplexF64, use_pencil_arrays=false)
+        bases = Tuple(ComplexFourier(coords[k]; size=N, bounds=(0.0, 2π)) for k in ("x", "y"))
+        local_field = ScalarField(dist, "local", bases, ComplexF64)
+        local_grid = grid_data!(local_field)
+        xs = local_indices(dist, 1, N)
+        local_grid .= (1 + 2im) .* ref[xs, :]
+        h = VirtualFileHandler(outdir, "transposable"; comm, cadence=1)
+        Tarang.add_task!(h, local_field, "u")
+        Tarang.add_task!(h, [2.0], "replicated")
+        Tarang.process!(h, solver, 0.0, 0.0, 1)
+        if rank == 0
+            file = Tarang.merge_virtual!(h)
+            data = ncread(file, "u")
+            @test complex.(data[:,:,1], data[:,:,2]) == (1 + 2im) .* ref
+            @test ncread(file, "replicated") == [2.]
+        end
+        MPI.Barrier(comm)
+    end
+
     @testset "UnifiedEvaluator drives virtual handlers (orphan-loop guard)" begin
         # REGRESSION GUARD: evaluate_unified_handlers! previously iterated only
         # netcdf + dictionary handlers, never virtual_handlers, so VFH output was

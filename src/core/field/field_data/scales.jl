@@ -641,6 +641,14 @@ end
 
 change_scales!(field::VectorField, scales) = set_scales!(field, scales)
 
+# Local grid in logical coordinate order, including pencils whose parent is
+# stored in a different memory order. Writes through this view update the pencil.
+_logical_local_grid(data::AbstractArray) = data
+function _logical_local_grid(data::PencilArrays.PencilArray)
+    perm = Tuple(PencilArrays.permutation(data))
+    return perm === nothing ? parent(data) : PermutedDimsArray(parent(data), invperm(perm))
+end
+
 # Helper functions for safe data access from Pencil or Array
 """
     get_local_data(field_data)

@@ -161,8 +161,9 @@ end
 # stale-key reuse). Sharing is safe: a Domain's mutable state is idempotent
 # attribute/grid caches plus transform plans that depend only on `(dist, bases)`
 # — nothing field-specific (per-field scales live on the field, not the Domain).
-# Mirrors the FFT/DCT plan caches. Use `clear_domain_cache!()` to reset.
-const _DOMAIN_CACHE = Dict{Tuple{UInt, Tuple{Vararg{UInt}}}, Domain}()
+# Each distributor owns its domains. The weak registry allows global clearing
+# while retired simulations and their numerical buffers remain collectible.
+const _DOMAIN_CACHE = WeakKeyDict{Distributor, Nothing}()
 const _DOMAIN_CACHE_LOCK = ReentrantLock()
 
 """Get a cached Domain for `(dist, bases)`, building and caching on first use."""
@@ -172,27 +173,37 @@ function get_or_build_domain(dist::Distributor, bases::Tuple{Vararg{Basis}})
     # Keep every entry here: Domain must still perform its own duplicate and
     # overlap validation rather than having invalid input normalized away.
     canonical_bases = Tuple(sort(collect(bases); by=b -> get_basis_axis(dist, b)))
-    key = (objectid(dist), map(objectid, canonical_bases))
+    key = map(objectid, canonical_bases)
     lock(_DOMAIN_CACHE_LOCK) do
-        get!(() -> Domain(dist, canonical_bases), _DOMAIN_CACHE, key)
+        dist.closed && throw(ArgumentError("cannot construct a field on a closed Distributor"))
+        get!(dist.domain_cache, key) do
+            _DOMAIN_CACHE[dist] = nothing
+            Domain(dist, canonical_bases)
+        end::Domain
     end
+end
+
+function _forget_cached_domains!(dist::Distributor)
+    lock(_DOMAIN_CACHE_LOCK) do
+        delete!(_DOMAIN_CACHE, dist)
+        empty!(dist.domain_cache)
+    end
+    return nothing
 end
 
 """Clear cached Domains and the transform bundles that keep them alive."""
 function clear_domain_cache!()
-    domains = lock(_DOMAIN_CACHE_LOCK) do
-        cached = collect(values(_DOMAIN_CACHE))
-        empty!(_DOMAIN_CACHE)
-        cached
-    end
-
-    # Removing only bundles owned by the evicted domains preserves manually
-    # constructed domains that happen to share the same Distributor.
-    for domain in domains
-        dist = domain.dist
-        for (key, bundle) in collect(dist.transform_plan_cache)
-            getfield(bundle, :domain) === domain && delete!(dist.transform_plan_cache, key)
+    lock(_DOMAIN_CACHE_LOCK) do
+        for dist in keys(_DOMAIN_CACHE)
+            # Keep bundles for explicitly constructed domains that share this distributor.
+            for (key, bundle) in collect(dist.transform_plan_cache)
+                domain = getfield(bundle, :domain)
+                get(dist.domain_cache, map(objectid, domain.bases), nothing) === domain &&
+                    delete!(dist.transform_plan_cache, key)
+            end
+            empty!(dist.domain_cache)
         end
+        empty!(_DOMAIN_CACHE)
     end
     return nothing
 end
@@ -624,6 +635,18 @@ function get_pencil(domain::Domain, decomp_index::Int=1)
 end
 
 # Grid and coefficient utilities
+
+# Gauss grids cluster near the walls. Cache their minimum native spacing so CFL
+# evaluations can reuse the quadrature geometry at the current resolution.
+function _minimum_jacobi_spacing(basis::JacobiBasis)
+    L = basis.meta.bounds[2] - basis.meta.bounds[1]
+    basis.meta.size <= 1 && return L
+    dx = _get_basis_cache!(basis, (:minimum_node_spacing, basis.meta.size)) do
+        minimum(diff(_native_grid(basis, 1)))
+    end
+    return dx * (L / 2)
+end
+
 """Calculate grid spacing for each dimension"""
 function grid_spacing(domain::Domain)
     spacings = Float64[]
@@ -649,6 +672,8 @@ function grid_spacing(domain::Domain)
                 dx = L * (1 - cos(π / (size - 1))) / 2
             end
             push!(spacings, dx)
+        elseif basis isa JacobiBasis
+            push!(spacings, _minimum_jacobi_spacing(basis))
         else
             # Uniform spacing: dx = L / N
             push!(spacings, L / size)

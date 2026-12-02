@@ -80,6 +80,8 @@ function _layer_code_lines(path)
 end
 
 const _LAYER_DEF_RES = (
+    # A layer owns a generic interface even when implementations load later.
+    r"^function\s+([a-zA-Z_][a-zA-Z_0-9!]*)\s+end$",
     r"^(?:@inline\s+|@propagate_inbounds\s+)?function\s+([a-zA-Z_][a-zA-Z_0-9!]*)\s*\(",
     # Short form. `[^=]*` and the lookahead keep `f(x) == y` and `f(x) => y` out.
     r"^(?:@inline\s+)?([a-zA-Z_][a-zA-Z_0-9!]*)\s*\([^=]*\)\s*=(?![=>])",

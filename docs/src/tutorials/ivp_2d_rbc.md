@@ -45,9 +45,9 @@ Boundary conditions:
 - `T(z=0) = 1`, `T(z=Lz) = 0` (fixed hot/cold)
 - `u(z=0) = u(z=Lz) = 0` (no-slip)
 
-This problem runs **in serial only** — the explicit advection terms need a Chebyshev
-derivative, which Tarang cannot evaluate on a distributed field. See
-[Running the simulation](#Running-the-simulation) below.
+Run this example in serial. Its Fourier-first domain and horizontal tau
+fields assume a local wall-normal grid.
+[Running the simulation](#Running-the-simulation)
 
 ### First-order reformulation
 
@@ -207,8 +207,8 @@ add_bc!(problem, "integ(p) = 0")      # pressure gauge
     the Julia value into the string (`"T(z=$Lz) = 0"`, which is what is done above and expands
     to `T(z=1.0)`), or write a literal (`"T(z=1) = 0"`).
 
-Boundary conditions must always go through `add_bc!` — declaring one with `add_equation!`
-compiles, but the constraint is silently not enforced.
+Use `add_bc!` for wall conditions. It registers the equation and tells the
+boundary-condition manager to refresh any time- or space-dependent wall data.
 
 The tau DOFs and the BC rows balance: per Fourier mode there are six tau unknowns
 (`tau_T1`, `tau_T2`, and two components each of `tau_u1`, `tau_u2`) against six BC rows
@@ -318,29 +318,17 @@ julia --project=. examples/ivp/rayleigh_benard_2d.jl
 
 ### Why this problem is serial-only
 
-Do not launch it with an MPI launcher. Two independent limits of the distributed Chebyshev support
-block it, and both are loud rather than silently wrong:
+The tutorial builds `Domain(dist, (xbasis, zbasis))` with the Chebyshev wall
+axis last. Under CPU MPI, PencilArrays splits that trailing grid axis, so
+domain construction rejects this basis order. A distributed channel needs a
+Chebyshev-first grid and compatible tau fields. The default compiled MPI RHS
+also requires explicit derivatives it can evaluate in the distributed
+coefficient layout. The advection here includes wall-normal derivatives.
 
-1. **The Chebyshev axis cannot be decomposed.** PencilArrays splits the *trailing* dimensions,
-   and a Chebyshev DCT needs the whole axis local on each rank. `Domain(dist, (xbasis, zbasis))`
-   — the Fourier-first order this tutorial uses — therefore errors at construction under
-   `nprocs > 1`:
-
-   > `MPI mixed Fourier-Chebyshev: the decomposed (trailing) axis/axes [2] are non-Fourier … Reorder your bases so the Chebyshev axis comes BEFORE the Fourier axes`
-
-2. **A Chebyshev derivative cannot appear on the explicit side.** Reordering to
-   `(zbasis, xbasis)` fixes the decomposition, and the solver still builds — but the advection
-   terms `-u⋅∇(T)` and `-u⋅∇(u)` expand to a `∂z` on the RHS, and the first step dies:
-
-   > `Lazy RHS: cannot differentiate along the non-Fourier axis 1 (ChebyshevT) of a DISTRIBUTED field — this rank owns only … of the … coefficients on that axis, so the global differentiation matrix does not apply to its local slab … Move the term to the implicit (L) side of the equation, or run in serial.`
-
-   Reordering also forces the tau fields onto no bases (`()` instead of `(xbasis,)`), because
-   per-Fourier-mode taus require the Fourier axis to come first.
-
-What *does* run distributed on a Chebyshev–Fourier domain is a problem whose explicit RHS
-differentiates only along **Fourier** axes (all Chebyshev derivatives on the implicit `L` side)
-— see `test/test_mpi_cheb_fourier_ivp_nonlinear.jl`. Fully periodic problems parallelize
-without restriction; see the [3D Turbulence](ivp_3d_turbulence.md) tutorial.
+The MPI guide gives a distributed Chebyshev–Fourier example and explains
+the interpreted RHS option for explicit Chebyshev derivatives. For a
+fully periodic MPI example, see the 3D turbulence tutorial.
+[Running with MPI](../getting_started/running_with_mpi.md) · [3D Turbulence](ivp_3d_turbulence.md)
 
 Expected early output:
 

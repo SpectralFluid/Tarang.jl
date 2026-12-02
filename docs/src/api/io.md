@@ -29,10 +29,10 @@ add_task!(handler, T; name="T")
 run!(solver; stop_iteration=6, progress=false)   # writes at sim_time 0, 0.002, 0.004, 0.006
 ```
 
-**Distributor form.** Builds a handler that knows nothing about a solver: it does *not*
-auto-register (you must pass it in `outputs=`), and with no solver attached its
-`sim_time`/`iteration` are always `0`, so a `sim_dt` or `iter` cadence never advances and
-only the first write lands. Pass `solver=` if you drive it with `run!`:
+**Distributor form.** Pass `solver=solver` to supply the clock and pass the
+handler in `outputs=` so that `run!` calls it. In a manual loop, you can instead
+supply the clock explicitly with `process!(handler, solver)`. Without either
+source of clock metadata, `process!(handler)` uses iteration and time zero.
 
 ```julia
 handler = add_netcdf_handler(
@@ -57,6 +57,9 @@ run!(solver; stop_iteration=6, outputs=[handler], progress=false)   # outputs= i
 - `parallel`: `"gather"` or `"virtual"` — see the Parallel I/O section below
 - `mode`: `"overwrite"` (default) or `"append"`
 - `precision`: `Float32` or `Float64` (default), applied to stored task values
+- `staging_max_bytes` and `staging_max_entries`: retained output workspace per handler,
+  defaulting to 256 MiB and 32 entries. Set either to zero to disable retention.
+  A larger write uses temporary storage. `close!(handler)` releases the retained buffers.
 
 New output files track `committed_writes`. Append recovery retries an incomplete
 trailing record instead of treating its time metadata as a completed write.
@@ -102,9 +105,10 @@ Tarang.add_task
 
 Add a field output task (alternative syntax).
 
-Always pass the **field or operator object**, never a string expression: a string task
-(`add_task!(handler, "T*T")`) is accepted silently but writes a scalar of zeros instead of
-the field. Build the operator instead (`add_task!(handler, T*T; name="T2")`).
+Field names and single-axis derivatives such as `"∂x(T)"` resolve through the
+handler's variable dictionary. Pass products as operator objects, for example
+`add_task!(handler, T*T; name="T2")`. An unresolved string expression can write
+a zero-filled variable.
 
 ```julia
 add_task!(handler, field; name="field_name")
@@ -168,16 +172,14 @@ add_mean_task!(handler, field; dims=(:x, :z), name="field_mean_xz")
 Tarang.add_slice_task!
 ```
 
-Add a task that extracts a slice, given the axis (`dim`) and the index along it (`idx`):
+Select a spatial axis by name or number. Indices are one-based and global across
+MPI ranks. A dictionary or named tuple can select several axes at once. Floating-point
+positions in `slices` specify a fraction of the global grid from zero to one.
 
 ```julia
-add_slice_task!(handler, field; dim=1, idx=8, name="field_slice")
+add_slice_task!(handler, field; dim=:x, idx=8, name="field_slice")
+add_slice_task!(handler, field; slices=(x=8, z=0.5), name="midplane_line")
 ```
-
-!!! warning "`slices=` is currently broken"
-    The `slices=Dict(...)` form advertised in the docstring above throws at write time
-    (`MethodError: Cannot convert an object of type Int64 to an object of type Colon`).
-    Use the `dim`/`idx` form.
 
 ---
 
@@ -390,18 +392,14 @@ The per-rank slabs are reconstructed with the `start`/`count`/`global_shape` att
 each rank stored, so `vars/T` in the merged file has the full global shape
 (`(writes, Nx, Nz)`).
 
-Whole-domain reduction tasks (`add_mean_task!` and friends without `dims`) store no such
-attributes, because their value is already global on every rank. The merger has nothing to
-reconstruct for them, and says so loudly — expect, for each one,
+Files with commit markers contribute their committed records. All ranks must agree
+on the committed write counts. Tarang verifies the merged file before replacing an
+earlier output or cleaning up the source slabs.
 
-```
-┌ Warning: No global_shape metadata found for 'T_mean'. Using single-processor shape (3, 1)
-│ — the merged file may contain only a fraction of the full domain.
-      Error placing data from snapshots_s1_p1.nc: BoundsError(...)
-```
-
-This is noise, not failure: the merger keeps rank 0's value, which *is* the correct global
-one, and the merge still returns `true`.
+Whole-domain reductions and slices produce the same result on every rank. These
+postprocessing tasks lack spatial slab metadata. For sets containing them, use
+`merge_mode=SIMPLE_CONCAT` to retain a processor axis when all rank-local shapes
+match, or read the replicated values directly from one processor file.
 
 ---
 
@@ -569,8 +567,89 @@ Read them with `NetCDF.ncgetatt(file, "global", name)`.
 
 ## Checkpoint and restart
 
-`save_state` writes every evolved field in `solver.state` plus `sim_time`,
-`iteration` and `dt`. `load_state!` reads it back.
+By default, each save **replaces the checkpoint at the same path**. A
+single-process CPU or single-GPU run keeps one NetCDF file. A multi-rank MPI
+run keeps one directory containing one NetCDF file per rank. Tarang finishes
+writing the new checkpoint before replacing the previous one.
+
+Register a `Checkpointer` on an initial-value solver to save when the completed
+iteration is a multiple of `interval` (default `1`). Both `step!` and `run!`
+trigger scheduled saves.
+
+```julia
+add_checkpointer!(solver, Checkpointer("checkpoints/heat"; interval=100))
+run!(solver; stop_iteration=250, checkpoint_at_end=true)
+```
+
+This run saves at iterations 100 and 200. The final save at 250 replaces
+iteration 200 at the same path.
+
+| Run | Files replaced at each save | Path to pass to `pickup` |
+|:----|:----------------------------|:-------------------------|
+| Single process (CPU or GPU) | `checkpoints/heat.nc` | `"checkpoints/heat.nc"` |
+| Two MPI ranks | `heat_p0.nc` and `heat_p1.nc` inside `checkpoints/heat/` | `"checkpoints/heat"` |
+
+Keep the MPI directory and its rank files together when moving a checkpoint.
+In a new job, rebuild the same domain, fields, equations, parameters, boundary
+conditions and forcing. Register the same prefix and pass `pickup=true`.
+
+```julia
+add_checkpointer!(solver, Checkpointer("checkpoints/heat"; interval=100))
+run!(solver; pickup=true, stop_iteration=500)
+```
+
+Here pickup restores iteration 250, and the next step advances to 251. The new
+stop iteration is an absolute target. With a default writer, `pickup=true`
+uses the fixed path if present. If only older iteration-numbered checkpoints
+exist under that prefix, it selects the highest saved iteration.
+
+All MPI ranks and concurrent jobs must see the same checkpoint directory. The
+filesystem must support atomic renames and coordinate file locks across those jobs.
+A relative checkpoint path is resolved from rank zero’s working directory.
+
+To keep a checkpoint for **each** save, register
+`Checkpointer("checkpoints/heat"; interval=100, overwrite=false)`.
+This creates names such as `heat_iteration100.nc` and `heat_iteration200.nc`
+in serial, or corresponding directories under MPI. Use the same option when
+resuming. Then `pickup=true` selects the highest archived iteration and
+`pickup=200` selects iteration 200. Both forms require one registered writer.
+An explicit file or directory path also works without a registered writer.
+For a manual stepping loop, `restart!(solver, "checkpoints/heat"; iteration=200)`
+restores that saved iteration before the next call to `step!`.
+
+For a final save without registering a writer, use
+`run!(solver; stop_iteration=250, checkpoint_at_end=true)`. The default
+path is `checkpoint.nc` in serial or the `checkpoint/` directory under MPI.
+
+Recreate callbacks and output handlers in the new process. Iteration-based
+callbacks keep their cadence. Time-based callback intervals start again at the
+restored simulation time. For diagnostic files
+that should continue in the same directory, recreate their handlers with
+`mode="append"`. During pickup, `run!` skips the initial output snapshot and
+preserves committed records that extend past the checkpoint. New records begin
+once both the simulation time and iteration advance past the last saved record.
+Wall-time output continues counting from the elapsed time in that record. For a `CFL` controller
+passed to `run!` throughout a run, pickup resumes the saved timestep and
+iteration cadence. Re-register `ExponentialMean` and `ButterworthFilter` with the
+same names, source variables and settings. Pickup restores their current and
+previous accumulators, including the Butterworth auxiliary field, across rank-count
+changes. Older checkpoints without filter data start these filters at zero and
+emit a warning. The application manages custom filters, external controllers and
+state held inside user callbacks.
+
+To try a restart in two separate Julia processes, run the following commands
+from the repository root:
+
+```bash
+julia --project=. examples/ivp/checkpoint_restart.jl start checkpoints/heat 10
+julia --project=. examples/ivp/checkpoint_restart.jl resume checkpoints/heat 20
+```
+
+### Manual checkpoints
+
+`save_state` writes spatial fields in `solver.state` plus `sim_time`,
+`iteration` and `dt`. The solver recomputes zero-dimensional tau variables on
+the next step. `load_state!` restores the saved fields and clock.
 
 For registered `StochasticForcing` and `SeparableStochasticForcing`, checkpoints
 also preserve the RNG state, cached realization, forcing timestep, and cache
@@ -598,8 +677,9 @@ works out the range it needs and reads only the overlapping hyperslabs.
 
 ### GPU
 
-NetCDF reads into host memory, so the loader stages through a host buffer and
-then performs one explicit upload into the field's existing device storage.
+NetCDF reads slabs into host memory. During pickup, Tarang stages the restored
+grid in a new buffer on the field's device. It validates the checkpoint
+generation before installing the staged grids and clock in the live solver.
 
 Single-device staging is tested with JLArray emulation, including a 2-D Fourier
 solver checkpoint and stochastic forcing transferred from CPU to device and
@@ -610,24 +690,19 @@ PencilArrays path. Treat a distributed GPU checkpoint as unverified.
 
 ### Restart fidelity
 
-One-step schemes restart exactly: RK111, RK222, RK443, RK443\_IMEX, RKSMR,
-RKGFY and ETD\_RK222, including internal diagonal RK implementations. So do the
-first-order multistep bootstraps CNAB1 and SBDF1 — they depend only on the
-current state, so there is no history to lose.
+One-step schemes (Runge–Kutta, ETD RK, CNAB1 and SBDF1) can advance from
+the restored fields and clock. For multistep schemes, new checkpoints also
+store accepted solution levels, recent timesteps and the tendencies or
+per-mode history used by the selected solver path. Continuation restores those
+levels when the timestepper, fields, execution path, and MPI decomposition
+match. Rebuild the original equations and physical parameters before resuming;
+the checkpoint does not contain the Julia model definition.
 
-Every other scheme is multistep: it stores time levels the checkpoint does not
-carry, so it re-seeds on restart and warns, naming the number of reduced-order
-steps. The run stays correct but is not bit-identical to an uninterrupted one.
-
-| Scheme | Reduced-order steps after restart |
-|---|---|
-| CNAB2, MCNAB2, CNLF2 | 1 |
-| SBDF2, ETD\_SBDF2, ETD\_CNAB2 | 1 |
-| SBDF3 | 2 |
-| SBDF4 | 3 |
-
-SBDF2 remains a multistep scheme on both CPU and GPU; its internal diagonal
-implementation also needs to rebuild history after restart.
+An older checkpoint or a changed decomposition can still restore the fields.
+When multistep history cannot be reused, Tarang warns and rebuilds it from
+the accepted solution. CNAB2, MCNAB2, CNLF2, SBDF2 and the second-order ETD
+multistep methods need one startup step, SBDF3 two, and SBDF4 three. During
+that startup the trajectory can differ from an uninterrupted run.
 
 ## Field-level save and load
 
@@ -636,7 +711,7 @@ the layer `save_state`/`load_state!` are built on, and are useful on their own
 for dumping one field outside the solver's checkpoint cadence.
 
 ```julia
-save_field(u, "dumps/u")            # -> "dumps/u.nc"; returns the path written
+save_field(u, "dumps/u", "u")       # -> "dumps/u.nc"; stores the variable "u"
 load_field!(v, "dumps/u", "u")      # v must have the same global shape
 ```
 
@@ -651,11 +726,10 @@ for (i, component) in enumerate(w.components)
 end
 ```
 
-`save_field` is additive. Writing a *new* variable into an existing file appends
-to it; re-writing a variable that is already there rewrites the file, which
-NetCDF can only do by deleting it — so that is allowed only when the variable is
-the file's sole occupant, and refused with an error naming what would be lost
-otherwise.
+`save_field` adds a new variable to a staged copy of an existing file. It can
+replace an existing variable if that variable is the only one in the file.
+When several variables share a file, use a separate path to replace one of
+them. The previous file remains available if staging fails.
 
 !!! note "Under MPI these are per-rank files, not one file"
     `save_field` returns `<stem>/<stem>_p<rank>.nc` on more than one rank, and
@@ -667,8 +741,9 @@ otherwise.
 
 `load_field!` also reads a `NetCDFFileHandler` output directory, since those
 variables carry the same `start`/`count`/`global_shape` attributes. Handler
-variables have a leading unlimited `sim_time` axis, and the **most recent write**
-is the one loaded.
+variables have a leading unlimited `sim_time` axis. The loader selects the
+**latest committed record**, or the last stored record in older files without
+commit metadata.
 
 ## Parallel I/O
 

@@ -138,6 +138,12 @@ function _contract_slice(field, axis, weights)
     wshape = ntuple(d -> d == physical_axis ? length(w) : 1, ndims(coeffs))
     piece = dropdims(sum(local_data .* reshape(w, wshape); dims=physical_axis); dims=physical_axis)
     field.dist.size == 1 && return piece
+    return _replicate_reduced_slice(field, piece, axis, shape, ranges, order)
+end
+
+# Assemble rank-local contractions in logical order; slabs that overlap after
+# removing an axis contribute to the same global slice via addition.
+function _replicate_reduced_slice(field, piece, axis, shape, ranges, order)
     remaining = Tuple(d for d in eachindex(shape) if d != axis)
     physical = filter(!=(axis), order)
     logical_order = map(d -> findfirst(==(d), physical), remaining)

@@ -767,9 +767,9 @@ function _extract_scalar(expr)
     isa(expr, PowerOperator)    && return _extract_scalar(expr.left) ^ _extract_scalar(expr.right)
     if isa(expr, ScalarField)
         gdata = get_grid_data(expr)
-        gdata !== nothing && length(gdata) >= 1 && return real(_constant_field_value_on_host(gdata))
+        gdata !== nothing && length(gdata) >= 1 && return _constant_field_value_on_host(gdata)
         cdata = get_coeff_data(expr)
-        cdata !== nothing && length(cdata) >= 1 && return real(_constant_field_value_on_host(cdata))
+        cdata !== nothing && length(cdata) >= 1 && return _constant_field_value_on_host(cdata)
         # No data to read. Substituting zero here silently turns the whole term
         # off — `dt(u) - nu0*lap(u) = 0` with an unset `nu0` integrates as
         # inviscid, which looks like a plausible answer. Note a 0-D

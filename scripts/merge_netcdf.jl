@@ -34,7 +34,7 @@ EXAMPLES:
 
 OPTIONS:
     --set=N              Set number to merge (default: all discovered sets)
-    --output=FILE        Output filename (auto-generated if not specified)  
+    --output=FILE        Destination for a single handler and set
     --mode=MODE          Merge mode: concat, reconstruct, decomp (default: reconstruct)
     --cleanup            Delete source files after successful merge
     --auto               Auto-discover all mergeable handlers
@@ -109,238 +109,94 @@ function print_banner(verbose::Bool)
 end
 
 function normalize_handler_arg(handler::String)
-    normalized = normpath(strip(handler))
-    if isempty(normalized) || normalized == "."
-        throw(ArgumentError("Handler name cannot be empty"))
-    end
-    return last(splitpath(normalized))
+    value = strip(handler)
+    isempty(value) && throw(ArgumentError("Handler name cannot be empty"))
+    parts = splitpath(normpath(value))
+    last(parts) in (".", "..") && throw(ArgumentError("Expected a handler name in '$handler'"))
+    path = abspath(joinpath(parts...))
+    isempty(basename(path)) && throw(ArgumentError("Expected a handler name in '$handler'"))
+    return path
 end
 
-function _has_processor_files(search_dir::String, set_pattern::String)
-    isdir(search_dir) || return false
-
-    for file in readdir(search_dir, join=true)
-        name = basename(file)
-        if isfile(file) && startswith(name, "$(set_pattern)_p") && match(r"_p\d+\.nc$", name) !== nothing
-            return true
-        end
-    end
-
-    return false
-end
-
-function _set_number_from_name(name::String, handler::String; processor_file::Bool=false)
-    prefix = "$(handler)_s"
-    startswith(name, prefix) || return nothing
-
-    suffix = name[(lastindex(prefix) + 1):end]
-    if processor_file
-        m = match(r"^(\d+)_p\d+\.nc$", suffix)
-        return m === nothing ? nothing : parse(Int, m.captures[1])
-    end
-
-    !isempty(suffix) && all(isdigit, suffix) || return nothing
-    return parse(Int, suffix)
-end
-
+# Each discovered working directory directly contains the rank files or the set
+# directory. A nested handler keeps its historical <handler>/<handler>_sN.nc
+# output location. Prefer a direct set if both layouts exist.
 function discover_handler_sets(handler::String, requested_set::Int; fallback::Bool=true)
-    handler = normalize_handler_arg(handler)
-
-    if requested_set > 0
-        return [(requested_set, handler_workdir(handler, requested_set))]
-    elseif requested_set < 0
-        throw(ArgumentError("--set must be positive, or omitted to merge all discovered sets"))
-    end
-
-    sets = Dict{Int, String}()
-
-    for file in readdir(".", join=true)
-        name = basename(file)
-        set_number = _set_number_from_name(name, handler; processor_file=true)
-        if set_number !== nothing
-            get!(sets, set_number, ".")
+    name = basename(handler)
+    sets = Dict{Int,String}()
+    for root in (dirname(handler), handler)
+        isdir(root) || continue
+        for number in get(find_mergeable_handlers(root), name, Int[])
+            requested_set in (0, number) && get!(sets, number, root)
         end
     end
-
-    for entry in readdir(".", join=true)
-        name = basename(entry)
-        set_number = _set_number_from_name(name, handler)
-        if isdir(entry) && set_number !== nothing
-            set_pattern = "$(handler)_s$(set_number)"
-            if _has_processor_files(entry, set_pattern)
-                get!(sets, set_number, ".")
-            end
-        end
+    if isempty(sets) && fallback
+        sets[max(1, requested_set)] = dirname(handler)
     end
-
-    if isdir(handler)
-        for entry in readdir(handler, join=true)
-            name = basename(entry)
-            set_number = _set_number_from_name(name, handler)
-            if isdir(entry) && set_number !== nothing
-                set_pattern = "$(handler)_s$(set_number)"
-                if _has_processor_files(entry, set_pattern) && !haskey(sets, set_number)
-                    sets[set_number] = handler
-                end
-            end
-        end
-    end
-
-    discovered = [(set_number, workdir) for (set_number, workdir) in sets]
-    sort!(discovered, by=first)
-
-    if isempty(discovered) && fallback
-        return [(1, handler_workdir(handler, 1))]
-    end
-
-    return discovered
+    return sort!(collect(sets); by=first)
 end
 
 function auto_discover_and_merge(args)
-    verbose = !args["quiet"]
-    
-    verbose && println("Auto-discovering mergeable handlers...")
-    
     requested_set = args["set"]
-    handler_names = Set{String}(keys(find_mergeable_handlers()))
-    for entry in readdir(".", join=true)
+    names = Set{String}(keys(find_mergeable_handlers()))
+    for entry in readdir(".")
         isdir(entry) || continue
-        handler = basename(entry)
-        if !isempty(discover_handler_sets(handler, requested_set; fallback=false))
-            push!(handler_names, handler)
-        end
+        haskey(find_mergeable_handlers(entry), entry) && push!(names, entry)
     end
-    
-    if isempty(handler_names)
+    handlers = filter!(name -> !isempty(discover_handler_sets(
+        abspath(name), requested_set; fallback=false)), sort!(collect(names)))
+    if isempty(handlers)
         println("No mergeable handlers found in current directory")
         return false
     end
-
-    handlers = Dict{String, Vector{Int}}()
-    for handler in handler_names
-        handlers[handler] = [set_number for (set_number, _) in discover_handler_sets(handler, requested_set; fallback=false)]
-    end
-    
-    verbose && println("Found $(length(handlers)) mergeable handlers:")
-    for (handler, sets) in handlers
-        verbose && println("   - $handler: sets $(join(sets, ", "))")
-    end
-    println()
-    
-    merge_args = copy(args)
-    merge_args["handlers"] = sort(collect(keys(handlers)))
-    successful = merge_specific_handlers(merge_args)
-    return successful
-end
-
-function handler_workdir(handler::String, set_number::Int)
-    handler = normalize_handler_arg(handler)
-
-    set_pattern = "$(handler)_s$(set_number)"
-    direct_set_dir = set_pattern
-    nested_set_dir = joinpath(handler, set_pattern)
-
-    if !isdir(direct_set_dir) && isdir(nested_set_dir)
-        return handler
-    end
-
-    return "."
-end
-
-function merge_output_name(handler::String, set_number::Int, workdir::String, output_name::String)
-    handler = normalize_handler_arg(handler)
-
-    if !isempty(output_name)
-        return abspath(output_name)
-    elseif workdir != "."
-        return abspath(joinpath(workdir, "$(handler)_s$(set_number).nc"))
-    else
-        return ""
-    end
+    return merge_specific_handlers(merge(args, Dict("handlers" => handlers)))
 end
 
 function merge_specific_handlers(args)
     verbose = !args["quiet"]
     handlers = unique(normalize_handler_arg.(args["handlers"]))
-    
     if isempty(handlers)
-        println("No handler names provided. Use --auto for auto-discovery or specify handler names.")
+        println("No handler names provided.")
         return false
     end
-    
-    merge_mode = str_to_merge_mode(args["mode"])
+    mode = str_to_merge_mode(args["mode"])
     requested_set = args["set"]
-    cleanup = args["cleanup"]
-    output_name = args["output"]
-    
-    success_count = 0
-    total_count = 0
-    
+    requested_set >= 0 || throw(ArgumentError("--set must be nonnegative"))
+    jobs = NetCDFMerger[]
     for handler in handlers
-        # Each requested handler is independent; continue through the list so a
-        # single failed merge does not hide results for later handlers.
-        verbose && println("\n" * "="^60)
-        verbose && println("Merging handler: $handler")
-        verbose && println("="^60)
-
-        set_specs = discover_handler_sets(handler, requested_set)
-        if requested_set == 0 && length(set_specs) > 1 && !isempty(output_name)
-            println("Cannot use --output when merging multiple sets for handler $handler. Use --set=N with --output.")
-            total_count += length(set_specs)
-            continue
-        end
-
-        requested_set == 0 && verbose && println("Discovered sets: $(join(first.(set_specs), ", "))")
-
+        name = basename(handler)
         for (set_number, workdir) in discover_handler_sets(handler, requested_set)
-            total_count += 1
-            verbose && length(set_specs) > 1 && println("\nMerging set $set_number")
-
-            effective_output_name = merge_output_name(handler, set_number, workdir, output_name)
-            if workdir != "."
-                verbose && println("Using handler directory: $workdir")
+            output = args["output"]
+            if isempty(output) && workdir == handler
+                output = joinpath(workdir, "$(name)_s$(set_number).nc")
             end
-
-            success = cd(workdir) do
-                merge_netcdf_files(handler,
-                                   set_number=set_number,
-                                   output_name=effective_output_name,
-                                   merge_mode=merge_mode,
-                                   cleanup=cleanup,
-                                   verbose=verbose)
-            end
-
-            if success
-                success_count += 1
-                if verbose
-                    println("Successfully merged $(handler)_s$(set_number)")
-                else
-                    println("Success: $(handler)_s$(set_number)")
-                end
-            else
-                if verbose
-                    println("Failed to merge $(handler)_s$(set_number)")
-                else
-                    println("Failed: $(handler)_s$(set_number)")
-                end
-            end
+            push!(jobs, NetCDFMerger(joinpath(workdir, name); set_number, output_name=output,
+                                     merge_mode=mode, cleanup=args["cleanup"], verbose))
         end
     end
-    
-    # Final summary
-    if verbose
-        println("\n" * "="^60)
-        if success_count == total_count
-            println("All $total_count merge operations completed successfully!")
-        else
-            println("Summary: $success_count/$total_count merge operations completed successfully")
+
+    # Resolve existing symlinked parent directories too. Detect collisions before
+    # the first job is allowed to publish or clean up its inputs.
+    destinations = Set{String}()
+    for job in jobs
+        path = abspath(job.output_file)
+        parent = dirname(path)
+        destination = isdir(parent) ? joinpath(realpath(parent), basename(path)) : path
+        if destination in destinations
+            println("Multiple requested merges would write '$destination'. Specify one handler and set with --output.")
+            return false
         end
-        println("="^60)
-    else
-        println("$success_count/$total_count successful")
+        push!(destinations, destination)
     end
-    
-    return success_count > 0
+
+    successes = 0
+    for job in jobs
+        ok = merge_files!(job)
+        successes += ok
+        println(ok ? "Success: " : "Failed: ", job.base_name, "_s", job.set_number)
+    end
+    println("$successes/$(length(jobs)) successful")
+    return successes == length(jobs)
 end
 
 function show_help()
@@ -354,7 +210,7 @@ positional arguments:
 
 options:
   -s, --set N          Set number to merge (default: all discovered sets)
-  -o, --output FILE    Output filename (auto-generated if not specified)
+  -o, --output FILE    Destination for a single handler and set
   -m, --mode MODE      Merge mode: concat, reconstruct, decomp (default: reconstruct)
   -c, --cleanup        Delete source files after successful merge
   -a, --auto           Auto-discover all mergeable handlers
@@ -377,7 +233,7 @@ Basic Operations:
 Advanced Options:
   julia merge_netcdf.jl --cleanup snapshots          # Delete source files after merge
   julia merge_netcdf.jl --mode=concat analysis       # Use concatenation merge mode
-  julia merge_netcdf.jl --output=final.nc snapshots  # Custom output filename
+  julia merge_netcdf.jl --set=1 --output=final.nc snapshots  # Custom output filename
 
 Auto-Discovery:
   julia merge_netcdf.jl --auto                       # Find and merge all handlers

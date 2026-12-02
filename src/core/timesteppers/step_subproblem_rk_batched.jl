@@ -754,7 +754,7 @@ function _batch_project_constraints!(X::AbstractMatrix{ComplexF64},
     for (m, i) in enumerate(batch.sp_indices)
         ws.mass_ok[m] || continue
         sp = sps[i]
-        isempty(sp.bc_rows) && continue
+        isempty(sp.constraint_rows) && continue
         _project_final_constraints!(view(X, :, m), view(X_stage, :, m),
                                     view(ALG_F, :, m), state, sp)
     end
@@ -863,7 +863,7 @@ function _leftover_final!(sp, sp_idx, dt::Float64, stages::Int, b_exp, b_imp,
         end
     end
 
-    constrained = !isempty(sp.bc_rows)
+    constrained = !isempty(sp.constraint_rows)
     gpu_constrained = constrained && _gpu_subproblem_execution(sp)
     if gpu_constrained
         apply_bc_override!(rhs, ALG_F[sp_idx], sp, 1.0)
@@ -1066,7 +1066,7 @@ function step_subproblem_rk_batched!(solver::InitialValueSolver,
         for sp_idx in leftovers
             sp = subproblems[sp_idx]
             sp.M_min === nothing && continue
-            isempty(sp.bc_rows) && continue
+            isempty(sp.constraint_rows) && continue
             _gpu_subproblem_execution(sp) && continue
             x = RHS[sp_idx]
             gather_inputs!(x, sp, state_fields)

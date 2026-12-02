@@ -185,6 +185,16 @@ mutable struct BoundaryAdvectionDiffusion
     # State
     time::Float64
     iteration::Int
+    stage_buffers::Dict{Tuple{String,Symbol},AbstractArray}
+end
+
+function BoundaryAdvectionDiffusion(dist, bases, coords, boundaries, fields, velocity_source,
+                                    velocities, diffusion, interior_dist, interior_field,
+                                    interior_problem, interior_bases, sources, work_fields,
+                                    params, time, iteration)
+    return BoundaryAdvectionDiffusion(dist, bases, coords, boundaries, fields, velocity_source,
+        velocities, diffusion, interior_dist, interior_field, interior_problem, interior_bases,
+        sources, work_fields, params, time, iteration, Dict{Tuple{String,Symbol},AbstractArray}())
 end
 
 """
@@ -196,7 +206,8 @@ end
         diffusion=DiffusionSpec(),        # Diffusion specification
         interior_coupling=nothing,        # Optional interior coupling config
         mesh=(1,1),                       # MPI decomposition
-        dtype=Float64                     # Data type
+        device=CPU(),                     # Execution architecture
+        dtype                             # Defaults to the device's floating-point type
     )
 
 Create a BoundaryAdvectionDiffusion system.
@@ -209,7 +220,8 @@ Create a BoundaryAdvectionDiffusion system.
 - `diffusion`: Diffusion specification (DiffusionSpec)
 - `interior_coupling`: Optional named tuple for interior problem coupling
 - `mesh`: MPI mesh decomposition
-- `dtype`: Floating point type
+- `device`: Execution architecture (defaults to CPU)
+- `dtype`: Floating point type for the selected device
 
 # Returns
 `BoundaryAdvectionDiffusion` struct ready for time-stepping
@@ -266,11 +278,12 @@ function boundary_advection_diffusion_setup(;
     diffusion::DiffusionSpec=DiffusionSpec(),
     interior_coupling::Union{Nothing, NamedTuple}=nothing,
     mesh::Tuple{Int,Int}=(1,1),
-    dtype::Type=Float64
+    device::AbstractArchitecture=CPU(),
+    dtype::Type=_default_field_dtype(device)
 )
     # Create 2D coordinates and distributor for boundaries
     coords = CartesianCoordinates("x", "y")
-    dist = Distributor(coords; mesh=mesh, dtype=dtype)
+    dist = Distributor(coords; mesh, dtype, device)
 
     # Create bases
     x_basis = RealFourier(coords["x"]; size=Nx, bounds=(0.0, Float64(Lx)))
@@ -303,7 +316,7 @@ function boundary_advection_diffusion_setup(;
 
     if interior_coupling !== nothing
         interior_dist, interior_field, interior_problem, interior_bases =
-            setup_interior_coupling(coords, Lx, Ly, Nx, Ny, interior_coupling, mesh, dtype)
+            setup_interior_coupling(coords, Lx, Ly, Nx, Ny, interior_coupling, mesh, dtype, device)
     end
 
     # Parameters dictionary
@@ -339,14 +352,14 @@ function setup_interior_coupling(
     Lx::Real, Ly::Real, Nx::Int, Ny::Int,
     config::NamedTuple,
     mesh_2d::Tuple{Int,Int},
-    dtype::Type
+    dtype::Type, device::AbstractArchitecture=CPU()
 )
     Nz = get(config, :Nz, 32)
     H = get(config, :H, 1.0)
 
     # Create 3D coordinates and distributor
     coords_3d = CartesianCoordinates("x", "y", "z")
-    dist_3d = Distributor(coords_3d; mesh=(mesh_2d..., 1), dtype=dtype)
+    dist_3d = Distributor(coords_3d; mesh=(mesh_2d..., 1), dtype, device)
 
     # Create 3D bases
     x_basis = RealFourier(coords_3d["x"]; size=Nx, bounds=(0.0, Float64(Lx)))
@@ -453,6 +466,34 @@ function bad_compute_velocity!(bad::BoundaryAdvectionDiffusion)
     end
 end
 
+# Transform one work field and share its spectrum between the two gradients.
+# This preserves the caller's grid and avoids cloning it on each distributed axis.
+function _boundary_gradients!(dx, dy, field)
+    derivatives = (dx, dy)
+    for derivative in derivatives
+        derivative.scales == field.scales || preset_scales!(derivative, field.scales)
+    end
+    if field.dist.size == 1
+        for (axis, derivative) in enumerate(derivatives)
+            evaluate_fourier_derivative!(derivative, field, axis, 1, :g)
+        end
+    else
+        copyto!(get_local_data(grid_data!(dx)), get_local_data(grid_data!(field)))
+        cx = coeff_data!(dx)
+        cy = get_coeff_data(dy)
+        copyto!(get_local_data(cy), get_local_data(cx))
+        dy.current_layout = :c
+        bundle = _field_transform_bundle(field)
+        for (axis, derivative) in enumerate(derivatives)
+            _apply_spectral_derivative_distributed!(get_coeff_data(derivative), field.bases[axis],
+                axis, 1, field.dist; uses_rfft=_axis_uses_rfft(bundle, axis),
+                real_field=field.dtype <: Real)
+            grid_data!(derivative)
+        end
+    end
+    return nothing
+end
+
 """
     bad_compute_rhs!(bad::BoundaryAdvectionDiffusion, boundary_name::String)
 
@@ -467,13 +508,9 @@ function bad_compute_rhs!(bad::BoundaryAdvectionDiffusion, boundary_name::String
     ensure_layout!(field, :g)
     ensure_layout!(rhs, :g)
 
-    # Get coordinates
-    coord_x = bad.coords[1]
-    coord_y = bad.coords[2]
-
-    # Compute gradients of field
-    dfdx = evaluate_differentiate(Differentiate(field, coord_x, 1), :g)
-    dfdy = evaluate_differentiate(Differentiate(field, coord_y, 1), :g)
+    dfdx = bad.work_fields["dfdx_$(boundary_name)"]
+    dfdy = bad.work_fields["dfdy_$(boundary_name)"]
+    _boundary_gradients!(dfdx, dfdy, field)
 
     ensure_layout!(velocity.components[1], :g)
     ensure_layout!(velocity.components[2], :g)
@@ -481,7 +518,7 @@ function bad_compute_rhs!(bad::BoundaryAdvectionDiffusion, boundary_name::String
     ensure_layout!(dfdy, :g)
 
     # Advection term: -u·∇c
-    get_grid_data(rhs) .= -(get_grid_data(velocity.components[1]) .* get_grid_data(dfdx) .+
+    get_grid_data(rhs) .= .-(get_grid_data(velocity.components[1]) .* get_grid_data(dfdx) .+
                     get_grid_data(velocity.components[2]) .* get_grid_data(dfdy))
 
     # Diffusion term. This boundary-advection module has only EXPLICIT timesteppers
@@ -514,7 +551,7 @@ end
 Compute diffusion term based on diffusion specification.
 """
 function compute_diffusion_term(bad::BoundaryAdvectionDiffusion, field::ScalarField)
-    κ = bad.diffusion.coefficient
+    κ = convert(real(field.dtype), bad.diffusion.coefficient)
     α = bad.diffusion.exponent
 
     result = ScalarField(bad.dist, "diff_term", bad.bases, field.dtype)
@@ -555,28 +592,23 @@ Advance the boundary advection-diffusion system by one timestep.
 - `timestepper`: Integration method (:Euler, :RK2, :RK4, :SSPRK3)
 """
 function bad_step!(bad::BoundaryAdvectionDiffusion, dt::Real; timestepper::Symbol=:RK4)
-    # First, solve interior problem if coupled
-    if bad.interior_problem !== nothing
-        bad_solve_interior!(bad)
+    start_time = bad.time
+    try
+        if timestepper == :Euler
+            bad_step_euler!(bad, dt)
+        elseif timestepper == :RK2
+            bad_step_rk2!(bad, dt)
+        elseif timestepper == :RK4
+            bad_step_rk4!(bad, dt)
+        elseif timestepper == :SSPRK3
+            bad_step_ssprk3!(bad, dt)
+        else
+            throw(ArgumentError("Unknown timestepper: $timestepper"))
+        end
+    finally
+        bad.time = start_time
     end
-
-    # Compute velocities
-    bad_compute_velocity!(bad)
-
-    # Time step based on method
-    if timestepper == :Euler
-        bad_step_euler!(bad, dt)
-    elseif timestepper == :RK2
-        bad_step_rk2!(bad, dt)
-    elseif timestepper == :RK4
-        bad_step_rk4!(bad, dt)
-    elseif timestepper == :SSPRK3
-        bad_step_ssprk3!(bad, dt)
-    else
-        throw(ArgumentError("Unknown timestepper: $timestepper"))
-    end
-
-    bad.time += dt
+    bad.time = start_time + dt
     bad.iteration += 1
 end
 
@@ -598,143 +630,76 @@ function bad_solve_interior!(bad::BoundaryAdvectionDiffusion)
     solve!(solver)
 end
 
-function bad_step_euler!(bad::BoundaryAdvectionDiffusion, dt::Real)
-    for bspec in bad.boundary_specs
-        rhs = bad_compute_rhs!(bad, bspec.name)
-        grid_data!(bad.fields[bspec.name]) .+= dt .* get_grid_data(rhs)
+# Evaluate every coupled boundary on one stage state before updating any field.
+function _boundary_stage_rhs!(bad, stage_time)
+    bad.time = stage_time
+    bad_solve_interior!(bad)
+    bad_compute_velocity!(bad)
+    return [grid_data!(bad_compute_rhs!(bad, spec.name)) for spec in bad.boundary_specs]
+end
+
+_boundary_grids(bad) = [grid_data!(bad.fields[spec.name]) for spec in bad.boundary_specs]
+
+function _save_boundary_stage!(bad, stage, grids)
+    return map(bad.boundary_specs, grids) do spec, grid
+        key = (spec.name, stage)
+        buf = get(bad.stage_buffers, key, nothing)
+        if !(buf isa typeof(grid)) || size(buf) != size(grid)
+            buf = bad.stage_buffers[key] = similar(grid)
+        end
+        copyto!(buf, grid)
     end
+end
+
+function _set_boundary_stage!(bad, initial, rhs, increment)
+    for (grid, base, derivative) in zip(_boundary_grids(bad), initial, rhs)
+        h = convert(real(eltype(grid)), increment)
+        @. grid = base + h * derivative
+    end
+end
+
+function bad_step_euler!(bad::BoundaryAdvectionDiffusion, dt::Real)
+    rhs = _boundary_stage_rhs!(bad, bad.time)
+    _set_boundary_stage!(bad, _boundary_grids(bad), rhs, dt)
 end
 
 function bad_step_rk2!(bad::BoundaryAdvectionDiffusion, dt::Real)
-    # Save initial state
-    saved_states = Dict{String, Array}()
-    for bspec in bad.boundary_specs
-        saved_states[bspec.name] = copy(grid_data!(bad.fields[bspec.name]))
-    end
-
-    # Stage 1: Euler to midpoint
-    bad_step_euler!(bad, dt/2)
-
-    # Recompute velocities at midpoint
-    if bad.interior_problem !== nothing
-        bad_solve_interior!(bad)
-    end
-    bad_compute_velocity!(bad)
-
-    # Stage 2: Full step using midpoint derivative
-    for bspec in bad.boundary_specs
-        rhs = bad_compute_rhs!(bad, bspec.name)
-        get_grid_data(bad.fields[bspec.name]) .= saved_states[bspec.name] .+ dt .* get_grid_data(rhs)
-    end
+    t = bad.time
+    initial = _save_boundary_stage!(bad, :initial, _boundary_grids(bad))
+    k1 = _boundary_stage_rhs!(bad, t)
+    _set_boundary_stage!(bad, initial, k1, dt/2)
+    k2 = _boundary_stage_rhs!(bad, t + dt/2)
+    _set_boundary_stage!(bad, initial, k2, dt)
 end
 
 function bad_step_rk4!(bad::BoundaryAdvectionDiffusion, dt::Real)
-    # Save initial state
-    saved_states = Dict{String, Array}()
-    k1 = Dict{String, Array}()
-    k2 = Dict{String, Array}()
-    k3 = Dict{String, Array}()
-    k4 = Dict{String, Array}()
-
-    for bspec in bad.boundary_specs
-        saved_states[bspec.name] = copy(grid_data!(bad.fields[bspec.name]))
-    end
-
-    # k1
-    for bspec in bad.boundary_specs
-        rhs = bad_compute_rhs!(bad, bspec.name)
-        k1[bspec.name] = copy(get_grid_data(rhs))
-    end
-
-    # k2
-    for bspec in bad.boundary_specs
-        get_grid_data(bad.fields[bspec.name]) .= saved_states[bspec.name] .+ (dt/2) .* k1[bspec.name]
-    end
-    if bad.interior_problem !== nothing
-        bad_solve_interior!(bad)
-    end
-    bad_compute_velocity!(bad)
-    for bspec in bad.boundary_specs
-        rhs = bad_compute_rhs!(bad, bspec.name)
-        k2[bspec.name] = copy(get_grid_data(rhs))
-    end
-
-    # k3
-    for bspec in bad.boundary_specs
-        get_grid_data(bad.fields[bspec.name]) .= saved_states[bspec.name] .+ (dt/2) .* k2[bspec.name]
-    end
-    if bad.interior_problem !== nothing
-        bad_solve_interior!(bad)
-    end
-    bad_compute_velocity!(bad)
-    for bspec in bad.boundary_specs
-        rhs = bad_compute_rhs!(bad, bspec.name)
-        k3[bspec.name] = copy(get_grid_data(rhs))
-    end
-
-    # k4
-    for bspec in bad.boundary_specs
-        get_grid_data(bad.fields[bspec.name]) .= saved_states[bspec.name] .+ dt .* k3[bspec.name]
-    end
-    if bad.interior_problem !== nothing
-        bad_solve_interior!(bad)
-    end
-    bad_compute_velocity!(bad)
-    for bspec in bad.boundary_specs
-        rhs = bad_compute_rhs!(bad, bspec.name)
-        k4[bspec.name] = copy(get_grid_data(rhs))
-    end
-
-    # Final update
-    for bspec in bad.boundary_specs
-        get_grid_data(bad.fields[bspec.name]) .= saved_states[bspec.name] .+
-            (dt/6) .* (k1[bspec.name] .+ 2 .* k2[bspec.name] .+
-                       2 .* k3[bspec.name] .+ k4[bspec.name])
+    t = bad.time
+    initial = _save_boundary_stage!(bad, :initial, _boundary_grids(bad))
+    k1 = _save_boundary_stage!(bad, :k1, _boundary_stage_rhs!(bad, t))
+    _set_boundary_stage!(bad, initial, k1, dt/2)
+    k2 = _save_boundary_stage!(bad, :k2, _boundary_stage_rhs!(bad, t + dt/2))
+    _set_boundary_stage!(bad, initial, k2, dt/2)
+    k3 = _save_boundary_stage!(bad, :k3, _boundary_stage_rhs!(bad, t + dt/2))
+    _set_boundary_stage!(bad, initial, k3, dt)
+    k4 = _boundary_stage_rhs!(bad, t + dt)
+    for (grid, base, a, b, c, d) in zip(_boundary_grids(bad), initial, k1, k2, k3, k4)
+        h = convert(real(eltype(grid)), dt/6)
+        @. grid = base + h * (a + 2b + 2c + d)
     end
 end
 
 """Strong Stability Preserving RK3 (Shu-Osher form)"""
 function bad_step_ssprk3!(bad::BoundaryAdvectionDiffusion, dt::Real)
-
-    # Save initial state
-    saved_states = Dict{String, Array}()
-    for bspec in bad.boundary_specs
-        saved_states[bspec.name] = copy(grid_data!(bad.fields[bspec.name]))
-    end
-
-    # Stage 1: u^(1) = u^n + dt * L(u^n)
-    for bspec in bad.boundary_specs
-        rhs = bad_compute_rhs!(bad, bspec.name)
-        get_grid_data(bad.fields[bspec.name]) .= saved_states[bspec.name] .+ dt .* get_grid_data(rhs)
-    end
-
-    # Update velocities for stage 2
-    if bad.interior_problem !== nothing
-        bad_solve_interior!(bad)
-    end
-    bad_compute_velocity!(bad)
-
-    # Stage 2: u^(2) = 3/4 u^n + 1/4 (u^(1) + dt * L(u^(1)))
-    stage1_states = Dict{String, Array}()
-    for bspec in bad.boundary_specs
-        stage1_states[bspec.name] = copy(get_grid_data(bad.fields[bspec.name]))
-        rhs = bad_compute_rhs!(bad, bspec.name)
-        get_grid_data(bad.fields[bspec.name]) .= 0.75 .* saved_states[bspec.name] .+
-            0.25 .* (stage1_states[bspec.name] .+ dt .* get_grid_data(rhs))
-    end
-
-    # Update velocities for stage 3
-    if bad.interior_problem !== nothing
-        bad_solve_interior!(bad)
-    end
-    bad_compute_velocity!(bad)
-
-    # Stage 3: u^(n+1) = 1/3 u^n + 2/3 (u^(2) + dt * L(u^(2)))
-    for bspec in bad.boundary_specs
-        stage2_state = copy(get_grid_data(bad.fields[bspec.name]))
-        rhs = bad_compute_rhs!(bad, bspec.name)
-        get_grid_data(bad.fields[bspec.name]) .= (1/3) .* saved_states[bspec.name] .+
-            (2/3) .* (stage2_state .+ dt .* get_grid_data(rhs))
+    t = bad.time
+    initial = _save_boundary_stage!(bad, :initial, _boundary_grids(bad))
+    bad_step_euler!(bad, dt)
+    for (stage_time, weight) in ((t + dt, 1/4), (t + dt/2, 2/3))
+        rhs = _boundary_stage_rhs!(bad, stage_time)
+        for (grid, base, derivative) in zip(_boundary_grids(bad), initial, rhs)
+            w = convert(real(eltype(grid)), weight)
+            h = convert(real(eltype(grid)), dt)
+            @. grid = (1 - w) * base + w * (grid + h * derivative)
+        end
     end
 end
 

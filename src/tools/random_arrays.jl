@@ -121,7 +121,7 @@ function rng_element(index::Integer, seed, chunk_size, distribution; kwargs...)
     if index < 0
         throw(ArgumentError("rng_element: index must be non-negative, got $index"))
     end
-    chunk_size_eff = min(max(Int(chunk_size), 1), index + 1)
+    chunk_size_eff = max(Int(chunk_size), 1)
     div, mod = divrem(index, chunk_size_eff)
     for (chunk, data) in chunked_rng(seed, chunk_size_eff, distribution; kwargs...)
         if chunk == div
@@ -152,8 +152,7 @@ function rng_elements(indices, seed, chunk_size, distribution; kwargs...)
     if min_index < 0
         throw(ArgumentError("rng_elements: all indices must be non-negative, got minimum $min_index"))
     end
-    max_index = maximum(idx)
-    chunk_size_eff = min(max(Int(chunk_size), 1), max_index + 1)
+    chunk_size_eff = max(Int(chunk_size), 1)
     # Use div/mod instead of ÷/% to ensure non-negative results (though indices are already validated)
     divs = div.(idx, chunk_size_eff)
     mods = mod.(idx, chunk_size_eff)

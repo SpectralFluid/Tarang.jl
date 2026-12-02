@@ -155,8 +155,6 @@ function compute_grid_spacing(basis::Basis, dist, axis::Int)
         theta = pi .* (i .+ 0.5) ./ N
         spacing = stretch .* sin.(theta) .* pi ./ N
         return spacing
-    elseif isa(basis, Legendre)
-        return L / N
     elseif isa(basis, Jacobi)
         if isapprox(basis.a, -0.5) && isapprox(basis.b, -0.5)
             i = collect(0:(N-1))
@@ -164,8 +162,10 @@ function compute_grid_spacing(basis::Basis, dist, axis::Int)
             spacing = stretch .* sin.(theta) .* pi ./ N
             return spacing
         else
-            return L / N
+            return _minimum_jacobi_spacing(basis)
         end
+    elseif basis isa JacobiBasis
+        return _minimum_jacobi_spacing(basis)
     else
         return L / N
     end

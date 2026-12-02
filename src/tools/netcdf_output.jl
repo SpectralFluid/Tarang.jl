@@ -79,13 +79,11 @@ function _stage_cpu_array!(cache::NetCDFStagingCache, key, data)
 end
 
 """
-NetCDF File Handler matching Tarang H5FileHandler structure
-
-Follows Tarang pattern:
-- base_path/handler_name_s1/handler_name_s1_p0.nc for processor files
-- base_path/handler_name_s1.nc for gathered files
-- /scales/ group with time coordinates
-- /tasks/ group with field data
+Write scheduled field snapshots and diagnostics to NetCDF-4. Each file set
+has its own directory. A single-rank handler with `parallel="gather"` writes
+`<name>_s1/<name>_s1.nc`. Multi-rank runs and `parallel="virtual"` write
+`<name>_s1/<name>_s1_p<rank>.nc`. Files store task data in `vars`, per-record
+metadata in `time` and coordinate arrays in `grids`.
 
 `staging_max_bytes` (default 256 MiB) and `staging_max_entries` (default 32)
 bound retained output scratch per handler. Setting either limit to zero disables
@@ -131,6 +129,12 @@ mutable struct NetCDFFileHandler
     last_sim_div::Int   # Last sim_time interval that triggered a write
     last_wall_div::Int  # Last wall_time interval that triggered a write
 
+    last_iteration::Int
+    last_sim_time::Float64
+    last_wall_time::Float64
+    wall_time_offset::Float64
+    skip_replayed_records::Bool
+
     # Cache of variable names already created in the current file set
     _created_vars::Set{String}
     _staging_cache::NetCDFStagingCache
@@ -171,6 +175,7 @@ mutable struct NetCDFFileHandler
                      Vector{Dict{String, Any}}(),
                      comm, rank, size,
                      -1, -1,  # last_sim_div, last_wall_div (uninitialized)
+                     -1, -Inf, 0.0, 0.0, false,
                      Set{String}(),  # _created_vars
                      NetCDFStagingCache(; max_bytes=staging_max_bytes, max_entries=staging_max_entries))
 
@@ -279,70 +284,83 @@ function _append_file_state(filename::String, handler::NetCDFFileHandler)
         total_count = Int(write_numbers[record_count])
     end
 
-    last_sim_div = handler.sim_dt === nothing || record_count == 0 ? -1 :
-                   floor(Int, sim_times[end] / handler.sim_dt)
-    last_wall_div = -1
-    if handler.wall_dt !== nothing && record_count > 0
-        wall_times = vec(group_ncread(filename, NETCDF_TIME_GROUP, "wall_time"))
-        length(wall_times) >= record_count || error(
-            "append recovery: '$filename' has inconsistent wall-time records")
-        last_wall_div = floor(Int, wall_times[record_count] / handler.wall_dt)
+    iteration = -1
+    wall_time = 0.0
+    if record_count > 0
+        if group_var_exists(filename, NETCDF_TIME_GROUP, "iteration")
+            iteration = Int(group_ncread(filename, NETCDF_TIME_GROUP, "iteration"; start=[record_count], count=[1])[1])
+        end
+        if group_var_exists(filename, NETCDF_TIME_GROUP, "wall_time")
+            wall_time = Float64(group_ncread(filename, NETCDF_TIME_GROUP, "wall_time"; start=[record_count], count=[1])[1])
+        end
     end
-    return record_count, total_count, last_sim_div, last_wall_div
+    sim_time = record_count > 0 ? Float64(last(sim_times)) : -Inf
+    return (; record_count, total_count, iteration, sim_time, wall_time)
 end
 
-"""Recover the last complete set/record before an append-mode handler writes."""
+"""Recover the append position and the clock of the last committed record."""
 function _recover_append_state!(handler::NetCDFFileHandler)
     init_mpi!(handler)
-    state = Int[1, 0, 0, -1, -1] # set, file writes, total writes, schedule divisors
-
-    _output_collectively(handler, "NetCDFFileHandler append discovery") do
+    state = _output_collectively(handler, "NetCDFFileHandler append discovery") do
         handler.rank == 0 || return nothing
         root = output_root(handler)
         isdir(root) || return nothing
-
-        set_numbers = Int[]
+        sets = Int[]
         for path in readdir(root; join=true)
             isdir(path) || continue
-            set_num = _handler_artifact_set_number(path, handler.name)
-            set_num === nothing || push!(set_numbers, set_num)
+            number = _handler_artifact_set_number(path, handler.name)
+            number === nothing || push!(sets, number)
         end
-        sort!(unique!(set_numbers); rev=true)
-
-        for set_num in set_numbers
-            filename = _handler_file_for_set(handler, set_num, 0)
-            isfile(filename) || continue
-            file_count, total_count, sim_div, wall_div =
-                _append_file_state(filename, handler)
-            state .= (set_num, file_count, total_count, sim_div, wall_div)
-            break
+        active = nothing
+        for number in sort!(unique!(sets); rev=true)
+            file = _handler_file_for_set(handler, number, 0)
+            isfile(file) || continue
+            saved = _append_file_state(file, handler)
+            active === nothing && (active = (; number, saved))
+            # A failed first write after rollover leaves an empty active set.
+            # Retry there, using the previous committed set for the clock.
+            saved.record_count > 0 && return (; active, clock_set=number, clock=saved)
         end
-        return nothing
+        return active === nothing ? nothing : (; active, clock_set=active.number, clock=active.saved)
     end
-
-    if handler.size > 1 && MPI.Initialized() && !MPI.Finalized()
-        MPI.Bcast!(state, handler.comm; root=0)
+    handler.size > 1 && (state = MPI.bcast(state, 0, handler.comm))
+    state === nothing && return handler
+    active = state.active
+    handler.set_num = active.number
+    handler.file_write_num = active.saved.record_count
+    handler.total_write_num = active.saved.total_count
+    clock = state.clock
+    if clock.record_count > 0
+        handler.last_iteration = clock.iteration
+        handler.last_sim_time = clock.sim_time
+        handler.last_wall_time = clock.wall_time
+        handler.wall_time_offset = clock.wall_time
+        handler.skip_replayed_records = true
+        handler.sim_dt === nothing || (handler.last_sim_div = floor(Int, clock.sim_time / handler.sim_dt))
+        handler.wall_dt === nothing || (handler.last_wall_div = floor(Int, clock.wall_time / handler.wall_dt))
     end
-    handler.set_num, handler.file_write_num, handler.total_write_num,
-        handler.last_sim_div, handler.last_wall_div = state
-
-    if handler.file_write_num > 0
-        _output_collectively(handler, "NetCDFFileHandler append validation") do
-            filename = _handler_file_for_set(handler, handler.set_num)
-            isfile(filename) || error("append recovery: missing processor file '$filename'")
-            local_count, local_total, _, _ = _append_file_state(filename, handler)
-            local_count == handler.file_write_num || error(
-                "append recovery: '$filename' has $local_count records; expected " *
-                "$(handler.file_write_num)")
-            local_total == handler.total_write_num || error(
-                "append recovery: '$filename' ends at write $local_total; expected " *
-                "$(handler.total_write_num)")
-            union!(handler._created_vars,
-                   group_variable_names(filename, NETCDF_VARS_GROUP))
-            return nothing
+    _output_collectively(handler, "NetCDFFileHandler append validation") do
+        for number in unique((active.number, state.clock_set))
+            file = _handler_file_for_set(handler, number)
+            isfile(file) || error("append recovery: missing processor file '$file'")
+            expected = number == active.number ? active.saved : clock
+            local_record = _append_file_state(file, handler)
+            for key in (:record_count, :total_count, :iteration, :sim_time)
+                local_record[key] == expected[key] || error(
+                    "append recovery: inconsistent $key in '$file'")
+            end
+            if number == active.number && local_record.record_count > 0
+                union!(handler._created_vars, group_variable_names(file, NETCDF_VARS_GROUP))
+            end
         end
     end
     return handler
+end
+
+function _begin_output_run!(handler::NetCDFFileHandler, pickup)
+    handler.wall_time_offset = handler.last_wall_time
+    pickup !== false && handler.total_write_num > 0 && (handler.skip_replayed_records = true)
+    return nothing
 end
 
 
@@ -1122,7 +1140,7 @@ function get_data_distribution(handler::NetCDFFileHandler, task::Dict, rank=noth
         rank = handler.rank
     end
     
-    layout = task["layout"]
+    layout = get(task, "layout_symbol", task["layout"])
     scales = task["scales"]
     operator = task["operator"]
     
@@ -1174,6 +1192,10 @@ function build_layout_metadata(task::Dict, operator, data)
     end
 
     lead_dims = comp_dims + (has_complex_split ? 1 : 0)
+    if operator.dist.size == 1 && get(task, "layout_symbol", :g) == :c
+        # A serial coefficient buffer can carry the current scaled transform.
+        global_shape = local_shape = size(data)[lead_dims+1:end]
+    end
     Tuple(size(data)[lead_dims+1:end]) == Tuple(local_shape) || throw(DimensionMismatch(
         "output task '$(task["name"])': staged spatial shape $(size(data)[lead_dims+1:end]) " *
         "does not match slab metadata $(Tuple(local_shape))"))
@@ -1226,48 +1248,11 @@ function get_operator_domain(operator)
             "dims" => length(global_shape),
             "shape" => global_shape,
             "domain" => domain_obj,
+            "dtype" => operator.dtype,
             "dist" => dist_obj
         )
-    elseif isa(operator, VectorField)
-        first_comp = operator.components[1]
-        domain_obj = first_comp.domain
-        dist_obj = domain_obj !== nothing ? domain_obj.dist : nothing
-
-        if domain_obj !== nothing
-            global_shape = tuple([basis.meta.size for basis in domain_obj.bases]...)
-        else
-            if get_grid_data(first_comp) === nothing
-                ensure_layout!(first_comp, :g)
-            end
-            global_shape = size(get_grid_data(first_comp))
-        end
-
-        return Dict(
-            "dims" => length(global_shape),
-            "shape" => global_shape,
-            "domain" => domain_obj,
-            "dist" => dist_obj
-        )
-    elseif isa(operator, TensorField)
-        first_comp = operator.components[1, 1]
-        domain_obj = first_comp.domain
-        dist_obj = domain_obj !== nothing ? domain_obj.dist : nothing
-
-        if domain_obj !== nothing
-            global_shape = tuple([basis.meta.size for basis in domain_obj.bases]...)
-        else
-            if get_grid_data(first_comp) === nothing
-                ensure_layout!(first_comp, :g)
-            end
-            global_shape = size(get_grid_data(first_comp))
-        end
-
-        return Dict(
-            "dims" => length(global_shape),
-            "shape" => global_shape,
-            "domain" => domain_obj,
-            "dist" => dist_obj
-        )
+    elseif isa(operator, VectorField) || isa(operator, TensorField)
+        return get_operator_domain(first(operator.components))
     elseif isa(operator, Operator)
         for child in _operator_domain_children(operator)
             domain_info = get_operator_domain(child)
@@ -1332,8 +1317,7 @@ Compute the global shape for data output, applying dealiasing scales.
 The scales parameter allows for dealiased output - scale < 1.0 reduces
 the resolution for each dimension (typically 2/3 for standard dealiasing).
 
-IMPORTANT: For coefficient layout (:c) with RealFourier bases, the first
-RealFourier dimension has N/2+1 coefficients (RFFT), not N.
+Coefficient sizes follow the transform for the field's dtype and basis order.
 """
 function get_global_shape(layout, domain_info, scales)
     base_shape = domain_info["shape"]
@@ -1342,12 +1326,11 @@ function get_global_shape(layout, domain_info, scales)
         return ()
     end
 
-    # CRITICAL FIX: For coefficient layout with RealFourier bases,
-    # the first RealFourier dimension uses RFFT with N/2+1 coefficients
-    layout_sym = normalize_layout_symbol(layout)
-    if layout_sym == :c
-        # Grid scales change collocation points, not the retained spectral modes.
-        return _apply_rfft_shape_correction(base_shape, domain_info)
+    if normalize_layout_symbol(layout) == :c
+        domain = get(domain_info, "domain", nothing)
+        domain isa Domain || return base_shape
+        dtype = get(domain_info, "dtype", domain.dist.dtype)
+        return global_shape(domain, :c, dtype)
     end
 
     # Apply scales to get output shape
@@ -1377,77 +1360,6 @@ function get_global_shape(layout, domain_info, scales)
     end
 
     return base_shape
-end
-
-"""
-    _apply_rfft_shape_correction(base_shape, domain_info)
-
-For coefficient layout, correct the shape for RealFourier bases.
-The first RealFourier axis uses RFFT with N/2+1 coefficients instead of N.
-Subsequent RealFourier axes use full FFT with N coefficients.
-
-This matches PencilFFTs behavior where only the FIRST RealFourier axis
-applies the RFFT optimization.
-
-CRITICAL: This function requires domain context (domain_info["domain"]) to correctly
-identify the first RealFourier axis. If domain context is missing, no correction
-is applied and a warning is logged.
-"""
-function _apply_rfft_shape_correction(base_shape, domain_info)
-    # Check if domain key exists in domain_info
-    if !haskey(domain_info, "domain")
-        @warn "RFFT shape correction: domain_info missing 'domain' key. " *
-              "Coefficient shape may be incorrect for RealFourier bases. " *
-              "Returning uncorrected shape: $base_shape" maxlog=1
-        return base_shape
-    end
-
-    domain = domain_info["domain"]
-    if domain === nothing
-        @debug "RFFT shape correction: domain is nothing, skipping correction" maxlog=1
-        return base_shape
-    end
-
-    if !hasfield(typeof(domain), :bases) || domain.bases === nothing
-        @debug "RFFT shape correction: domain has no bases, skipping correction" maxlog=1
-        return base_shape
-    end
-
-    bases = domain.bases
-    if length(bases) != length(base_shape)
-        @warn "RFFT shape correction: bases length ($(length(bases))) != shape length ($(length(base_shape))). " *
-              "Cannot determine RFFT axis. Returning uncorrected shape." maxlog=1
-        return base_shape
-    end
-
-    # Find the first RealFourier axis (if any)
-    first_real_fourier_idx = nothing
-    for (i, basis) in enumerate(bases)
-        if isa(basis, RealFourier)
-            first_real_fourier_idx = i
-            break
-        end
-    end
-
-    if first_real_fourier_idx === nothing
-        # No RealFourier bases, shape is unchanged
-        return base_shape
-    end
-
-    # Apply RFFT correction: N -> N/2+1 for the first RealFourier axis only
-    corrected_shape = collect(base_shape)
-    N = corrected_shape[first_real_fourier_idx]
-    corrected_N = div(N, 2) + 1
-    corrected_shape[first_real_fourier_idx] = corrected_N
-
-    # Validate the correction makes sense
-    if corrected_N <= 0
-        @warn "RFFT shape correction produced non-positive size: N=$N -> corrected=$corrected_N. " *
-              "This indicates incorrect domain setup." maxlog=1
-        return base_shape
-    end
-
-    return tuple(corrected_shape...)
 end
 
 """
@@ -1832,11 +1744,19 @@ Process handler: write all tasks to NetCDF (matching Tarang process method)
 """
 function process!(handler::NetCDFFileHandler; iteration=nothing, wall_time=nothing, sim_time=nothing, timestep=nothing)
     init_mpi!(handler)
+    use_iteration = iteration !== nothing || handler.solver !== nothing
+    use_sim_time = sim_time !== nothing || handler.solver !== nothing
     iteration, wall_time, sim_time, timestep = output_metadata(
         handler; iteration=iteration, wall_time=wall_time,
         sim_time=sim_time, timestep=timestep
     )
 
+    wall_time += handler.wall_time_offset
+    if handler.skip_replayed_records &&
+       ((use_iteration && iteration <= handler.last_iteration) ||
+        (use_sim_time && sim_time <= handler.last_sim_time))
+        return false
+    end
     scheduled = check_schedule(handler; iteration=iteration, wall_time=wall_time,
                                sim_time=sim_time, timestep=timestep)
     # `wall_time` differs per rank (per-rank `time()`), so a `wall_dt` cadence makes
@@ -1933,6 +1853,10 @@ function process!(handler::NetCDFFileHandler; iteration=nothing, wall_time=nothi
                 "committed_writes" => write_index,
                 "committed_total_writes" => handler.total_write_num))
         end
+        handler.last_iteration = iteration
+        handler.last_sim_time = sim_time
+        handler.last_wall_time = wall_time
+        handler.skip_replayed_records = false
     catch e
         handler.set_num = prior_state.set_num
         handler.total_write_num = prior_state.total_write_num
@@ -2526,31 +2450,24 @@ add_slice_task!(handler, T, slices=(x=0.5, y=0.5), name="T_centerline")
 ```
 """
 function add_slice_task!(handler::NetCDFFileHandler, field; slices=Dict(), dim=nothing, idx=nothing, name=nothing, layout="g", scales=nothing)
-    # Support both slices dict and dim/idx syntax
     if dim !== nothing && idx !== nothing
-        # Use dim/idx syntax - create a slice at index idx along dimension dim
-        if name === nothing
-            field_name = get_field_name(field)
-            name = "$(field_name)_slice_dim$(dim)_idx$(idx)"
-        end
-        # Create postprocess function that extracts slice at given index
-        postprocess = data -> begin
-            indices = ntuple(i -> i == dim ? idx : Colon(), ndims(data))
-            data[indices...]
-        end
-    else
-        # Use slices dict syntax
-        if name === nothing
-            field_name = get_field_name(field)
-            slice_parts = ["$(k)=$(v)" for (k, v) in pairs(slices)]
-            slice_str = join(slice_parts, "_")
-            name = isempty(slice_str) ? field_name : "$(field_name)_$(slice_str)"
-        end
-        # Create postprocess function for slicing
-        postprocess = data -> apply_field_slices(data, field, slices)
+        name === nothing && (name = "$(get_field_name(field))_slice_dim$(dim)_idx$(idx)")
+        slices = Dict(dim => idx)
+    elseif name === nothing
+        parts = ["$(k)=$(v)" for (k, v) in pairs(slices)]
+        name = isempty(parts) ? get_field_name(field) : "$(get_field_name(field))_$(join(parts, "_"))"
     end
 
-    return add_task!(handler, field; name=name, layout=layout, scales=scales, postprocess=postprocess)
+    operator = create_operator(field, handler.vars, handler.dist)
+    domain = get_operator_domain(operator)["domain"]
+    geometry = domain === nothing ? operator : domain
+    selections = Dict(resolve_dimension_index(geometry, d) => value for (d, value) in pairs(slices))
+    comm = _reduction_comm(geometry)
+    add_task!(handler, operator; name, layout, scales)
+    task = last(handler.tasks)
+    shape, ranges = task["global_shape"], task["local_slices"]
+    task["postprocess"] = data -> _slice_output_data(data, selections, shape, ranges, comm)
+    return handler
 end
 
 """
@@ -2684,12 +2601,40 @@ function _global_mean_val(data, field)
     return s / n
 end
 
-# Sample variance (÷(N-1)), matching serial netcdf_var, via global moments:
-# (Σx² − (Σx)²/N)/(N−1).
+# Local centered sums of squares combine with the parallel variance formula of
+# Chan, Golub and LeVeque. Counts stay integral and one MPI reduction suffices.
+struct _VarianceMoments{T,R}
+    count::Int
+    origin::T
+    mean_offset::T
+    squares::R
+end
+
+function Base.:+(a::_VarianceMoments{T,R}, b::_VarianceMoments{T,R}) where {T,R}
+    a.count == 0 && return b
+    b.count == 0 && return a
+    count = a.count + b.count
+    delta = (b.origin - a.origin) + (b.mean_offset - a.mean_offset)
+    weight = R(b.count) / count
+    return _VarianceMoments(count, a.origin, a.mean_offset + delta * weight,
+                            a.squares + b.squares + abs2(delta) * (weight * a.count))
+end
+
 function _global_var_val(data, field)
     ld = _local_reduction_data(data)
-    s1, s2, n = _allreduce_moments((sum(ld), sum(abs2, ld), length(ld)), _reduction_comm(field))
-    return (s2 - abs2(s1) / n) / max(1, n - 1)
+    result_type = real(float(eltype(ld)))
+    T = promote_type(float(eltype(ld)), Float64)
+    R = real(T)
+    n = length(ld)
+    # Center before accumulating, including when a large offset nearly
+    # exhausts the precision of the samples.
+    origin = isempty(ld) ? zero(T) : T(first(ld))
+    shift = n == 0 ? zero(T) : sum(x -> T(x) - origin, ld) / n
+    squares = sum(x -> abs2((T(x) - origin) - shift), ld; init=zero(R))
+    moments = _VarianceMoments(n, origin, shift, squares)
+    comm = _reduction_comm(field)
+    comm === nothing || (moments = MPI.Allreduce(moments, _moment_sum_op(), comm))
+    return moments.count == 0 ? result_type(NaN) : result_type(moments.squares / max(1, moments.count - 1))
 end
 
 function _global_rms_val(data, field)
@@ -2818,42 +2763,49 @@ function get_dimension_index_from_field(field, dim_symbol)
     return nothing   # no matching coordinate → caller applies a positional fallback
 end
 
-"""
-Apply slices to field data based on slice specification.
-"""
-function apply_field_slices(data, field, slices)
-    if isempty(slices)
-        return data
+# Spatial axes follow any vector/tensor component axes in the staged array.
+# Slice positions are global even when only part of the plane is on this rank.
+function _slice_output_data(data, selections, shape, ranges, comm)
+    isempty(selections) && return data
+    components = ndims(data) - length(shape)
+    if comm === nothing
+        # A field transformed on a scaled grid can retain that grid's whole
+        # spectrum. The staged serial buffer owns every represented mode.
+        shape = size(data)[components+1:end]
+        ranges = axes(data)[components+1:end]
     end
-
-    # Build slice indices
-    ndims_data = ndims(data)
-    indices = Union{Colon,Int}[Colon() for _ in 1:ndims_data]
-
-    for (dim, value) in pairs(slices)
-        dim_idx = resolve_dimension_index(field, dim)
-        if dim_idx >= 1 && dim_idx <= ndims_data
-            # Convert value to index
-            n = size(data, dim_idx)
-            if isa(value, Integer)
-                indices[dim_idx] = value
-            elseif isa(value, AbstractFloat)
-                # Interpret as fractional position (0.0 to 1.0)
-                idx = clamp(round(Int, value * (n - 1)) + 1, 1, n)
-                indices[dim_idx] = idx
-            end
+    indices = Union{Int,Colon}[Colon() for _ in 1:ndims(data)]
+    owns_slice = true
+    for (axis, value) in selections
+        1 <= axis <= length(shape) || throw(ArgumentError("Invalid spatial slice axis $axis"))
+        n = shape[axis]
+        index = if value isa Integer
+            value
+        elseif value isa AbstractFloat
+            clamp(round(Int, value * (n - 1)) + 1, 1, n)
+        else
+            throw(ArgumentError("Invalid slice position $value"))
         end
+        1 <= index <= n || throw(BoundsError(1:n, index))
+        owns_slice &= index in ranges[axis]
+        indices[components + axis] = index - first(ranges[axis]) + 1
     end
 
-    # Apply slicing
-    result = data[indices...]
-
-    # Ensure result is at least 1D
-    if ndims(result) == 0
-        return [result]
+    if comm === nothing
+        result = data[indices...]
+        return result isa Number ? [result] : result
     end
-
-    return result
+    # Each output index has a unique owner. Reduce just the requested slice.
+    shape_with_components = (size(data)[1:components]..., shape...)
+    ranges_with_components = (axes(data)[1:components]..., ranges...)
+    kept = findall(i -> i isa Colon, indices)
+    result = zeros(eltype(data), Tuple(shape_with_components[i] for i in kept))
+    if owns_slice
+        target = view(result, (ranges_with_components[i] for i in kept)...)
+        target .= view(data, indices...)
+    end
+    MPI.Allreduce!(result, +, comm)
+    return isempty(kept) ? [result[]] : result
 end
 
 """
@@ -2953,6 +2905,11 @@ function reset!(handler::NetCDFFileHandler; keep_tasks::Bool=true)
     handler.file_write_num = 0
     handler.last_sim_div = -1
     handler.last_wall_div = -1
+    handler.last_iteration = -1
+    handler.last_sim_time = -Inf
+    handler.last_wall_time = 0.0
+    handler.wall_time_offset = 0.0
+    handler.skip_replayed_records = false
     empty!(handler._created_vars)
 
     if !keep_tasks

@@ -14,7 +14,7 @@ where $\sigma$ is the eigenvalue (growth rate + frequency) and $\hat{\mathbf{u}}
 
 ## Eigenvalue Convention
 
-Tarang solves the generalized problem $L\,\mathbf{x} = \sigma M\,\mathbf{x}$, where
+Tarang solves the generalized problem $-L\,\mathbf{x} = \sigma M\,\mathbf{x}$, where
 the mass matrix $M$ is built from the **time-derivative terms** `dt(·)`. The
 eigenvalue $\sigma$ replaces the time derivative ($\partial_t \to \sigma$), which
 matches the normal-mode ansatz $\mathbf{u}\sim e^{\sigma t}$. So you write the

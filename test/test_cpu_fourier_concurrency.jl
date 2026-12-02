@@ -71,7 +71,7 @@ end
 
         # No calls are active while clearing the cache. The first group exercises
         # concurrent cold checkout/planning; the next reuses returned workspaces.
-        empty!(Tarang._DERIV_FFT_WS)
+        foreach(c -> empty!(c.input.dist.derivative_fft_buffers), cases)
         for cache_state in ("cold", "warm")
             @testset "$cache_state cache" begin
                 errors = _fourier_concurrent_errors(cases)
@@ -82,29 +82,31 @@ end
 
         @testset "exclusive checkout and reuse after errors" begin
             data = cases[1].input["g"]
-            empty!(Tarang._DERIV_FFT_WS)
-            first_ws = Tarang._get_deriv_workspace!(data, 1, 1)
-            second_ws = Tarang._get_deriv_workspace!(data, 1, 1)
+            dist = cases[1].input.dist
+            empty!(dist.derivative_fft_buffers)
+            first_ws = Tarang._get_deriv_workspace!(dist, data, 1, 1)
+            second_ws = Tarang._get_deriv_workspace!(dist, data, 1, 1)
             try
                 @test all(first_ws[i] !== second_ws[i] for i in 1:3)
             finally
-                Tarang._return_deriv_workspace!(data, 1, 1, first_ws)
-                Tarang._return_deriv_workspace!(data, 1, 1, second_ws)
+                Tarang._return_deriv_workspace!(dist, data, 1, 1, first_ws)
+                Tarang._return_deriv_workspace!(dist, data, 1, 1, second_ws)
             end
 
             # A wrong-shaped destination fails after FFT execution. The leased
             # workspace must still return to the pool and remain usable.
-            empty!(Tarang._DERIV_FFT_WS)
-            workspace = Tarang._get_deriv_workspace!(data, 1, 1)
-            Tarang._return_deriv_workspace!(data, 1, 1, workspace)
-            bad_result = ScalarField(PeriodicDomain(32), "wrong_shape")
+            empty!(dist.derivative_fft_buffers)
+            workspace = Tarang._get_deriv_workspace!(dist, data, 1, 1)
+            Tarang._return_deriv_workspace!(dist, data, 1, 1, workspace)
+            bad_basis = RealFourier(dist.coordsys["x"]; size=32)
+            bad_result = ScalarField(dist, "wrong_shape", (bad_basis,), Float64)
             @test_throws DimensionMismatch Tarang.evaluate_fourier_derivative!(
                 bad_result, cases[1].input, 1, 1, :g)
-            recovered = Tarang._get_deriv_workspace!(data, 1, 1)
+            recovered = Tarang._get_deriv_workspace!(dist, data, 1, 1)
             try
                 @test recovered === workspace
             finally
-                Tarang._return_deriv_workspace!(data, 1, 1, recovered)
+                Tarang._return_deriv_workspace!(dist, data, 1, 1, recovered)
             end
             @test evaluate(cases[1].op, :g)["g"] ≈ cases[1].expected atol=1e-8
         end
@@ -119,7 +121,7 @@ end
             end
             for _ in 1:12
                 delete!(shared[1].input.bases[1].transforms, (:deriv_mult, 16384, 1))
-                empty!(Tarang._DERIV_FFT_WS)
+                foreach(c -> empty!(c.input.dist.derivative_fft_buffers), shared)
                 errors = _fourier_concurrent_errors(shared; repeats=4)
                 @test all(e -> isfinite(e) && e < 1e-8, errors)
             end

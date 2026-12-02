@@ -128,6 +128,11 @@ using NetCDF
         @test global_min(reducer, data) == 10.0
         @test global_mean(reducer, data) ≈ 20.0
 
+        selected = view([-100.0, 3.0, 4.0, 200.0], 2:3)
+        @test global_min(reducer, selected) == 3
+        @test global_max(reducer, selected) == 4
+        @test global_sum(reducer, selected) == 7
+
         # Empty array
         @test global_max(reducer, Float64[]; empty=-Inf) == -Inf
         @test global_min(reducer, Float64[]; empty=Inf) == Inf
@@ -152,5 +157,10 @@ using NetCDF
 
         @test haskey(flow.properties, "u_field")
         @test flow.properties["u_field"] === u
+
+        set_scales!(u, (1.5, 2))
+        fill!(grid_data!(u), 1)
+        @test volume_integral(flow, "u_field") ≈ (2π)^2
+        @test volume_average(flow, "u_field") ≈ 1
     end
 end

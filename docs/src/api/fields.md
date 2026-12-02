@@ -21,7 +21,7 @@ u = VectorField(domain, "velocity")
 ScalarField(domain::Domain, name::String; dtype=domain.dist.dtype)
 
 # Full form
-ScalarField(distributor::Distributor, name::String, bases::Tuple, dtype::Type=Float64)
+ScalarField(dist::Distributor, name::String, bases::Tuple, dtype::Type=dist.dtype)
 ```
 
 **Example**:
@@ -41,13 +41,9 @@ T = ScalarField(dist, "T", (xb, zb))
 ### Data Access
 
 ```julia
-# Grid-space data (physical values)
-ensure_layout!(field, :g)
-data = get_grid_data(field)         # AbstractArray
-
-# Coefficient-space data (spectral coefficients)
-ensure_layout!(field, :c)
-data = get_coeff_data(field)        # AbstractArray
+# Transform if needed and return the current local buffer
+data = grid_data!(field)            # physical values
+coeffs = coeff_data!(field)         # spectral coefficients
 
 # Shorthand (auto-transforms if needed)
 data_g = field["g"]                  # Grid data
@@ -57,6 +53,9 @@ data_c = field["c"]                  # Coeff data
 set_grid_data!(field, array)
 set_coeff_data!(field, array)
 ```
+
+Use `get_grid_data` and `get_coeff_data` when the field is already in the
+requested layout. These accessors return the existing buffer directly.
 
 ### Layout Management
 
@@ -90,7 +89,7 @@ data .= sin.(x_grid) .* cos.(y_grid)
 VectorField(domain::Domain, name::String; dtype=domain.dist.dtype)
 
 # Full form
-VectorField(dist::Distributor, coordsys::CoordinateSystem, name::String, bases::Tuple)
+VectorField(dist::Distributor, coordsys::CoordinateSystem, name::String, bases::Tuple, dtype::Type=dist.dtype)
 ```
 
 **Example**:

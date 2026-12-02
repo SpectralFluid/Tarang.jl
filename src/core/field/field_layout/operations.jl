@@ -318,7 +318,7 @@ function integrate(field::ScalarField,
         return 0.0
     end
 
-    coords_all = field.dist.coords
+    coords_all = map(b -> b.meta.coordsys[b.meta.element_label], field.bases)
     sel = if axes === Colon()
         coords_all
     else

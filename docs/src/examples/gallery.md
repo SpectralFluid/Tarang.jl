@@ -1,25 +1,19 @@
 # Example Gallery
 
-This gallery showcases various problems that can be solved with Tarang.jl. Each example includes complete, runnable code and visualization.
+Explore Tarang's examples by application. Entries with a script or tutorial
+include the path to the implementation.
 
 ## Quick Navigation
 
-### By Physics
-- [Fluid Dynamics](#fluid-dynamics)
-- [Heat Transfer](#heat-transfer)
-- [Stability Analysis](#stability-analysis)
-- [Atmospheric Flows](#atmospheric-flows)
+- [Fluid dynamics](#Fluid-Dynamics)
+- [Heat transfer](#Heat-Transfer)
+- [Stability analysis](#Stability-Analysis)
+- [Wave propagation](#Wave-Propagation)
+- [Atmospheric flows](#Atmospheric-Flows)
+- [Advanced examples](#Advanced-Examples)
 
-### By Complexity
-- [Beginner](#beginner-examples) (⭐)
-- [Intermediate](#intermediate-examples) (⭐⭐)
-- [Advanced](#advanced-examples) (⭐⭐⭐)
-
-### By Features
-- [2D Problems](#2d-examples)
-- [3D Problems](#3d-examples)
-- [Time-Dependent](#time-dependent)
-- [Eigenvalue Problems](#eigenvalue-problems)
+The [tutorial directory](../tutorials/overview.md) groups examples by problem
+type and difficulty.
 
 ---
 
@@ -261,7 +255,7 @@ julia --project=. examples/ivp/forced_sqg_turbulence.jl
 
 ---
 
-### 3D Rotating Rayleigh-Bénard Convection (Advanced)
+### [3D Rotating Rayleigh-Bénard Convection (Advanced)](@id gallery-rotating-convection)
 
 Standard rotating Rayleigh-Bénard convection (rRBC) non-dimensionalized using
 box height H and thermal diffusion time τ_κ = H²/κ, with the E/Pr scaling on
@@ -271,7 +265,7 @@ the momentum equation so that the Coriolis term ez×u is O(1).
 
 **Features**:
 - Full 3D (x periodic, y periodic, z Chebyshev)
-- E/Pr prefactor on ∂t(u); Coriolis term `curl(u)` = ez×u
+- E/Pr prefactor on ∂t(u); Coriolis acceleration `ez × u = (-u_y, u_x, 0)`
 - First-order formulation with derivative-basis lift closures (tau_u1/tau_u2, tau_θ1/tau_θ2)
 - RK222 IMEX timestepper
 - Ekman number, Prandtl number, Rayleigh number as control parameters
@@ -321,12 +315,12 @@ grad_θ = grad(θ) + ez * τ_lift(tau_θ1)
 
 problem = InitialValueProblem([p, θ, u, tau_p, tau_θ1, tau_θ2, tau_u1, tau_u2])
 add_parameters!(problem,
-    Ra=Ra, Ek=Ek, EPr=EPr, Lz=Lz, ez=ez,
+    Ra=Ra, Ek=Ek, EPr=EPr, Lz=Lz, ex=ex, ey=ey, ez=ez,
     grad_u=grad_u, grad_θ=grad_θ, τ_lift=τ_lift)
 
 add_equation!(problem, "trace(grad_u) + tau_p = 0")
 add_equation!(problem, "∂t(θ) - div(grad_θ) + τ_lift(tau_θ2) = -u⋅∇(θ)")
-add_equation!(problem, "EPr*∂t(u) - Ek*div(grad_u) + ∇(p) + curl(u) + τ_lift(tau_u2) = Ra*θ*ez - u⋅∇(u)")
+add_equation!(problem, "EPr*∂t(u) - Ek*div(grad_u) + ∇(p) + ey*component(u, 1) - ex*component(u, 2) + τ_lift(tau_u2) = Ra*θ*ez - u⋅∇(u)")
 
 add_bc!(problem, "θ(z=0) = Lz");  add_bc!(problem, "u(z=0) = 0")
 add_bc!(problem, "θ(z=Lz) = 0"); add_bc!(problem, "u(z=Lz) = 0")
@@ -335,27 +329,17 @@ add_bc!(problem, "integ(p) = 0")
 solver = InitialValueSolver(problem, RK222(); dt=1e-6)
 ```
 
-**The timestep is set by the buoyancy, not by the CFL condition.** `Ra*θ*ez` sits
-on the explicit side, and with `Ra = 10⁶` against the `E/Pr = 10⁻³` prefactor on
-`∂t(u)` its effective forcing is `Ra/(E/Pr) = 10⁹`. `dt = 10⁻³` — the value the
-shipped script uses — goes to `NaN` within twenty steps, at every resolution and
-with every timestepper tried (8³ and 16³; `RK222()` and `ETD_RK222()`). `dt = 10⁻⁶`
-integrates stably. Tarang also warns that `θ` appears linearly on the RHS; moving
-`- Ra*θ*ez` to the left-hand side gives the same answer but does *not* buy a
-larger step. Rescale the buoyancy (or shrink `dt`) before running this at the
-parameters above.
+The explicit buoyancy term `Ra*θ*ez` has an effective coefficient of
+`Ra/(E/Pr) = 10⁹` in the velocity tendency. The example starts at
+`dt = 10⁻⁶` and caps the CFL controller at the same value.
 
-The exponential timesteppers are not usable here either: the tau-augmented linear
-operator of this first-order formulation is singular, so `ETD_RK222()` cannot
-build its matrix exponential and warns
-(`ETD-RK222 failed: SingularException(…), falling back to RK222`) on *every*
-step. Use `RK222()` directly.
+The pressure and tau constraints give this system a singular mass matrix.
+Use `RK222()`. Tarang's exponential timesteppers reject this class of system.
 
-**To run** — serial only. Under MPI the decomposed (trailing) axes must all be
-Fourier, so a `(x, y, z_cheb)` domain errors out at construction; and even with
-the Chebyshev axis moved to the front, the advective `-u⋅∇(u)` term needs a
-Chebyshev derivative on the explicit side, which is not supported distributed
-(see [Running with MPI](../getting_started/running_with_mpi.md)).
+Run this script in serial. Its trailing Chebyshev axis must be local for the
+transform, while a multi-rank PencilArrays mesh splits that axis. See
+[Running with MPI](../getting_started/running_with_mpi.md) for distributed layouts.
+
 ```bash
 julia --project=. examples/ivp/rotating_rayleigh_benard_3d.jl
 ```
@@ -515,7 +499,7 @@ Rotating Rayleigh-Bénard convection.
 - 3D buoyancy-driven flow
 - Pattern formation
 
-**Code**: See [3D Rotating Rayleigh-Bénard](#3d-rotating-rayleighbénard-convection-advanced) above
+See the [3D rotating convection example](@ref gallery-rotating-convection) above.
 
 ---
 
@@ -604,16 +588,12 @@ Internal gravity waves in stratified fluid.
 
 ### 2D Quasi-Geostrophic Flow (Advanced)
 
-Large-scale atmospheric/oceanic flows.
-
-**Physics**: Geostrophic balance, Rossby waves
-
-**Features**:
-- Potential vorticity equation
-- Beta-plane approximation
-- Jet formation
-
-**Code**: Example coming soon
+Two 256 × 256 Apple Metal simulations start from the same Gaussian white
+noise in potential vorticity.
+Viscosity dissipates kinetic energy in the decaying run. In the forced run,
+a random source injects energy into a narrow band of Fourier modes. Watch the
+vortices evolve alongside each run’s measured energy history.
+[Decaying and forced QG turbulence](../tutorials/qg_turbulence.md)
 
 ---
 

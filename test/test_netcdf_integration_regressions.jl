@@ -18,13 +18,13 @@ function _write_merge_slab(base::String, rank::Int;
                            start::Int, count::Int, global_count::Int,
                            mpi_size::Int, value::Float64=Float64(rank),
                            slab_metadata::Bool=true, grid_space::Int=1,
-                           declare_mpi_size::Bool=true)
+                           declare_mpi_size::Bool=true, records::Int=1)
     setdir = "$(base)_s1"
     mkpath(setdir)
     file = joinpath(setdir, "$(basename(base))_s1_p$(rank).nc")
     Tarang.create_empty_netcdf4_file!(file)
-    Tarang.group_nccreate(file, "time", "sim_time", "sim_time", 1; t=Float64)
-    Tarang.group_ncwrite([0.0], file, "time", "sim_time")
+    Tarang.group_nccreate(file, "time", "sim_time", "sim_time", records; t=Float64)
+    Tarang.group_ncwrite(Float64.(0:records-1), file, "time", "sim_time")
     attrs = Dict{String,Any}(
         "grid_space" => grid_space,
         "layout" => grid_space == 1 ? "g" : "c",
@@ -34,9 +34,9 @@ function _write_merge_slab(base::String, rank::Int;
         attrs["start"] = [start]
         attrs["count"] = [count]
     end
-    Tarang.group_nccreate(file, "vars", "q", "sim_time", 1, "x", count;
+    Tarang.group_nccreate(file, "vars", "q", "sim_time", records, "x", count;
                           t=Float64, atts=attrs)
-    Tarang.group_ncwrite(fill(value, 1, count), file, "vars", "q")
+    Tarang.group_ncwrite(fill(value, records, count), file, "vars", "q")
     global_attrs = Dict{String,Any}("processor_rank" => rank)
     declare_mpi_size && (global_attrs["mpi_size"] = mpi_size)
     NetCDF.ncputatt(file, "global", global_attrs)
@@ -63,6 +63,116 @@ end
 
 if get(ENV, "TARANG_TEST_NETCDF_OUTPUT", "1") != "0"
 @testset "NetCDF output integration regressions" begin
+    @testset "field output protects unrelated files beside rank slabs" begin
+        _, field = _serial_output_field()
+        mktempdir() do dir
+            stem = mkdir(joinpath(dir, "dump"))
+            rank_file = joinpath(stem, "dump_p0.nc")
+            Tarang.write_local_slab(rank_file, "field", [3.0], [0], [1])
+            previous = read(rank_file)
+            user_file = joinpath(stem, "dump_pressure.nc")
+            write(user_file, "measurements")
+            @test_throws ErrorException save_field(field, stem)
+            @test read(user_file, String) == "measurements"
+            rm(user_file)
+            child = mkdir(joinpath(stem, "dump_p1.nc"))
+            @test_throws ErrorException save_field(field, stem)
+            @test isdir(child)
+            @test read(rank_file) == previous
+            rm(child)
+            @test isfile(save_field(field, stem))
+        end
+    end
+
+    @testset "failed field replacement preserves a readable generation" begin
+        _, field = _serial_output_field()
+        complex_field = ScalarField(PeriodicDomain(4; dtype=ComplexF64), "complex")
+        mktempdir() do dir
+            stem = joinpath(dir, "θ")
+            fill!(grid_data!(field), 7.0)
+            file = save_field(field, stem * ".nc", "u")
+            old = read(file)
+            @test_throws Exception save_field(complex_field, stem, "u")
+            @test read(file) == old
+            @test_throws Exception save_field(complex_field, stem, "another")
+            @test read(file) == old
+            fill!(grid_data!(field), 0.0)
+            load_field!(field, file, "u")
+            @test all(==(7.0), grid_data!(field))
+
+            # A writer interrupted while switching to MPI can leave the last
+            # complete serial file in the publication journal.
+            fill!(grid_data!(field), 8.0)
+            save_field(field, stem, "other")
+            journal = mkdir(stem * ".tarang-publish")
+            mv(file, joinpath(journal, "previous.nc"))
+            fill!(grid_data!(field), 9.0)
+            save_field(field, stem, "new")
+            for (name, expected) in (("u", 7.0), ("other", 8.0), ("new", 9.0))
+                load_field!(field, stem, name)
+                @test all(==(expected), grid_data!(field))
+            end
+            @test !isdir(journal)
+
+            # Changing rank counts stages before displacing a previous slab directory.
+            mkdir(joinpath(dir, "distributed"))
+            rank_file = joinpath(dir, "distributed", "distributed_p0.nc")
+            write(rank_file, old)
+            @test_throws Exception save_field(complex_field, dirname(rank_file), "u")
+            @test read(rank_file) == old
+
+            @test_throws ErrorException save_field(field, dirname(rank_file), "another")
+            @test read(rank_file) == old
+            @test isfile(save_field(field, dirname(rank_file), "u"))
+            @test !isdir(dirname(rank_file))
+        end
+    end
+
+    @testset "merge publishes only verified, committed samples" begin
+        mktempdir() do dir
+            base = joinpath(dir, "snap")
+            files = [_write_merge_slab(base, rank; start=2rank, count=2,
+                                       global_count=4, mpi_size=2, records=2+rank)
+                     for rank in 0:1]
+            for file in files
+                NetCDF.ncputatt(file, "global", Dict("committed_writes" => 1,
+                                                     "committed_total_writes" => 5))
+            end
+            output = joinpath(dir, "merged.nc")
+            for mode in (Tarang.SIMPLE_CONCAT, Tarang.RECONSTRUCT, Tarang.DOMAIN_DECOMP)
+                @test Tarang.merge_netcdf_files(base; output_name=output, merge_mode=mode, verbose=false)
+                @test Tarang.group_ncread(output, "time", "sim_time") == [0.0]
+                values = Tarang.group_ncread(output, "vars", "q")
+                @test size(values, 1) == 1
+                @test vec(values) == [0.0, 0.0, 1.0, 1.0]
+            end
+            prior = read(output)
+            NetCDF.ncputatt(files[2], "global", Dict("committed_total_writes" => 6))
+            @test !Tarang.merge_netcdf_files(base; output_name=output, cleanup=true, verbose=false)
+            @test read(output) == prior
+            @test all(isfile, files)
+
+            # Overlap is detected during reconstruction, after writing the time
+            # axis. A previously verified output must survive this later failure.
+            _write_merge_slab(base, 1; start=0, count=2, global_count=4, mpi_size=2)
+            NetCDF.ncputatt(files[2], "global", Dict("committed_writes" => 1,
+                                                     "committed_total_writes" => 5))
+            @test !Tarang.merge_netcdf_files(base; output_name=output, cleanup=true, verbose=false)
+            @test read(output) == prior
+            @test all(isfile, files)
+        end
+    end
+
+    @testset "variance retains fluctuations around a large offset" begin
+        dist, u = _serial_output_field()
+        get_grid_data(u) .= 1.e12 .+ [-1.0, 0.0, 1.0, 0.0]
+        h = Tarang.NetCDFFileHandler(joinpath(mktempdir(), "variance"), dist, Dict("u" => u))
+        Tarang.add_variance_task!(h, u; name="sample_variance")
+        @test Tarang.process!(h)
+        @test only(Tarang.group_ncread(Tarang.current_file(h), "vars", "sample_variance")) ≈ 2/3
+        close(h)
+    end
+
     @testset "mutating callbacks cannot change fields or other tasks" begin
         isdefined(@__MODULE__, :test_output_postprocess_isolation) || include("netcdf_postprocess_support.jl")
         dist, _ = _serial_output_field()
@@ -246,6 +356,17 @@ if get(ENV, "TARANG_TEST_NETCDF_OUTPUT", "1") != "0"
         @test resumed.total_write_num == 2
     end
 
+    @testset "wall cadence continues from the previous process" begin
+        dist, u = _serial_output_field()
+        base = joinpath(mktempdir(), "wall")
+        handler = NetCDFFileHandler(base, dist, Dict("u" => u); wall_dt=10.0)
+        @test process!(handler; iteration=1, sim_time=1.0, wall_time=100.0)
+        resumed = NetCDFFileHandler(base, dist, Dict("u" => u); mode="append", wall_dt=10.0)
+        @test !process!(resumed; iteration=2, sim_time=2.0, wall_time=9.0)
+        @test process!(resumed; iteration=3, sim_time=3.0, wall_time=10.0)
+        @test Tarang.group_ncread(Tarang.current_file(resumed), "time", "wall_time") == [100., 110.]
+    end
+
     @testset "handler adopts the Distributor communicator" begin
         tmp = mktempdir()
         dist, _ = _serial_output_field()
@@ -331,6 +452,60 @@ if get(ENV, "TARANG_TEST_NETCDF_MERGE", "1") != "0"
             @test !Tarang.merge_netcdf_files("missing"; cleanup=true, verbose=false)
             @test isfile(source)
             @test !isfile(joinpath("missing_s1", "missing_s1.nc"))
+        end
+    end
+
+    @testset "merge validates committed clocks and exact handler names" begin
+        mktempdir() do dir
+            base = joinpath(dir, "ours")
+            files = [_write_merge_slab(base, r; start=2r, count=2, global_count=4,
+                                        mpi_size=2, records=2) for r in 0:1]
+            output = joinpath(dir, "merged.nc")
+            foreign = joinpath(dirname(first(files)), "notours_s1_p5.nc")
+            cp(first(files), foreign)
+            for file in files
+                NetCDF.ncputatt(file, "global", Dict("committed_writes"=>1))
+                Tarang.group_nccreate(file, "time", "iteration", "sim_time", 2; t=Int32)
+                Tarang.group_ncwrite(Int32[1,2], file, "time", "iteration")
+            end
+            Tarang.group_ncwrite([0.0,999.0], files[2], "time", "sim_time")
+            @test Tarang.merge_netcdf_files(base; output_name=output, verbose=false)
+            prior = read(output)
+            Tarang.group_ncwrite([1.0,999.0], files[2], "time", "sim_time")
+            @test !Tarang.merge_netcdf_files(base; output_name=output, cleanup=true, verbose=false)
+            Tarang.group_ncwrite([0.0,999.0], files[2], "time", "sim_time")
+            Tarang.group_ncwrite(Int32[2,2], files[2], "time", "iteration")
+            @test !Tarang.merge_netcdf_files(base; output_name=output, cleanup=true, verbose=false)
+            @test read(output) == prior
+            @test all(isfile, files)
+            Tarang.group_ncwrite(Int32[1,3], files[2], "time", "iteration")
+            @test Tarang.merge_netcdf_files(base; output_name=output, cleanup=true, verbose=false)
+            @test isfile(foreign)
+            @test all(!isfile, files)
+            @test !Tarang.merge_netcdf_files(base; cleanup=true, verbose=false)
+            @test isfile(foreign)
+        end
+    end
+
+    @testset "streamed reconstruction across tile and rank boundaries" begin
+        mktempdir() do dir
+            base = joinpath(dir, "tiles")
+            # Each rank spans multiple transfer tiles. Make all three axes
+            # contribute to the values to expose stride and offset errors.
+            expected = reshape(Int32.(1:(5 * 131 * 827)), 5, 131, 827)
+            for (rank, yrange) in enumerate((1:413, 414:827))
+                file = _write_merge_slab(base, rank-1; start=first(yrange)-1,
+                    count=length(yrange), global_count=827, mpi_size=2, records=5)
+                Tarang.group_nccreate(file, "vars", "tracer", "sim_time", 5,
+                    "ix", 131, "iy", length(yrange); t=Int32,
+                    atts=Dict("start"=>[0, first(yrange)-1], "count"=>[131, length(yrange)],
+                              "global_shape"=>[131, 827]))
+                Tarang.group_ncwrite(expected[:, :, yrange], file, "vars", "tracer")
+            end
+            @test Tarang.merge_netcdf_files(base; verbose=false)
+            actual = Tarang.group_ncread(joinpath(base * "_s1", "tiles_s1.nc"), "vars", "tracer")
+            @test eltype(actual) === Int32
+            @test actual == expected
         end
     end
 
@@ -507,4 +682,84 @@ end
     end
     @test err isa ArgumentError
     @test occursin("no coordinate named \"y\"", sprint(showerror, err))
+end
+
+@testset "virtual merge requires a complete matching set" begin
+    mktempdir() do dir
+        h = Tarang.VirtualFileHandler(dir, "snap"; comm=MPI.COMM_SELF)
+        base = joinpath(dir, "snap_s1")
+        for (key, value) in (("nprocs", [2.]), ("sim_time", [0.1]), ("iteration", [1.]), ("q_gshape", [4.]))
+            Tarang._nc_put(base * ".nc", key, value)
+        end
+        for p in 0:1
+            file = base * "_p$p.nc"
+            Tarang._nc_put(file, "q", Float32[2p+1, 2p+2])
+            Tarang._nc_put(file, "q_start", [Float64(2p+1)])
+        end
+        output = Tarang.merge_virtual!(h)
+        @test NetCDF.ncread(output, "q") == Float32[1,2,3,4]
+        @test eltype(NetCDF.ncread(output, "q")) == Float32
+        prior = read(output)
+        rankfile = base * "_p1.nc"
+        NetCDF.ncwrite([2.0], rankfile, "q_start")
+        @test_throws ErrorException Tarang.merge_virtual!(h)
+        @test read(output) == prior
+        rm(rankfile)
+        @test_throws ErrorException Tarang.merge_virtual!(h)
+        Tarang._nc_put(rankfile, "other", [1.0])
+        @test_throws ErrorException Tarang.merge_virtual!(h)
+        rm(rankfile)
+        Tarang._nc_put(rankfile, "q", Float32[4])
+        Tarang._nc_put(rankfile, "q_start", [4.0])
+        @test_throws ErrorException Tarang.merge_virtual!(h)
+        @test read(output) == prior
+    end
+end
+
+module MergeCommandIntegration
+import Pkg
+# The executable activates its own project. Restore the suite's environment on return.
+let project = Base.active_project(), original_path = copy(LOAD_PATH)
+    try
+        include(joinpath(@__DIR__, "..", "scripts", "merge_netcdf.jl"))
+    finally
+        Pkg.activate(dirname(project); io=devnull)
+        empty!(LOAD_PATH)
+        append!(LOAD_PATH, original_path)
+    end
+end
+end
+
+@testset "merge command resolves all destinations before cleanup" begin
+    mktempdir() do dir
+        cd(dir) do
+            function source(base, value)
+                _write_merge_slab(base, 0; start=0, count=2, global_count=2, mpi_size=1, value)
+            end
+            local_slab = source("snap", 1.)
+            other_slab = source(joinpath("other", "snap"), 2.)
+            target = abspath("combined.nc")
+            cli(args...) = MergeCommandIntegration.main(["--quiet", args...])
+            @test cli("--cleanup", "--output", target, "snap", "other/snap") == 1
+            @test all(isfile, [local_slab, other_slab])
+            @test !ispath(target)
+            @test cli("--cleanup", "--output", target, "other/snap") == 0
+            @test isfile(local_slab)
+            @test !isfile(other_slab)
+            @test vec(Tarang.group_ncread(target, "vars", "q")) == [2,2]
+            @test cli("absent", "snap") == 1
+            @test isfile(joinpath("snap_s1", "snap_s1.nc"))
+
+            # Flat, qualified input and nested handler directories are supported too.
+            flat = source("flat", 3.)
+            flat_target = joinpath("other", basename(flat))
+            mv(flat, flat_target)
+            @test cli("--cleanup", "other/flat") == 0
+            @test !isfile(flat_target)
+            @test isfile(joinpath("other", "flat_s1.nc"))
+            source(joinpath("series", "series"), 4.)
+            @test cli("--auto", "--set", "1") == 0
+            @test isfile(joinpath("series", "series_s1.nc"))
+        end
+    end
 end

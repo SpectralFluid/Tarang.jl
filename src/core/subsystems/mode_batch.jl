@@ -39,6 +39,7 @@ function batch_signature(sp::Subproblem)
         h = hash(A.colptr, h)
         h = hash(A.rowval, h)
     end
+    h = hash(sp.constraint_rows, h)
     h = hash(sp.bc_rows, h)
     h = hash(sp.bulk_rows, h)
     h = hash(sp.bc_cols, h)
@@ -274,7 +275,7 @@ function mode_batch_bytes(sp::Subproblem, nmodes::Int)
     bytes += _batched_op_bytes(sp.pre_right_pinv, nmodes)  # compress_var
     bytes += _batched_op_bytes(sp.pre_right, nmodes)       # expand_var
     bytes += _batched_op_bytes(sp.pre_left, nmodes)        # compress_eqn
-    bytes += length(sp.bc_rows) * sizeof(Int)              # bc_rows
+    bytes += length(sp.constraint_rows) * sizeof(Int)              # bc_rows
     bytes += nmodes * sizeof(Int)                          # sp_indices
     # The mass plan, when `M_min` admits one: `src` (Int) and `scale`
     # (ComplexF64), one entry per column, not scaled by `nmodes` — the plan is
@@ -410,8 +411,8 @@ function build_mode_batch(sps, indices::Vector{Int}; like::AbstractVector)
     expand_var = _build_batched_op(sps, indices, sp -> sp.pre_right; like)
     compress_eqn = _build_batched_op(sps, indices, sp -> sp.pre_left; like)
 
-    bc_rows = _batch_similar(int_like, Int, length(sp1.bc_rows))
-    copyto!(bc_rows, sp1.bc_rows)
+    bc_rows = _batch_similar(int_like, Int, length(sp1.constraint_rows))
+    copyto!(bc_rows, sp1.constraint_rows)
 
     lhs_dense = _batch_similar(like, ComplexF64, n, n, nmodes)
 

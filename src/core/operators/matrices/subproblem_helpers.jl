@@ -98,6 +98,27 @@ function _subproblem_cheb_basis(sp)
     return nothing
 end
 
+function _subproblem_fourier_diff_matrix(sp, field, basis, coord_name, order, block_size)
+    if haskey(sp.group_dict, "n" * coord_name)
+        k = _subproblem_kx(sp, coord_name; derivative_order=order)
+        return sparse(ComplexF64((im * k)^order) * I, block_size, block_size)
+    end
+
+    # A coupled Fourier axis retains every wavenumber in one block. Repeat
+    # each derivative factor along faster coupled axes in coefficient order.
+    axis = findfirst(==(basis), field.bases)
+    shape = _coeff_shape(field)
+    count = shape[axis]
+    is_rfft = basis isa RealFourier && _axis_uses_rfft(_field_transform_bundle(field), axis)
+    factors = _cached_fourier_derivative_factors!(basis, axis, order, is_rfft, 1:count,
+                                                  count, field.dtype <: Real)
+    stride = 1
+    for i in 1:axis-1
+        haskey(sp.group_dict, "n" * field.bases[i].meta.element_label) || (stride *= shape[i])
+    end
+    return spdiagm(0 => repeat(factors; inner=stride, outer=div(block_size, stride * count)))
+end
+
 """
     _subproblem_diff_matrix(sp, coord_name::String, order::Int, Nz::Int) -> SparseMatrixCSC{ComplexF64, Int64}
 
@@ -117,10 +138,8 @@ function _subproblem_diff_matrix(sp, coord_name::String, order::Int, Nz::Int)
             end
             if basis.meta.element_label == coord_name
                 if isa(basis, FourierBasis)
-                    # Fourier coordinate: use (im*kx)^order * I
-                    kx = _subproblem_kx(sp, coord_name; derivative_order=order)
-                    coeff = (im * kx)^order
-                    return sparse(ComplexF64(coeff) * I, Nz, Nz)
+                    field = var isa VectorField ? first(var.components) : var
+                    return _subproblem_fourier_diff_matrix(sp, field, basis, coord_name, order, Nz)
                 elseif isa(basis, JacobiBasis)
                     # Chebyshev/Jacobi coordinate: use differentiation matrix
                     D = sparse(ComplexF64.(spectral_derivative_matrix(basis, order)))
@@ -144,9 +163,7 @@ function _subproblem_diff_matrix(sp, coord_name::String, order::Int, Nz::Int)
                     end
                     if basis.meta.element_label == coord_name
                         if isa(basis, FourierBasis)
-                            kx = _subproblem_kx(sp, coord_name; derivative_order=order)
-                            coeff = (im * kx)^order
-                            return sparse(ComplexF64(coeff) * I, Nz, Nz)
+                            return _subproblem_fourier_diff_matrix(sp, comp, basis, coord_name, order, Nz)
                         elseif isa(basis, JacobiBasis)
                             D = sparse(ComplexF64.(spectral_derivative_matrix(basis, order)))
                             n_basis = size(D, 1)

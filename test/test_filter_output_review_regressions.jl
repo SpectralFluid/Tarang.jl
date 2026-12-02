@@ -95,10 +95,12 @@ end
         handler = Tarang.NetCDFFileHandler(joinpath(path, "slices"), field.dist,
                                            Dict("u" => field))
         Tarang.add_slice_task!(handler, field; slices=Dict(:x => 2), name="at_x")
+        Tarang.add_slice_task!(handler, field; dim=:y, idx=3, name="named_y")
         Tarang.add_slice_task!(handler, field; slices=(y=0.5,), name="at_y")
         Tarang.add_slice_task!(handler, field; slices=(x=2, y=3), name="point")
         @test Tarang.process!(handler; iteration=1)
         file = Tarang.current_file(handler)
+        @test vec(Tarang.group_ncread(file, "vars", "named_y")) ≈ expected[:, 3]
         @test vec(Tarang.group_ncread(file, "vars", "at_x")) ≈ expected[2, :]
         # Fractional positions use round(value*(N-1))+1, preserving existing API.
         iy = round(Int, 0.5*(size(expected, 2)-1)) + 1
@@ -106,5 +108,33 @@ end
         @test only(Tarang.group_ncread(file, "vars", "point")) ≈ expected[2, 3]
         @test grid_data!(field) == expected
         close(handler)
+    end
+end
+
+@testset "Coefficient slices use the full complex transform extent" begin
+    mktempdir() do path
+        coords = CartesianCoordinates("longitude")
+        dist = Distributor(coords; dtype=Float64)
+        basis = RealFourier(coords["longitude"]; size=8, bounds=(0.0, 2π))
+        field = ScalarField(dist, "wave", (basis,), ComplexF64)
+        for scale in (1.0, 1.5)
+            Tarang.preset_scales!(field, scale)
+            g = grid_data!(field)
+            n = length(g)
+            g .= cispi.(-2 .* (0:n-1) ./ n)
+            expected = copy(coeff_data!(field))
+            @test length(expected) >= 8
+            h = Tarang.NetCDFFileHandler(joinpath(path, "wave$scale"), dist, Dict("wave" => field))
+            Tarang.add_task!(h, field; layout=:c, name="full")
+            Tarang.add_slice_task!(h, "wave"; layout=:c, dim=:longitude,
+                                   idx=lastindex(expected), name="last")
+            @test Tarang.process!(h)
+            file = Tarang.current_file(h)
+            full = Tarang.group_ncread(file, "vars", "full")
+            @test complex.(full[1, 1, :], full[1, 2, :]) ≈ expected
+            value = vec(Tarang.group_ncread(file, "vars", "last"))
+            @test complex(value...) ≈ last(expected)
+            close(h)
+        end
     end
 end

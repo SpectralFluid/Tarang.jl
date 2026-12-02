@@ -42,6 +42,7 @@ pages = Any[
             "Setup & Time Evolution" => "problems/initial_value.md",
             "2D Rayleigh-Benard" => "tutorials/ivp_2d_rbc.md",
             "3D Turbulence" => "tutorials/ivp_3d_turbulence.md",
+            "Decaying & Forced QG Turbulence" => "tutorials/qg_turbulence.md",
             "Surface Dynamics" => "tutorials/surface_dynamics.md",
             "Rotating Shallow Water" => "tutorials/rotating_shallow_water.md",
         ],

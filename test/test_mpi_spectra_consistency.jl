@@ -57,4 +57,40 @@ ps = Tarang.power_spectrum(u.components[1])
     end
 end
 
+@testset "Distributed oblique mode and weighted shell sum" begin
+    set!(u, ((x, y) -> cos(3x - 2y), (x, y) -> sin(3x - 2y)))
+    @test total_kinetic_energy(u) ≈ 2π^2
+    radial = energy_spectrum(u)
+    expected = zeros(length(radial.power))
+    for (k, power) in energy_spectrum(u; radial_average=false)
+        bin = searchsortedlast(radial.bin_edges, hypot(k...))
+        1 <= bin <= length(expected) && (expected[bin] += power)
+    end
+    MPI.Allreduce!(expected, MPI.SUM, comm)
+    for i in eachindex(expected)
+        radial.bin_counts[i] == 0 && continue
+        expected[i] *= 2π * radial.k[i] / radial.bin_counts[i]
+    end
+    @test argmax(radial.power) == searchsortedlast(radial.bin_edges, sqrt(13))
+    @test radial.power ≈ expected
+end
+
+@testset "Distributed boundary RK4 advects an oblique mode" begin
+    model = boundary_advection_diffusion_setup(Lx=2π, Ly=2π, Nx=N, Ny=N, mesh=(nprocs, 1),
+        boundaries=[BoundarySpec("a", :z, 0.0)], velocity_source=PrescribedVelocity())
+    try
+        f = model.fields["a"]
+        set!(f, (x,y) -> sin(x - 2y))
+        set!(model.velocities["a"][1], 0.5)
+        set!(model.velocities["a"][2], -0.25)
+        bad_step!(model, 0.01; timestepper=:RK4)
+        reference = ScalarField(f.domain, "reference")
+        amplitude = evalpoly(-0.01im, (1.0, 1.0, 0.5, 1/6, 1/24))
+        set!(reference, (x,y) -> imag(amplitude * cis(x - 2y)))
+        @test get_local_data(grid_data!(f)) ≈ get_local_data(grid_data!(reference)) atol=2e-13
+    finally
+        close(model.dist)
+    end
+end
+
 MPI.Finalize()

@@ -120,9 +120,9 @@ function _extract_scalar_local(expr)
     isa(expr, NegateOperator) && return -_extract_scalar_local(expr.operand)
     if isa(expr, ScalarField)
         gdata = get_grid_data(expr)
-        gdata !== nothing && length(gdata) >= 1 && return real(_constant_field_value_on_host(gdata))
+        gdata !== nothing && length(gdata) >= 1 && return _constant_field_value_on_host(gdata)
         cdata = get_coeff_data(expr)
-        cdata !== nothing && length(cdata) >= 1 && return real(_constant_field_value_on_host(cdata))
+        cdata !== nothing && length(cdata) >= 1 && return _constant_field_value_on_host(cdata)
         # See `_extract_scalar`: assuming zero for an unset coefficient silently
         # deletes every term it multiplies.
         throw(ArgumentError(

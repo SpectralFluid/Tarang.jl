@@ -430,14 +430,8 @@ end
     is transferred to CPU for MPI reduction across ranks.
     """
 function global_min(reducer::GlobalArrayReducer, data::AbstractArray; empty::Float64=Inf)
-    if isempty(data)
-        local_min = empty
-    else
-        # minimum() works on both CPU and GPU arrays. `parent` keeps the reduction
-        # LOCAL — minimum(::PencilArray) is collective (re-reduced below; value is
-        # correct under idempotent MIN but it errors on non-Intel MPI). No-op serially.
-        local_min = Float64(minimum(parent(data)))
-    end
+    local_data = _local_reduction_data(data)
+    local_min = isempty(local_data) ? empty : Float64(minimum(local_data))
     return reduce_scalar(reducer, local_min, MPI.MIN)
 end
 
@@ -449,14 +443,8 @@ end
     is transferred to CPU for MPI reduction across ranks.
     """
 function global_max(reducer::GlobalArrayReducer, data::AbstractArray; empty::Float64=-Inf)
-    if isempty(data)
-        local_max = empty
-    else
-        # maximum() works on both CPU and GPU arrays. `parent` keeps the reduction
-        # LOCAL — maximum(::PencilArray) is collective (re-reduced below; correct under
-        # idempotent MAX but errors on non-Intel MPI). No-op serially.
-        local_max = Float64(maximum(parent(data)))
-    end
+    local_data = _local_reduction_data(data)
+    local_max = isempty(local_data) ? empty : Float64(maximum(local_data))
     return reduce_scalar(reducer, local_max, MPI.MAX)
 end
 
@@ -576,32 +564,12 @@ function volume_integral(flow::GlobalFlowProperty, name::String)
         return integral_value
     end
 
-    # Get field data in grid space
-    if !haskey(flow.properties, name)
-        throw(KeyError("Property '$name' not found"))
+    field = flow.properties[name]
+    if field isa ScalarField && !isempty(field.bases)
+        return _integrate_full_grid(field, grid_data!(field))
     end
 
     gdata = evaluate_property(flow, name)
-
-    # evaluate_property returns `Array(get_grid_data(field))` — the local slab in PARENT
-    # (storage) order. The quadrature weights below are sliced by LOGICAL axis
-    # (`local_indices` on each basis axis) and broadcast against data dimension `axis`,
-    # so for a PERMUTED grid pencil the two mis-align: a non-uniform Chebyshev/Legendre
-    # weight would multiply the wrong axis (silently wrong integral; uniform Fourier
-    # weights are unaffected). Reorder gdata into LOGICAL axis order so weights align.
-    # No-op for the usual NoPermutation grid pencil and for serial plain Arrays.
-    let f = haskey(flow.properties, name) ? flow.properties[name] : nothing
-        if f isa ScalarField
-            gd = get_grid_data(f)
-            if gd isa PencilArrays.PencilArray
-                perm = Tuple(PencilArrays.permutation(gd))
-                if perm !== nothing                       # non-identity ⇒ storage ≠ logical
-                    gdata = permutedims(gdata, invperm(collect(perm)))
-                end
-            end
-        end
-    end
-
     # Get domain and integration weights
     domain = get_solver_domain(flow.solver)
     if domain === nothing
@@ -669,44 +637,13 @@ function compute_weighted_integral(data::AbstractArray, weights::Vector)
             "VectorField integrate a single component or its magnitude (a scalar)."))
     end
 
-    # 1D case
-    if ndims_data == 1 && nweights >= 1
-        w = weights[1]
-        if length(w) == length(data)
-            return sum(w .* data)
-        else
-            # Size mismatch, interpolate weights or use uniform
-            return sum(data) * (sum(w) / length(w))
-        end
-    end
-
-    # Multi-dimensional case: apply weights successively along each axis
     result = data
     for (axis, w) in enumerate(weights)
-        if axis > ndims_data
-            break
-        end
-
-        # Create weight array with proper shape for broadcasting
-        weight_shape = ones(Int, ndims_data)
-        weight_shape[axis] = length(w)
-
-        # Check if weight length matches data size along this axis
-        if length(w) == size(data, axis)
-            w_reshaped = reshape(w, weight_shape...)
-            result = result .* w_reshaped
-        else
-            # Size mismatch along this axis — using mean weight as approximation.
-            # For non-uniform quadrature (Chebyshev, Legendre), this can introduce
-            # significant errors. This typically happens after dealiasing padding.
-            @warn "Integration weight size mismatch along axis $axis: " *
-                  "weight length $(length(w)) ≠ data size $(size(data, axis)). " *
-                  "Using mean weight approximation." maxlog=1
-            mean_weight = sum(w) / length(w)
-            result = result .* mean_weight
-        end
+        length(w) == size(data, axis) || throw(DimensionMismatch(
+            "Axis $axis has $(size(data, axis)) grid points and $(length(w)) quadrature weights"))
+        shape = ntuple(d -> d == axis ? length(w) : 1, ndims_data)
+        result = result .* reshape(w, shape)
     end
-
     return sum(result)
 end
 
@@ -718,11 +655,7 @@ end
     is transferred to CPU for MPI reduction across ranks.
     """
 function global_sum(reducer::GlobalArrayReducer, data::AbstractArray)
-    # `parent` extracts the LOCAL slab: summing a PencilArray directly is a COLLECTIVE
-    # op (already global), which the reduce_scalar below would reduce a SECOND time →
-    # nprocs× the true sum (and errors on non-Intel MPI). parent is a no-op for plain
-    # serial/local arrays. Works on both CPU and GPU arrays.
-    local_val = sum(parent(data))
+    local_val = sum(_local_reduction_data(data))
     if local_val isa Complex
         global_real = reduce_scalar(reducer, Float64(real(local_val)), MPI.SUM)
         global_imag = reduce_scalar(reducer, Float64(imag(local_val)), MPI.SUM)
@@ -770,8 +703,8 @@ end
     Volume average = (∫ f dV) / (∫ dV) = volume_integral(f) / hypervolume
     """
 function volume_average(flow::GlobalFlowProperty, name::String)
-    # Get domain to compute hypervolume
-    domain = get_solver_domain(flow.solver)
+    field = get(flow.properties, name, nothing)
+    domain = field isa ScalarField && field.domain !== nothing ? field.domain : get_solver_domain(flow.solver)
 
     if domain === nothing
         # Fall back to the unweighted grid mean. These are DIFFERENT numbers on
@@ -1038,6 +971,13 @@ function _local_task_data(task::ScalarField)
         block = Array(on_architecture(CPU(), d))     # GPU → host copy
         starts = ones(Int, ndims(block))
         gshape = collect(Int, size(block))
+        if task.dist.size > 1 && !isempty(task.bases)
+            info = get_operator_domain(task)
+            gshape = collect(Int, get_global_shape(:g, info, task.scales))
+            starts = collect(Int, get_local_start(:g, info, task.scales, task.dist.rank)) .+ 1
+            size(block) == get_local_shape(:g, info, task.scales, task.dist.rank) ||
+                error("Virtual output slab for '$(task.name)' disagrees with its grid decomposition")
+        end
     end
     if eltype(block) <: Complex
         # NetCDF has no complex type. Encode as a real array with a trailing size-2
@@ -1149,70 +1089,81 @@ function process!(handler::VirtualFileHandler, solver::InitialValueSolver,
     handler.last_write_sim_time = sim_time
 end
 
-"""
-    merge_virtual!(handler::VirtualFileHandler, set_num::Int=1)
+function _place_virtual_slab!(merged, covered, block, starts, name, rank_file)
+    shape = size(merged)
+    ndims(block) == length(starts) == length(shape) ||
+        error("Virtual output '$name' has inconsistent dimensions in '$rank_file'")
+    eltype(merged) == eltype(block) || error("Rank types differ for virtual output '$name'")
+    ranges = ntuple(d -> range(starts[d]; length=size(block, d)), length(shape))
+    all(d -> 1 <= starts[d] <= shape[d] + 1 && last(ranges[d]) <= shape[d], eachindex(shape)) ||
+        error("Virtual output '$name' lies outside its manifest shape in '$rank_file'")
+    filled = view(covered, ranges...)
+    if any(filled)
+        # Replicated diagnostics write the same complete array from each rank.
+        size(block) == shape && all(filled) && isequal(merged, block) && return
+        error("Overlapping or inconsistent rank slabs for virtual output '$name' in '$rank_file'")
+    end
+    view(merged, ranges...) .= block
+    fill!(filled, true)
+end
 
-Post-processing: merge per-rank NetCDF files into a single consolidated file.
-Reads the manifest to determine the file layout, then concatenates data
-along the decomposed dimension.
+"""
+    merge_virtual!(handler::VirtualFileHandler; set_num=max(1, handler.set_num-1))
+
+Merge a complete virtual output set at its recorded global slab offsets.
+All rank files must agree with the manifest and cover each variable in full.
 """
 function merge_virtual!(handler::VirtualFileHandler; set_num::Int=max(1, handler.set_num - 1))
-    # Default to the LAST WRITTEN set: process! increments handler.set_num after
-    # each write, so handler.set_num points one past the last set actually on disk.
-    manifest_filename = joinpath(handler.base_path,
-                                 "$(handler.name)_s$(set_num).nc")
-    if !isfile(manifest_filename)
-        error("Manifest file not found: $manifest_filename")
+    stem = joinpath(handler.base_path, "$(handler.name)_s$(set_num)")
+    manifest = stem * ".nc"
+    output_filename = stem * "_merged.nc"
+    nprocs, sim_time, iteration, shapes = NetCDF.open(manifest) do nc
+        shapes = Dict(String(chopsuffix(name, "_gshape")) => Tuple(Int.(NetCDF.readvar(var)))
+                      for (name, var) in nc.vars if endswith(name, "_gshape"))
+        (Int(only(NetCDF.readvar(nc["nprocs"]))), NetCDF.readvar(nc["sim_time"]),
+         NetCDF.readvar(nc["iteration"]), shapes)
     end
+    nprocs > 0 || error("Invalid rank count $nprocs in '$manifest'")
 
-    output_filename = joinpath(handler.base_path,
-                               "$(handler.name)_s$(set_num)_merged.nc")
-
-    # Read manifest
-    nprocs_arr = ncread(manifest_filename, "nprocs")
-    nprocs = Int(nprocs_arr[1])
-
-    # Metadata variable names (not field data)
-    metadata_vars = Set(["rank", "nprocs", "sim_time", "iteration", "set_num", "write_num"])
-    _is_layout_var(name) = endswith(name, "_start") || endswith(name, "_gshape")
-
-    # Place each rank's local block at its recorded global offsets
-    merged_data = Dict{String, Array{Float64}}()
+    merged_data = Dict{String,Array}()
+    coverage = Dict(name => falses(shape) for (name, shape) in shapes)
+    metadata = Set(["rank", "nprocs", "set_num", "sim_time", "iteration", "write_num"])
     for p in 0:(nprocs - 1)
-        rank_file = joinpath(handler.base_path,
-                             "$(handler.name)_s$(set_num)_p$(p).nc")
-        if !isfile(rank_file)
-            @warn "Rank file not found: $rank_file"
-            continue
-        end
-
-        var_names = String[]
+        rank_file = stem * "_p$(p).nc"
+        isfile(rank_file) || error("Missing virtual output rank file '$rank_file'")
         NetCDF.open(rank_file) do nc
-            for (name, _) in nc.vars
-                (name in metadata_vars || _is_layout_var(name)) && continue
-                push!(var_names, name)
+            for (key, expected) in (("rank", p), ("nprocs", nprocs), ("set_num", set_num),
+                                    ("sim_time", only(sim_time)), ("iteration", only(iteration)))
+                if haskey(nc.vars, key)
+                    only(NetCDF.readvar(nc[key])) == expected ||
+                        error("Virtual output '$rank_file' disagrees with its manifest on '$key'")
+                end
             end
-        end
-
-        for name in var_names
-            block = ncread(rank_file, name)
-            starts = Int.(ncread(rank_file, "$(name)_start"))
-            merged = get!(merged_data, name) do
-                gshape = Int.(ncread(manifest_filename, "$(name)_gshape"))
-                zeros(Float64, gshape...)
+            data_vars = setdiff(keys(nc.vars), metadata, (name * "_start" for name in keys(shapes)))
+            data_vars == keys(shapes) || error("Virtual output variable schema mismatch in '$rank_file'")
+            for (name, shape) in shapes
+                block = NetCDF.readvar(nc[name])
+                starts = Int.(NetCDF.readvar(nc[name * "_start"]))
+                merged = get!(merged_data, name) do
+                    similar(block, shape)
+                end
+                _place_virtual_slab!(merged, coverage[name], block, starts, name, rank_file)
             end
-            rng = ntuple(d -> starts[d]:(starts[d] + size(block, d) - 1), ndims(block))
-            merged[rng...] = block
         end
     end
+    for (name, filled) in coverage
+        all(filled) || error("Incomplete rank coverage for virtual output '$name'")
+    end
 
-    # Write merged file — copy manifest metadata then reconstructed data
-    _nc_put(output_filename, "sim_time", ncread(manifest_filename, "sim_time"))
-    _nc_put(output_filename, "iteration", ncread(manifest_filename, "iteration"))
-    _nc_put(output_filename, "nprocs", nprocs_arr)
-
-    for (name, merged) in merged_data
-        _nc_put(output_filename, name, merged)
+    mktempdir(handler.base_path) do stage
+        staged = joinpath(stage, "merged.nc")
+        _nc_put(staged, "sim_time", sim_time)
+        _nc_put(staged, "iteration", iteration)
+        _nc_put(staged, "nprocs", [Float64(nprocs)])
+        for (name, merged) in merged_data
+            _nc_put(staged, name, merged)
+        end
+        _rename_output_path(staged, output_filename)
     end
 
     @info "Merged virtual files into $output_filename"

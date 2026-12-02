@@ -1,0 +1,27 @@
+function check_periodic_steady_forcing(arch)
+    T = Tarang._default_field_dtype(arch)
+    @testset "A periodic Helmholtz solve retains the full forcing spectrum" begin
+        dom = PeriodicDomain(16; device=arch, dtype=T)
+        u, f = (ScalarField(dom, name) for name in ("u", "f"))
+        set!(f, x -> 2sin(x) + 5cos(2x))
+        prob = LinearBoundaryValueProblem([u])
+        add_parameters!(prob; f)
+        add_equation!(prob, "u - lap(u) = f")
+        add_bc!(prob, periodic_bc("u", "x"))
+        solve!(BoundaryValueSolver(prob))
+        set!(f, x -> sin(x) + cos(2x))
+        @test Array(grid_data!(u)) ≈ Array(grid_data!(f)) atol=100eps(T)
+
+        dom2 = PeriodicDomain(8, 10; device=arch, dtype=T)
+        v, g = (ScalarField(dom2, name) for name in ("v", "g"))
+        set!(g, (x,y) -> 6sin(x)*cos(2y))
+        prob2 = LinearBoundaryValueProblem([v])
+        add_parameters!(prob2; g)
+        add_equation!(prob2, "v - lap(v) = g")
+        add_bc!(prob2, periodic_bc("v", "x"))
+        add_bc!(prob2, periodic_bc("v", "y"))
+        solve!(BoundaryValueSolver(prob2))
+        set!(g, (x,y) -> sin(x)*cos(2y))
+        @test Array(grid_data!(v)) ≈ Array(grid_data!(g)) atol=100eps(T)
+    end
+end

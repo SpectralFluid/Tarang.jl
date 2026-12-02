@@ -77,6 +77,14 @@ mutable struct CFL
     end
 end
 
+# run! evaluates its CFL controller once per iteration. Restore its cadence
+# and sticky timestep before computing the first resumed step.
+function _resume_cfl_clock!(cfl::CFL, solver::InitialValueSolver)
+    cfl.current_dt = solver.dt
+    cfl.iteration_count = solver.iteration
+    return nothing
+end
+
 """Add velocity field for CFL calculation"""
 function add_velocity!(cfl::CFL, velocity::VectorField)
     push!(cfl.velocities, velocity)

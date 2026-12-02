@@ -165,13 +165,6 @@ Convert array to GPU array with specified element type.
 function _gpu_array end
 
 """
-    _gpu_sparse_csr(A::SparseMatrixCSC, T::Type)
-
-Convert sparse matrix to GPU CSR format for cuSPARSE operations.
-"""
-function _gpu_sparse_csr end
-
-"""
     _gpu_axpy!(α, x, y)
 
 GPU AXPY operation: y = α*x + y. Uses CUDA.axpy! or custom kernel.

@@ -20,6 +20,7 @@ docs/
     │   ├── overview.md
     │   ├── ivp_2d_rbc.md
     │   ├── ivp_3d_turbulence.md
+    │   ├── qg_turbulence.md
     │   ├── boundary_conditions.md
     │   └── analysis_and_output.md
     ├── pages/             # User guide and advanced topics
@@ -57,9 +58,9 @@ docs/
 
 ### Prerequisites
 
-1. Julia 1.6 or later
-2. Tarang.jl installed
-3. MPI library (OpenMPI or MPICH)
+Use Julia 1.10 or later from a checkout of Tarang.jl. The docs environment
+loads Tarang from that checkout. Pre-rendered QG movies ship with the manual,
+so building or viewing the webdocs requires no GPU.
 
 ### Setup and Build
 
@@ -82,67 +83,23 @@ This will generate HTML documentation in `docs/build/`.
 
 ### Preview
 
-To preview the documentation locally:
+Open `docs/build/index.html`, or serve the site from the repository root:
 
 ```bash
-# Serve with Python
-cd build/
-python3 -m http.server 8000
-
-# Or use Julia LiveServer
-julia -e 'using LiveServer; serve(dir="build")'
+python3 -m http.server 8000 --directory docs/build
 ```
 
-Then open http://localhost:8000 in your browser.
+## Automatic deployment
 
-## Automatic Deployment
+The [Documentation workflow](../.github/workflows/Documentation.yml) builds
+the checkout with Documenter, publishes to the `gh-pages` branch using
+`GITHUB_TOKEN`, and requests a GitHub Pages build.
 
-Documentation is automatically built and deployed using GitHub Actions:
-
-### GitHub Pages Setup
-
-1. **Enable GitHub Pages**:
-   - Go to repository Settings → Pages
-   - Source: Deploy from a branch
-   - Branch: `gh-pages` (created automatically by workflow)
-   - Folder: `/root`
-
-2. **Add Documenter Key**:
-   ```bash
-   # Generate SSH key
-   julia -e 'using DocumenterTools; DocumenterTools.genkeys(user="subhk", repo="Tarang.jl")'
-   ```
-
-   This creates:
-   - **Public key**: Add to GitHub Settings → Deploy Keys (allow write access)
-   - **Private key**: Add to GitHub Settings → Secrets as `DOCUMENTER_KEY`
-
-3. **Trigger Build**:
-   - Push to `main` branch
-   - Create a new tag
-   - Open a pull request
-
-### Workflow
-
-The `.github/workflows/Documentation.yml` workflow:
-
-1. Checks out the repository
-2. Sets up Julia and dependencies
-3. Builds the documentation
-4. Deploys to `gh-pages` branch (on main branch pushes)
-
-### Documentation URL
-
-After successful deployment, documentation will be available at:
-
-```
-https://subhk.github.io/Tarang.jl/
-```
-
-Or with custom domain (if configured):
-```
-https://tarang.jl.org/
-```
+| Source | Published manual |
+|---|---|
+| Push to `main` | [Development docs](https://spectralfluid.github.io/Tarang.jl/dev/) |
+| Release tag | Versioned docs and the [stable manual](https://spectralfluid.github.io/Tarang.jl/stable/) for the latest stable release |
+| Same-repository pull request | Preview at `https://spectralfluid.github.io/Tarang.jl/previews/PR<number>/` |
 
 ## Writing Documentation
 
@@ -344,16 +301,16 @@ basis = RealFourier(x, size=128, bounds=(0.0, 2π))
 ### Testing
 
 ```bash
-# Check for broken links
-julia --project=docs -e 'using Documenter; doctest(Tarang)'
+# Validate the documented code fences and API names
+julia --project=. test/test_webdocs_code.jl
 
-# Build with strict checking
-julia --project=docs docs/make.jl --strict
+# Build the manual, including doctests and internal cross-reference checks
+julia --project=docs docs/make.jl
 ```
 
 ## Contributing
 
-Contributions to documentation are welcome! See [CONTRIBUTING.md](../CONTRIBUTING.md) for guidelines.
+Contributions to documentation are welcome! See [the contributing guide](src/pages/contributing.md) for guidelines.
 
 ### Documentation PRs
 
@@ -383,7 +340,3 @@ For documentation changes:
 - **GitHub Issues**: Report documentation bugs
 - **GitHub Discussions**: Ask questions about docs
 - **Pull Requests**: Suggest improvements
-
----
-
-**Last Updated**: December 2024

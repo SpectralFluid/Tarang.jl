@@ -56,8 +56,8 @@ Tarang.set_group_transforms!(true; max_batch_size=32) # default
 Tarang.set_group_transforms!(false)                 # individual transforms
 ```
 
-Distributed mean, variance, and RMS output reductions combine their local moments
-and integer sample counts into one sum collective per statistic. Boundary plane
+Distributed mean, variance, and RMS output reductions combine the ranks'
+local statistics into one MPI collective per statistic. Boundary plane
 FFTs are also shared across local modes until the boundary values are refreshed.
 
 ## MPI Basics
@@ -68,8 +68,7 @@ FFTs are also shared across local modes until the boundary values are refreshed.
 using MPI
 using Tarang
 
-# Always initialize MPI first
-MPI.Init()
+MPI.Initialized() || MPI.Init()
 
 # Get process info
 rank = MPI.Comm_rank(MPI.COMM_WORLD)
@@ -78,12 +77,12 @@ nprocs = MPI.Comm_size(MPI.COMM_WORLD)
 # Your simulation code here
 # ...
 
-# Always finalize MPI
-MPI.Finalize()
+# If your application finalizes MPI explicitly, close its distributors first.
+MPI.Finalized() || MPI.Finalize()
 ```
 
-`Distributor` calls `MPI.Init()` for you if you have not called it, so the explicit
-`MPI.Init()` is only required when you touch MPI before building the distributor.
+Loading Tarang normally initializes MPI. Setting `TARANG_USE_MPI=0` skips
+that startup call. A distributor still initializes MPI if necessary.
 
 ### Running with MPI
 
@@ -98,10 +97,9 @@ mpiexecjl --project=. -n 4 julia simulation.jl
 
 ## Process Mesh
 
-The distributor organizes MPI processes into a mesh. **The mesh has one fewer dimension
-than the domain**: one axis must stay local on every rank for the FFT to be planned. A mesh
-with as many dimensions as the domain decomposes every axis, leaves no local axis, and
-PencilFFTs fails to plan.
+The distributor organizes MPI processes into a mesh. With the default CPU
+backend, PencilFFTs requires at least one local axis per transform stage.
+A 2D grid uses a slab mesh. A 3D grid accepts either a slab or a pencil mesh.
 
 ```julia
 # 2D domain -> 1D mesh
@@ -130,12 +128,10 @@ dist.mesh    # (4,) for a 2D domain on 4 ranks; (2, 2) for a 3D domain on 4 rank
 | 16 | (16,) | (4, 4) |
 | 64 | (64,) | (8, 8) |
 
-**Rules:**
-- Product of mesh = number of processes
-- `length(mesh) == ndims(domain) - 1` — one axis stays local for the FFT
-- A square mesh on a 2D domain (e.g. `mesh=(2,2)` with 4 ranks) is a **hard error**:
-  `PencilFFT plan creation failed with 4 MPI processes`
-- For 3D, keep the mesh close to square to balance transpose volume
+Each row shows the automatic choice. For example, on four ranks a 3D grid
+also accepts `mesh=(4,)`, which splits the last grid axis into four slabs.
+The product of the mesh entries must match the communicator size. A 2D
+spectral domain rejects `mesh=(2, 2)` because both axes would be split.
 
 ## Domain Decomposition
 
@@ -156,7 +152,19 @@ Full Domain:        Decomposed (mesh = (4,)):
                        y is split, x stays local
 ```
 
-A 3D domain gets a 2D mesh: the last two axes are split into pencils, the first stays local.
+A 3D domain with the default mesh has the last two grid axes split into
+pencils. Spectral coefficients can have a different decomposition and a
+different physical storage order. Use `PencilArrays.range_local` on the
+array in the layout you are inspecting.
+
+### Explicit transposes
+
+CUDA and ROCm distributed fields use Tarang's explicit transpose backend.
+Its grid layout distributes the **leading** axes. For a 3D grid on
+`mesh=(Px, Py)`, each rank owns a block in `x` and `y` and a complete
+`z` column. A transform exchanges data to make each transform axis local
+in turn and returns coefficients to the original block decomposition.
+Metal fields run on a single MPI rank. The examples below use CPU PencilArrays.
 
 ### Local vs Global
 
@@ -188,9 +196,8 @@ get_grid_data(u) .= sin.(xg) .* cos.(yg')
 ensure_layout!(u, :c)
 ```
 
-`set!(field, ::Function)` is **serial only** — it builds the global meshgrid and broadcasts it
-into the local slab, which throws `DimensionMismatch` under MPI. Use the `local_grids` form
-above. `set!(field, ::Number)` and `fill_random!` are safe in parallel.
+`set!(u, (x, y) -> sin(x) * cos(y))` evaluates the initializer on each rank's local
+grid and copies the result to the field's device.
 
 ### Restrictions under MPI
 
@@ -210,11 +217,12 @@ Distributed runs are more constrained than serial ones:
 
    Chebyshev last raises a clear error rather than silently producing a wrong answer.
 
-2. **No Chebyshev derivative on the explicit (RHS) side.** A term that differentiates along
-   the non-Fourier axis — including `-u⋅∇(u)` advection on a Chebyshev–Fourier domain —
-   errors on the first step, because a rank owns only part of that axis' coefficients. Move
-   such terms to the implicit (`L`) side, or run serially. RHS derivatives along **Fourier**
-   axes (e.g. `-b*∂x(b)`) are fine.
+2. **Use the appropriate RHS evaluator.** The default compiled MPI path
+   handles explicit Fourier derivatives such as `-b*∂x(b)`. An explicit
+   Chebyshev derivative requires `rhs_fallback=:interpreted` at solver
+   construction. For a scalar Laplacian, the interpreted evaluator can
+   differentiate along the whole Chebyshev axis in grid space. A linear
+   diffusion term can also go on the implicit side.
 
 3. **Per-Fourier-mode tau fields do not work**, since they require the Fourier axis first.
    Use tau fields with no bases (`ScalarField(dist, "tau1", (), Float64)`).
@@ -242,17 +250,17 @@ gmean = global_mean(u)
 total = integrate(u)     # quadrature-weighted domain integral
 ```
 
-If you must reduce by hand, reduce the **local storage** with `parent`, then do exactly one
-`Allreduce`:
+For a manual reduction, use the **local storage** of the grid-space
+`PencilArray` and the field's communicator:
 
 ```julia
-gd = get_grid_data(u)   # PencilArray under MPI
+gd = grid_data!(u)   # PencilArray under CPU MPI
 
-local_max = maximum(abs, parent(gd))
-global_max_val = MPI.Allreduce(local_max, MPI.MAX, MPI.COMM_WORLD)
+local_max = maximum(abs, parent(gd); init=0.0)
+global_max_val = MPI.Allreduce(local_max, MPI.MAX, u.dist.comm)
 
 local_sum = sum(parent(gd))
-global_sum_val = MPI.Allreduce(local_sum, MPI.SUM, MPI.COMM_WORLD)
+global_sum_val = MPI.Allreduce(local_sum, MPI.SUM, u.dist.comm)
 ```
 
 !!! warning "Never Allreduce a whole-PencilArray reduction"
@@ -263,6 +271,11 @@ global_sum_val = MPI.Allreduce(local_sum, MPI.SUM, MPI.COMM_WORLD)
     supported on non-Intel architectures"*. Always reduce `parent(gd)`, or use the helpers above.
 
 ## Output Strategies
+
+For an MPI restart, register a `Checkpointer`. By default, each save replaces
+the checkpoint in the same directory, with one NetCDF file per rank. Pass the
+directory to `pickup` to read the rank files directly. Use `overwrite=false`
+to keep a directory for each saved iteration. See [Checkpoint and restart](../api/io.md#Checkpoint-and-restart).
 
 ### NetCDF File Handler
 
@@ -344,14 +357,17 @@ ensure_layout!(u, :g)
 ensure_layout!(u, :c)
 ```
 
-Each `:g`↔`:c` transform on a distributed field is a global transpose, so batch grid-space
-work rather than round-tripping the layout inside a loop.
+Distributed grid-to-coefficient transforms can require multiple pencil
+exchanges. Keep successive grid-space operations in the same layout to avoid
+repeating those exchanges.
 
 ### FFT Plans
 
-Tarang builds its FFT plans once, when the domain and solver are constructed, and reuses them
-for the whole run. There is no user-facing planning-rigor or FFTW-wisdom knob — the planning
-cost is a fixed part of startup, not something you tune per run.
+Transform plans belong to each distributor and are reused for fields with
+the same domain and element type. Different domains and element types may
+need separate plans. Construct domains and fields in the same order across
+participating ranks because MPI planning is collective. Call `close(dist)`
+on every rank when finished to release its owned communicators before finalizing MPI.
 
 ## Troubleshooting
 

@@ -143,8 +143,13 @@ using LinearAlgebra
     end
 
     @testset "total_kinetic_energy" begin
-        @testset "Function exists" begin
-            @test hasmethod(Tarang.total_kinetic_energy, Tuple{VectorField, Float64})
+        dom = ChannelDomain(12, 9; Lx=4.0, Lz=2.0)
+        try
+            velocity = VectorField(dom, "u")
+            set!(velocity, ((x, z) -> z, (x, z) -> 2.0))
+            @test total_kinetic_energy(velocity, 1.5) ≈ integrate(kinetic_energy(velocity, 1.5))
+        finally
+            close(dom.dist)
         end
     end
 
@@ -223,8 +228,22 @@ using LinearAlgebra
             @test_throws ArgumentError Tarang.vorticity_transport(velocity_1d, vorticity, 0.1)
         end
 
-        @testset "Function exists" begin
-            @test hasmethod(Tarang.vorticity_transport, Tuple{VectorField, ScalarField, Float64})
+        @testset "Scaled Fourier transport and energy" begin
+            velocity, dist, _, bases = create_2d_velocity()
+            omega = ScalarField(dist, "omega", bases, Float64)
+            set!(omega, (x, y) -> sin(x) + cos(2y))
+            set_scales!(omega, (1.5, 1.25))
+            set_scales!(velocity, (1.5, 1.25))
+            fill!(grid_data!(velocity.components[1]), 2.0)
+            fill!(grid_data!(velocity.components[2]), 3.0)
+            x = reshape(2π .* (0:23) ./ 24, :, 1)
+            y = reshape(2π .* (0:19) ./ 20, 1, :)
+            terms = vorticity_transport(velocity, omega, 0.25)
+            @test grid_data!(terms.advection) ≈ 2 .* cos.(x) .- 6 .* sin.(2 .* y)
+            @test grid_data!(terms.diffusion) ≈ -0.25 .* sin.(x) .- cos.(2 .* y)
+            ke = kinetic_energy(velocity)
+            @test ke.scales == omega.scales
+            @test grid_data!(ke) == fill(6.5, 24, 20)
         end
     end
 
@@ -828,3 +847,13 @@ using LinearAlgebra
 end
 
 println("All flow tools tests passed!")
+
+@testset "Complex speed and scaled initial conditions" begin
+    d = PeriodicDomain(8, 8; dtype=ComplexF64)
+    v = VectorField(d, "v")
+    set!(v, ((x, y) -> im, (x, y) -> 0im))
+    @test Tarang.reynolds_number(v, 1.0) ≈ 1.0
+    set_scales!(v[1], (1.5, 1.0))
+    set!(v[1], (x, y) -> cos(x+y))
+    @test Array(grid_data!(v[1])) ≈ [cospi(2i/12 + 2j/8) for i in 0:11, j in 0:7]
+end

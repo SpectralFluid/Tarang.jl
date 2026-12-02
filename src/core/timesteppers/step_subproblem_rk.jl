@@ -288,7 +288,7 @@ end
 _subproblem_solver_type(choice) = choice isa Tuple ? choice[1] : choice
 
 function _subproblem_solver_kwargs(choice)
-    choice isa Tuple || return Pair{Symbol, Any}[]
+    choice isa Tuple || return ()
     kwargs = Pair{Symbol, Any}[]
     for item in choice[2:end]
         item isa Pair || continue
@@ -495,6 +495,7 @@ function step_subproblem_rk!(state::TimestepperState, solver::InitialValueSolver
     # Collect the flat list of ScalarFields that represent the state (memoized;
     # step-invariant for a solver, so rebuilt only on the first step).
     state_fields = _cached_state_fields!(state, problem)
+    _prepare_bulk_constraint_rhs!(state, solver, subproblems, state_fields)
 
     # Distributor handle for the mixed Fourier–Chebyshev solve-layout transpose.
     # Obtain the communicator from the fields so even a rank with no local
@@ -760,7 +761,7 @@ function step_subproblem_rk!(state::TimestepperState, solver::InitialValueSolver
     if _rk_stiffly_accurate(ts)
         for (sp_idx, sp) in enumerate(subproblems)
             sp.M_min === nothing && continue
-            isempty(sp.bc_rows) && continue
+            isempty(sp.constraint_rows) && continue
             _gpu_subproblem_execution(sp) && continue
             x = RHS[sp_idx]
             gather_inputs!(x, sp, state_fields)
@@ -805,7 +806,7 @@ function step_subproblem_rk!(state::TimestepperState, solver::InitialValueSolver
         # boundary trace. The smooth differential-space lifting is stable for
         # redundant tau variables and therefore applies to every constrained
         # CPU subproblem. GPU uses its device-resident augmented solve.
-        constrained = !isempty(sp.bc_rows)
+        constrained = !isempty(sp.constraint_rows)
         gpu_constrained = constrained && _gpu_subproblem_execution(sp)
         if gpu_constrained
             apply_bc_override!(rhs, ALG_F[sp_idx], sp, 1.0)
@@ -843,13 +844,12 @@ struct _ConstraintProjectorData
     selected_correction::Matrix{ComplexF64}
 end
 
-# `M`/`L` are the subproblem's `M_min`/`L_min` (sparse on CPU, CuSparse on GPU);
-# parametrizing keeps the identity comparisons in `_get_or_compute_constraint_projector!`
-# concretely typed instead of going through an `::Any` field.
-struct _ConstraintProjector{TM, TL}
-    M::TM
-    L::TL
-    data::_ConstraintProjectorData
+# This CPU-only cache compares the original matrices by identity. Its concrete
+# value type lets each mode retrieve the stored projector without boxing it.
+mutable struct _ConstraintProjector
+    const M::SparseMatrixCSC
+    const L::SparseMatrixCSC
+    const data::_ConstraintProjectorData
 end
 
 """
@@ -911,7 +911,7 @@ function _get_or_compute_constraint_projector!(state::TimestepperState,
                                                 sp::Subproblem)
     M = sp.M_min
     L = sp.L_min
-    (M === nothing || L === nothing || isempty(sp.bc_rows)) && return nothing
+    (M === nothing || L === nothing || isempty(sp.constraint_rows)) && return nothing
 
     cache = get!(state.timestepper_data, :_sp_rk_constraint_projectors) do
         IdDict{Any, _ConstraintProjector}()
@@ -930,7 +930,7 @@ function _get_or_compute_constraint_projector!(state::TimestepperState,
     # Boundary rows are normally identical across all Fourier modes of one
     # batch. Look up their shared row slice and tiny right inverse without first
     # allocating a dense O(nvariables*nconstraints) candidate for every mode.
-    fingerprint = _constraint_projector_fingerprint(L, sp.bc_rows, zero_columns)
+    fingerprint = _constraint_projector_fingerprint(L, sp.constraint_rows, zero_columns)
     pool = get!(state.timestepper_data, :_sp_rk_constraint_projector_data) do
         Dict{UInt, Vector{_ConstraintProjectorData}}()
     end::Dict{UInt, Vector{_ConstraintProjectorData}}
@@ -939,7 +939,7 @@ function _get_or_compute_constraint_projector!(state::TimestepperState,
         for data in candidates
             if data.algebraic_columns == zero_columns &&
                _constraint_projector_matches(data.source_constraint, L,
-                                             sp.bc_rows, zero_columns)
+                                             sp.constraint_rows, zero_columns)
                 entry = _ConstraintProjector(M, L, data)
                 cache[sp] = entry
                 return entry
@@ -948,7 +948,7 @@ function _get_or_compute_constraint_projector!(state::TimestepperState,
     end
 
     # Only a genuinely new boundary operator reaches the materialisation path.
-    full_constraint = _materialize_constraint(L, sp.bc_rows)
+    full_constraint = _materialize_constraint(L, sp.constraint_rows)
 
     # Rank and lifting selection use only differential columns, but the final
     # residual below must use the ORIGINAL row. A constraint may legitimately
@@ -1048,12 +1048,17 @@ function _project_final_constraints!(x::AbstractVector{ComplexF64},
 
     residual = _sp_stage_vector!(sp, :final_constraint_residual,
                                  length(data.constraint_rows), x)
-    mul!(residual, data.constraint, x)
-    @inbounds for (i, row_position) in enumerate(data.constraint_rows)
-        residual[i] = alg_f[sp.bc_rows[row_position]] - residual[i]
-    end
     delta = _sp_stage_vector!(sp, :final_constraint_correction,
                               length(data.selected), x)
+    return _apply_constraint_correction!(x, alg_f, sp.constraint_rows, data, residual, delta)
+end
+
+# Specialize on both workspace vectors after retrieving them from the backend cache.
+function _apply_constraint_correction!(x, alg_f, rows, data, residual, delta)
+    mul!(residual, data.constraint, x)
+    @inbounds for (i, row_position) in enumerate(data.constraint_rows)
+        residual[i] = alg_f[rows[row_position]] - residual[i]
+    end
     mul!(delta, data.selected_correction, residual)
     @inbounds for i in eachindex(data.selected)
         x[data.selected[i]] += delta[i]
@@ -1074,7 +1079,7 @@ The factorization is independent of `dt`. CPU stepping uses
 """
 function _get_or_compute_constrained_mass_lu!(state::TimestepperState,
                                                sp::Subproblem)
-    isempty(sp.bc_rows) && return _get_or_compute_mass_lu!(sp)
+    isempty(sp.constraint_rows) && return _get_or_compute_mass_lu!(sp)
     _gpu_subproblem_execution(sp) || throw(ArgumentError(
         "The augmented constrained-mass solver is GPU-only; CPU final updates " *
         "must use _project_final_constraints!."))
@@ -1090,7 +1095,7 @@ function _get_or_compute_constrained_mass_lu!(state::TimestepperState,
         return entry.solver
     end
 
-    constrained_mass = _augmented_constrained_mass_matrix(M, L, sp.bc_rows)
+    constrained_mass = _augmented_constrained_mass_matrix(M, L, sp.constraint_rows)
     solver_type = _subproblem_solver_type(sp.solver.base.matsolver)
     solver_kwargs = _subproblem_solver_kwargs(sp.solver.base.matsolver)
     # Keep device-resident execution strict: silently staging a constrained
@@ -1115,6 +1120,12 @@ function _update_subproblem_lhs_values!(lhs::SparseMatrixCSC, mass::SparseMatrix
                                        linear::SparseMatrixCSC, coeff::ComplexF64)
     lhs.nzval .= mass.nzval .+ coeff .* linear.nzval
     return lhs
+end
+
+function _store_rk_lhs_solver!(sp, a_ii, factor)
+    sp.LHS_solvers[a_ii] = factor
+    sp.runtime.lhs_dirty[a_ii] = false
+    return factor
 end
 
 """
@@ -1148,8 +1159,17 @@ function _get_or_build_lhs!(sp::Subproblem, stage_idx::Int, dt::Float64, a_ii::F
     if M === nothing
         return nothing
     end
-    solver_type = _subproblem_solver_type(sp.solver.base.matsolver)
-    solver_kwargs = _subproblem_solver_kwargs(sp.solver.base.matsolver)
+    cached = get(sp.LHS_solvers, a_ii, nothing)
+    is_dirty = get(sp.runtime.lhs_dirty, a_ii, false)
+    if cached !== nothing && !is_dirty
+        # With several distinct implicit diagonals, a user-provided solver
+        # can still reference the shared LHS from its constructor.
+        if length(sp.LHS_solvers) > 1 && sp.M_exp !== nothing &&
+           sp.L_exp !== nothing && sp.LHS !== nothing
+            _update_subproblem_lhs_values!(sp.LHS, sp.M_exp, sp.L_exp, ComplexF64(dt * a_ii))
+        end
+        return cached
+    end
 
     # Rebuild the LHS matrix. The fast path updates `sp.LHS.nzval` in
     # place — same sparsity pattern as the previously-cached factor, so
@@ -1161,15 +1181,6 @@ function _get_or_build_lhs!(sp::Subproblem, stage_idx::Int, dt::Float64, a_ii::F
         M + dt * a_ii * L
     else
         copy(M)
-    end
-
-    # Look up cached entry by a_ii (shared across ESDIRK stages).
-    cached = get(sp.LHS_solvers, a_ii, nothing)
-    is_dirty = get(sp.runtime.lhs_dirty, a_ii, false)
-
-    if cached !== nothing && !is_dirty
-        # Matrix unchanged since last dt — cache hit, zero work.
-        return cached
     end
 
     # Symbolic-reuse fast path: cached solver exists but dt has changed.
@@ -1190,7 +1201,8 @@ function _get_or_build_lhs!(sp::Subproblem, stage_idx::Int, dt::Float64, a_ii::F
         end
     end
     # Fresh build (first call at this a_ii, or refactor failed).
-    sp.runtime.lhs_dirty[a_ii] = false
+    solver_type = _subproblem_solver_type(sp.solver.base.matsolver)
+    solver_kwargs = _subproblem_solver_kwargs(sp.solver.base.matsolver)
 
     # Woodbury block-LU is only safe when the bulk/BC metadata keeps coupling
     # taus in the bulk block. The partition is built during matrix assembly
@@ -1202,23 +1214,20 @@ function _get_or_build_lhs!(sp::Subproblem, stage_idx::Int, dt::Float64, a_ii::F
     if has_woodbury_partition && solver_type == MatSolvers.SparseLUSolver
         w = _build_woodbury(LHS, sp)
         if w !== nothing
-            sp.LHS_solvers[a_ii] = w
-            return w
+            return _store_rk_lhs_solver!(sp, a_ii, w)
         end
     end
 
     try
         lhs_solver = MatSolvers.solver_instance(solver_type, LHS; solver_kwargs...)
-        sp.LHS_solvers[a_ii] = lhs_solver
-        return lhs_solver
+        return _store_rk_lhs_solver!(sp, a_ii, lhs_solver)
     catch err
         if _gpu_subproblem_execution(sp)
             pinned = _gpu_singular_factorization(sp, solver_type, LHS, solver_kwargs,
                                                  "IMEX stage $stage_idx system")
             if pinned !== nothing
-                sp.LHS_solvers[a_ii] = pinned
                 _mark_gpu_lhs_pinned!(sp, a_ii)
-                return pinned
+                return _store_rk_lhs_solver!(sp, a_ii, pinned)
             end
             error("GPU subproblem factorization failed for group=$(sp.group), " *
                   "stage=$stage_idx; CPU sparse/dense fallback is disabled. " *
@@ -1235,11 +1244,10 @@ function _get_or_build_lhs!(sp::Subproblem, stage_idx::Int, dt::Float64, a_ii::F
         if solver_type != MatSolvers.SPQRSolver
             try
                 qr_solver = MatSolvers.solver_instance(MatSolvers.SPQRSolver, LHS)
-                sp.LHS_solvers[a_ii] = qr_solver
                 @warn "step_subproblem_rk!: singular IMEX stage $stage_idx for subproblem " *
                       "group=$(sp.group) ($(sprint(showerror, err))). Using sparse QR " *
                       "to solve compatible pressure/gauge modes and reject inconsistent stages." maxlog=1
-                return qr_solver
+                return _store_rk_lhs_solver!(sp, a_ii, qr_solver)
             catch qr_err
                 @debug "step_subproblem_rk!: sparse QR fallback also failed for group=$(sp.group), stage=$stage_idx" exception=qr_err
             end

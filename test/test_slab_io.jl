@@ -79,6 +79,73 @@ end
     @test dest == data
 end
 
+@testset "restart precision conversion agrees across slab layouts" begin
+    mktempdir() do root
+        values = [Float64(floatmax(Float32)) * 2, 1.5, -Float64(floatmax(Float32)) * 2, -2.25]
+        file = joinpath(root, "whole.nc")
+        Tarang.write_local_slab(file, "q", values, [0], [4])
+        split = mkdir(joinpath(root, "split"))
+        for (rank, indices) in enumerate((1:2, 3:4))
+            Tarang.write_local_slab(joinpath(split, "split_p$(rank-1).nc"), "q",
+                                   values[indices], [first(indices)-1], [4])
+        end
+        for path in (file, split)
+            src = Tarang.open_slab_source(path)
+            @test Tarang.read_local_slab!(zeros(Float32, 4), src, "q", [0]) == Float32.(values)
+            @test Tarang.read_local_slab!(zeros(Float32, 2), src, "q", [2]) == Float32.(values[3:4])
+        end
+    end
+end
+
+@testset "rank slab discovery preserves unrelated files and supports legacy names" begin
+    mktempdir() do root
+        stem = mkdir(joinpath(root, "snap"))
+        slab = joinpath(stem, "snap_p0.nc")
+        other = joinpath(stem, "diagnostics.nc")
+        Tarang.write_local_slab(slab, "u", [1., 2.], [0], [2])
+        write(other, "independent diagnostic")
+        write(joinpath(stem, "snap_p00.nc"), "also independent")
+        symlink("snap_p0.nc", joinpath(stem, "snap_p99.nc"))
+        @test Tarang.open_slab_source(stem).files == [slab]
+
+        previous = joinpath(mkdir(stem * ".tarang-publish"), "previous")
+        mv(stem, previous)
+        @test Tarang.open_slab_source(stem).files == [joinpath(previous, "snap_p0.nc")]
+
+        legacy = mkdir(joinpath(root, "collection"))
+        for (i, name) in enumerate(("left.nc", "right.nc"))
+            Tarang.write_local_slab(joinpath(legacy, name), "u", [Float64(i)], [i-1], [2])
+        end
+        data = zeros(2)
+        Tarang.read_local_slab!(data, Tarang.open_slab_source(legacy), "u", [0])
+        @test data == [1., 2.]
+    end
+end
+
+@testset "open_slab_source requires one generation across every slab" begin
+    mktempdir() do root
+        stem = mkdir(joinpath(root, "state"))
+        files = [joinpath(stem, "state_p$r.nc") for r in 0:2]
+        for (i, file) in enumerate(files)
+            Tarang.write_local_slab(file, "u", [Float64(i)], [i - 1], [3])
+        end
+        @test Tarang.open_slab_source(stem).files == files
+
+        tag!(file, tag) = Tarang.ncputatt(file, "global", Dict("tarang_slab_generation" => tag))
+        tag!(files[3], "previous")
+        @test_throws "different slab generations" Tarang.open_slab_source(stem)
+        tag!(files[1], "current")
+        @test_throws "different slab generations" Tarang.open_slab_source(stem)
+        tag!(files[2], "current")
+        @test_throws "different slab generations" Tarang.open_slab_source(stem)
+
+        tag!(files[3], "current")
+        data = zeros(3)
+        Tarang.read_local_slab!(data, Tarang.open_slab_source(stem), "u", [0])
+        @test data == [1.0, 2.0, 3.0]
+    end
+end
+
 @testset "read_local_slab! assembles a destination from several slab files" begin
     dir = mktempdir()
     global_data = reshape(collect(1.0:48.0), 8, 6)

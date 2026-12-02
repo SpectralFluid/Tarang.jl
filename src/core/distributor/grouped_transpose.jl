@@ -230,6 +230,15 @@ function _execute_grouped_transpose!(workspace::GroupedPencilTransposeWorkspace,
     return nothing
 end
 
+function _matching_transpose_grid(dest, src)
+    dst_pen, src_pen = PencilArrays.pencil(dest), PencilArrays.pencil(src)
+    return eltype(dest) === eltype(src) &&
+           PencilArrays.extra_dims(dest) == PencilArrays.extra_dims(src) &&
+           PencilArrays.size_global(dst_pen) == PencilArrays.size_global(src_pen) &&
+           PencilArrays.topology(dst_pen) === PencilArrays.topology(src_pen) &&
+           PencilArrays.permutation(dst_pen) === PencilArrays.permutation(src_pen)
+end
+
 """
     group_transpose_fields!(fields::Vector, dist::Distributor, source_decomp::Tuple, dest_decomp::Tuple)
 
@@ -250,39 +259,41 @@ function group_transpose_fields!(fields::Vector, dist::Distributor,
               "For GPU or non-PencilArrays paths, use individual field transposes instead.")
     end
 
-    # Create source and destination PencilArrays for each field
-    # Track original indices to correctly write back results
+    dist.closed && throw(ArgumentError("cannot transpose with a closed Distributor"))
     src_arrays = PencilArrays.PencilArray[]
     dest_arrays = PencilArrays.PencilArray[]
-    included_field_indices = Int[]  # Track which fields were included
+    included_field_indices = Int[]
+    field_grids = get_transpose_cache(dist).field_grids
 
     for (field_idx, field) in enumerate(fields)
-        grid_data = get_grid_data(field)
-        if grid_data === nothing
+        grid = get_grid_data(field)
+        grid === nothing && continue
+        field.domain === nothing && error("group_transpose_fields! requires fields with domain set")
+        src = grid
+        if !(grid isa PencilArrays.PencilArray)
+            src = create_pencil(dist, global_shape(field.domain), source_decomp; dtype=eltype(grid))
+            copyto!(parent(src), grid)
+        end
+        src_pen = PencilArrays.pencil(src)
+        PencilArrays.decomposition(src_pen) == source_decomp ||
+            throw(ArgumentError("source decomposition does not match the field's grid pencil"))
+        if source_decomp == dest_decomp
+            src === grid || set_grid_data!(field, src)
             continue
         end
 
-        # Get global shape from field's domain (NOT local size from grid_data!)
-        # Using size(grid_data) would incorrectly use local size as if it were global
-        if field.domain === nothing
-            error("group_transpose_fields! requires fields with domain set")
+        # Keep both endpoints private to the field. Restoring a layout
+        # also restores its original PencilArray and any plan tied to that pencil.
+        endpoints = Dict{Tuple, PencilArrays.PencilArray}
+        grids = Base.ismutable(field) ? get!(endpoints, field_grids, field) : endpoints()
+        grids[source_decomp] = src
+        dest = get(grids, dest_decomp, nothing)
+        if dest === nothing || !_matching_transpose_grid(dest, src)
+            dest_pen = create_transpose_pencil(dist, src_pen, dest_decomp)
+            dest = grids[dest_decomp] = PencilArrays.PencilArray{eltype(src)}(undef, dest_pen, PencilArrays.extra_dims(src)...)
         end
-        gshape = global_shape(field.domain)
-
-        # Create PencilArray for source (create_pencil returns PencilArray, not Pencil)
-        src_pa = create_pencil(dist, gshape, source_decomp; dtype=eltype(grid_data))
-
-        # Extract the Pencil from the PencilArray to create transpose pencil
-        src_pencil_obj = PencilArrays.pencil(src_pa)
-        dest_pencil_obj = create_transpose_pencil(dist, src_pencil_obj, dest_decomp)
-
-        # Create destination PencilArray from the transposed Pencil
-        dest_pa = PencilArrays.PencilArray{eltype(grid_data)}(undef, dest_pencil_obj)
-
-        copyto!(parent(src_pa), grid_data)
-
-        push!(src_arrays, src_pa)
-        push!(dest_arrays, dest_pa)
+        push!(src_arrays, src)
+        push!(dest_arrays, dest)
         push!(included_field_indices, field_idx)
     end
 

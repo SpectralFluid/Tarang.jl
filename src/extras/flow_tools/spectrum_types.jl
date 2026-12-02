@@ -85,12 +85,41 @@ P = power_spectrum(field, binning=CustomBinning(edges))
 """
 CustomBinning(bin_edges::Vector{<:Real}) = SpectrumBinning(:custom, 0.0, length(bin_edges)-1, Float64.(bin_edges))
 
-struct WavenumberInfo
+# Keep the logical grid shape while storing only the one-dimensional axes.
+struct _WavenumberMagnitudes{N} <: AbstractArray{Float64,N}
+    vectors::NTuple{N,Vector{Float64}}
+end
+Base.size(grid::_WavenumberMagnitudes) = map(length, grid.vectors)
+@inline function Base.getindex(grid::_WavenumberMagnitudes{N}, i::Vararg{Int,N}) where N
+    @boundscheck checkbounds(grid, i...)
+    return sqrt(sum(map((v, j) -> (@inbounds abs2(v[j])), grid.vectors, i)))
+end
+
+struct _WavenumberAxis{D,N} <: AbstractArray{Float64,N}
+    vector::Vector{Float64}
+    shape::NTuple{N,Int}
+end
+Base.size(grid::_WavenumberAxis) = grid.shape
+@inline function Base.getindex(grid::_WavenumberAxis{D,N}, i::Vararg{Int,N}) where {D,N}
+    @boundscheck checkbounds(grid, i...)
+    return @inbounds grid.vector[i[D]]
+end
+
+struct WavenumberInfo{M<:AbstractArray{Float64},X<:AbstractArray{Float64},Y<:AbstractArray{Float64},Z}
     kmax::Int
-    k_magnitudes::Array{Float64}
-    kx_grid::Array{Float64}
-    ky_grid::Array{Float64}
-    kz_grid::Union{Array{Float64}, Nothing}
+    k_magnitudes::M
+    kx_grid::X
+    ky_grid::Y
+    kz_grid::Z
     domain_size::Tuple{Vararg{Float64}}
     fourier_shape::Tuple{Vararg{Int}}
+end
+
+# Accept the convertible numeric inputs supported by the original concrete
+# constructor while allowing native lazy Float64 grids to pass through intact.
+function WavenumberInfo(kmax, magnitudes, x, y, z, lengths, shape)
+    grid(a) = convert(AbstractArray{Float64}, a)
+    return WavenumberInfo(Int(kmax), grid(magnitudes), grid(x), grid(y),
+                          isnothing(z) ? nothing : grid(z), Tuple(Float64.(lengths)),
+                          Tuple(Int.(shape)))
 end

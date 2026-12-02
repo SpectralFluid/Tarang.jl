@@ -71,6 +71,121 @@ function _f32_rayleigh_benard(arch, T; Nx, Nz=12, ts, steps=4)
     end
 end
 
+function check_scaled_field_diagnostics(arch)
+    @testset "Scaled initialization, full spectra and complex velocity" begin
+        dom = PeriodicDomain(16, 16; device=arch, dtype=Float32)
+        try
+            velocity = VectorField(dom, "velocity")
+            set_scales!(velocity, 1.5)
+            set!(velocity, ((x,y) -> cos(5x), (x,y) -> 0f0))
+            grid = Array(grid_data!(velocity[1]))
+            @test size(grid) == (24,24)
+            expected = Float32[cospi(10i / 24) for i in 0:23, j in 0:23]
+            @test grid ≈ expected atol=5f-6
+
+            for (spectrum, field) in ((energy_spectrum, velocity), (power_spectrum, velocity[1]))
+                full = spectrum(field; radial_average=false)
+                limited = spectrum(field; radial_average=false, max_wavenumber=2)
+                radial = spectrum(field)
+                expected_power = zeros(length(radial.power))
+                expected_counts = zeros(Int, length(radial.power))
+                for (k, p) in full
+                    bin = searchsortedlast(radial.bin_edges, hypot(k...))
+                    1 <= bin <= length(expected_power) || continue
+                    expected_power[bin] += p
+                    expected_counts[bin] += 1
+                end
+                for i in eachindex(expected_power)
+                    expected_counts[i] == 0 && continue
+                    expected_power[i] *= 2π * radial.k[i] / expected_counts[i]
+                end
+                @test radial.bin_counts == expected_counts
+                @test radial.power ≈ expected_power rtol=5f-6
+                @test argmax(full) == (5.0, 0.0)
+                @test !haskey(limited, (5.0, 0.0))
+                @test all(k -> hypot(k...) <= 2, keys(limited))
+                @test maximum(values(limited)) < maximum(values(full)) * 1f-8
+            end
+        finally
+            close(dom.dist)
+        end
+
+        complex_dom = PeriodicDomain(8, 8; device=arch, dtype=ComplexF32)
+        try
+            velocity = VectorField(complex_dom, "complex_velocity")
+            set!(velocity[1], ComplexF32(im))
+            set!(velocity[2], ComplexF32(0))
+            @test Tarang.reynolds_number(velocity, 1.0) ≈ 1.0
+            @test total_kinetic_energy(velocity) ≈ Float32(2π^2)
+        finally
+            close(complex_dom.dist)
+        end
+    end
+end
+
+function check_device_rolling_pickup(arch)
+    function heat_solver(initial)
+        domain = PeriodicDomain(16; device=arch, dtype=Float32)
+        u = ScalarField(domain, "u")
+        set!(u, initial)
+        problem = InitialValueProblem([u])
+        add_equation!(problem, "dt(u) - 0.2*lap(u) = 0")
+        return InitialValueSolver(problem, RK222(); dt=0.025)
+    end
+
+    @testset "Rolling checkpoint and pickup on the device" begin
+        mktempdir() do dir
+            path = joinpath(dir, "heat")
+            initial(x) = sin(x) + 0.25 * cos(2x)
+            reference = heat_solver(initial)
+            history = Dict{Int,Tuple{Float64,Vector{Float32}}}()
+            try
+                function record_step(s)
+                    history[s.iteration] = (s.sim_time, Array(grid_data!(only(s.state))))
+                end
+                run!(reference; stop_iteration=7, progress=false, callbacks=[(1, record_step)])
+                @test maximum(abs, history[7][2] .- history[1][2]) > 0.01f0
+            finally
+                close(only(reference.state).dist)
+            end
+
+            first_run = heat_solver(initial)
+            try
+                add_checkpointer!(first_run, Checkpointer(path; interval=2))
+                for stop_iteration in (2, 5)
+                    run!(first_run; stop_iteration, progress=false)
+                    @test readdir(dir) == ["heat.nc"]
+                end
+            finally
+                close(only(first_run.state).dist)
+            end
+
+            resumed = heat_solver(-7f0)
+            try
+                add_checkpointer!(resumed, Checkpointer(path; interval=2))
+                iterations = Int[]
+                function compare_step(s)
+                    push!(iterations, s.iteration)
+                    expected_time, expected_grid = history[s.iteration]
+                    @test s.sim_time == expected_time
+                    @test Array(grid_data!(only(s.state))) ≈ expected_grid atol=4f-6 rtol=4f-6
+                end
+                run!(resumed; pickup=true, stop_iteration=7, progress=false, callbacks=[(1, compare_step)])
+                @test iterations == [5, 6, 7]
+                @test resumed.iteration == 7
+                @test Tarang.architecture(grid_data!(only(resumed.state))) == arch
+                @test readdir(dir) == ["heat.nc"]
+                # The most recent scheduled write was at step 6.
+                run!(resumed; pickup=true, stop_iteration=6, progress=false)
+                @test resumed.iteration == 6
+                compare_step(resumed)
+            finally
+                close(only(resumed.state).dist)
+            end
+        end
+    end
+end
+
 function check_float32_device_paths(arch)
     @testset "Float32-only device paths" begin
         @testset "vorticity-streamfunction constraint refresh" begin
@@ -101,6 +216,22 @@ function check_float32_device_paths(arch)
                 end
             end
             @test _f32_relerr(res[1], res[2]) < 1e-4
+        end
+
+        @testset "Scaled volume quadrature and view reductions" begin
+            _f32_on_both(arch) do dist, dom, velocity
+                q = ScalarField(dom, "q")
+                problem = InitialValueProblem([q])
+                add_equation!(problem, "dt(q) = 0")
+                flow = GlobalFlowProperty(InitialValueSolver(problem, RK222()))
+                add_property!(flow, q, "q")
+                set_scales!(q, (1.5, 2))
+                fill!(grid_data!(q), 1f0)
+                @test volume_integral(flow, "q") ≈ Float32((2π)^2)
+                @test volume_average(flow, "q") ≈ 1f0
+                selection = view(on_architecture(dist.architecture, Float32[-100,3,4,200]), 2:3)
+                @test (global_min(dist, selection), global_max(dist, selection), global_sum(dist, selection)) == (3,4,7)
+            end
         end
 
         @testset "CFL timestep" begin

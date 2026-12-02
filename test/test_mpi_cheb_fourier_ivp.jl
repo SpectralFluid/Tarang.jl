@@ -157,5 +157,32 @@ const BMAX_REF_MS  = 1.4302790931715417
     @test isapprox(sumsq, SUMSQ_REF_MS; atol=1e-6)
 end
 
+@testset "Distributed full-field algebraic forcing (rank=$rank)" begin
+    coords = CartesianCoordinates("z", "x")
+    dist = Distributor(coords; dtype=Float64, device=CPU())
+    z = ChebyshevT(coords["z"]; size=8, bounds=(0.0, 1.0))
+    x = RealFourier(coords["x"]; size=8, bounds=(0.0, 2π))
+    dom = Domain(dist, (z, x))
+    u, q, f = (ScalarField(dom, n) for n in ("u", "q", "f"))
+    set!(f, (z,x) -> 1 + z*cos(x))
+    copyto!(grid_data!(q), grid_data!(f))
+    problem = InitialValueProblem([u,q])
+    add_parameters!(problem; f)
+    add_equation!(problem, "dt(u) + u - q = 0")
+    add_equation!(problem, "q = f")
+    solver = InitialValueSolver(problem, RK222(); dt=0.1)
+    expected = copy(_loc(f))
+    step!(solver)
+    grid_data!(q); grid_data!(u)
+    @test _loc(q) ≈ expected
+    @test _loc(u) ≈ 0.09519953635866225 .* expected
+
+    set!(f, (z,x) -> 2 - z*sin(2x))
+    expected = copy(_loc(f))
+    step!(solver)
+    grid_data!(q)
+    @test _loc(q) ≈ expected
+end
+
 MPI.Barrier(comm)
 MPI.Finalized() || MPI.Finalize()

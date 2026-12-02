@@ -209,11 +209,8 @@ dist = Distributor(coords; mesh=(4, 1))
 dist = Distributor(coords; mesh=(4,))
 ```
 
-A mesh whose rank *equals* the domain dimension decomposes every axis and leaves nothing
-local to transform. On a 2D domain, `mesh=(2, 2)` at np=4 is a hard error:
-
-> `PencilFFT plan creation failed with 4 MPI processes. Local FFTW fallback would produce
-> incorrect results.`
+On four ranks, building a 2D spectral domain with `mesh=(2, 2)` raises an
+`ArgumentError` because PencilFFTs requires at least one local axis.
 
 Unless you have a specific reason, **omit `mesh=`**: the auto mesh is `(nprocs,)` for a 2D
 domain and a balanced 2D mesh for a 3D domain (at np=4: `(2, 2)`).

@@ -30,6 +30,7 @@ _current_device_id() = (AMDGPU.device_id(), AMDGPU.stream())
 _dct_cache_device_id(arch::ROCGPU) = (AMDGPU.device_id(arch.device), AMDGPU.stream())
 
 _device_token(dev) = (:amdgpu, AMDGPU.device_id(dev))
+_device_ordinal(dev) = AMDGPU.device_id(dev) - 1
 _execution_queue() = AMDGPU.stream()
 
 include("amdgpu/architecture.jl")

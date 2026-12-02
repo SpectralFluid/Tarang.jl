@@ -57,7 +57,7 @@ For AMD, install AMDGPU.jl alongside Tarang and run the ROCm validation in that 
 
 ```sh
 julia --project=. test/run_amdgpu_ci.jl --require-device
-mpiexec -n 2 julia --project=. test/run_amdgpu_ci.jl --require-device
+mpiexecjl --project=. -n 2 julia test/run_amdgpu_ci.jl --require-device
 ```
 
 The second command requires ROCm-aware MPI. CPU-only CI runs the same script without the flag to check dispatch, FFT layouts, and MPI pencil decomposition.
@@ -196,8 +196,11 @@ CPU tests run on **GitHub Actions** for every push and pull request:
 - the optional CPU feature tests (`TARANG_ONLY_OPTIONAL_TESTS=true`);
 - the MPI suite via `test/run_mpi_ci.jl` at 1, 2, and 4 ranks.
 
-GPU tests cannot run on GitHub-hosted runners (no NVIDIA GPU), so they run on
-**Buildkite**, defined in `.buildkite/pipeline.yml`:
+GitHub Actions checks CUDA extension loading, exercises AMD extension and
+FFT layout paths without a device, and runs the Metal extension on macOS.
+The Metal job also runs numerical tests when the runner exposes a functional GPU.
+
+CUDA hardware tests run on **Buildkite**, defined in `.buildkite/pipeline.yml`:
 
 - a single-GPU job (`test/run_gpu_ci.jl`) on Julia 1.10/1.11/1.12.
 

@@ -201,6 +201,128 @@ function _decay_solver(stepper; dt=0.02)
     return InitialValueSolver(problem, stepper; dt)
 end
 
+@testset "Restart from a selected checkpoint generation" begin
+    mktempdir() do dir
+        stem = joinpath(dir, "flow.v1")
+        writer = _decay_solver(RK222())
+        reader = _decay_solver(RK222())
+        @test_throws ArgumentError restart!(reader, stem)
+        for i in 1:10
+            step!(writer)
+            i in (2, 10) && save_state(writer, "$(stem)_iteration$i")
+        end
+        # These entries do not belong to the published series.
+        mkdir("$(stem)_iteration11.tarang-publish")
+        touch("$(stem)_iteration20.nc.partial")
+        touch("$(stem)_iteration0100.nc")
+        touch("$(stem)_other_iteration100.nc")
+
+        @test restart!(reader, stem * ".nc") === reader
+        @test (reader.iteration, reader.sim_time, reader.dt) ==
+              (writer.iteration, writer.sim_time, writer.dt)
+        @test grid_data!(only(reader.state)) == grid_data!(only(writer.state))
+        lockdir = mkdir("$(stem)_iteration10.tarang-publish")
+        previous = joinpath(lockdir, "previous.nc")
+        mv("$(stem)_iteration10.nc", previous)
+        restart!(reader, stem)
+        @test reader.iteration == 10
+        mv(previous, "$(stem)_iteration10.nc")
+        restart!(reader, stem; iteration=2)
+        @test reader.iteration == 2
+        old_data = copy(grid_data!(only(reader.state)))
+        old_clock = (reader.iteration, reader.sim_time, reader.dt)
+        @test_throws ArgumentError restart!(reader, stem; iteration=-1)
+        @test_throws ArgumentError restart!(reader, stem; iteration=true)
+        @test_throws Exception restart!(reader, stem; iteration=9)
+
+        latest_file = "$(stem)_iteration10.nc"
+        for (key, value, original) in (("dt", NaN, writer.dt), ("dt", 0.0, writer.dt),
+                                       ("sim_time", Inf, writer.sim_time), ("iteration", -1, 10))
+            Tarang.ncputatt(latest_file, "global", Dict(key => value))
+            @test_throws ErrorException restart!(reader, stem)
+            @test (reader.iteration, reader.sim_time, reader.dt) == old_clock
+            @test grid_data!(only(reader.state)) == old_data
+            Tarang.ncputatt(latest_file, "global", Dict(key => original))
+        end
+
+        cp("$(stem)_iteration10.nc", "$(stem)_iteration11.nc")
+        @test_throws ErrorException restart!(reader, stem)
+        write("$(stem)_iteration11.nc", "corrupt")
+        @test_throws Exception restart!(reader, stem)
+        @test (reader.iteration, reader.sim_time, reader.dt) == old_clock
+        @test grid_data!(only(reader.state)) == old_data
+        restart!(reader, stem; iteration=10)
+        @test reader.iteration == 10
+    end
+end
+
+@testset "checkpointers write only completed scheduled iterations" begin
+    mktempdir() do dir
+        solver = _decay_solver(RK222())
+        reference = _decay_solver(RK222())
+        base = joinpath(dir, "decay")
+        writer = Checkpointer(base * ".nc"; interval=2)
+        @test_throws ArgumentError Checkpointer(base; interval=0)
+        @test_throws ArgumentError Checkpointer(".nc")
+        @test add_checkpointer!(solver, writer) === writer
+        add_checkpointer!(solver, writer)
+        @test length(solver.checkpointers) == 1
+        add_checkpointer!(solver, Checkpointer(joinpath(dir, "more"); interval=3, overwrite=false))
+
+        @test_throws ArgumentError step!(solver, 0.0)
+        @test isempty(readdir(dir))
+        step!(solver)
+        @test isempty(readdir(dir))
+        step!(solver)
+        checkpoint = base * ".nc"
+        @test readdir(dir) == [basename(checkpoint)]
+        restored = _decay_solver(RK222())
+        load_state!(restored, checkpoint)
+        @test (restored.iteration, restored.sim_time, restored.dt) ==
+              (solver.iteration, solver.sim_time, solver.dt)
+        @test grid_data!(only(restored.state)) ≈ grid_data!(only(solver.state))
+
+        run!(solver; stop_iteration=4, progress=false)
+        for _ in 1:4
+            step!(reference)
+        end
+        @test grid_data!(only(solver.state)) ≈ grid_data!(only(reference.state))
+        @test readdir(dir) == ["decay.nc", "more_iteration3.nc"]
+        load_state!(restored, checkpoint)
+        @test restored.iteration == 4
+        @test grid_data!(only(restored.state)) ≈ grid_data!(only(reference.state))
+    end
+end
+
+@testset "rolling saves reuse coefficient staging across distinct fields" begin
+    mktempdir() do dir
+        domain = PeriodicDomain(32)
+        u, v = ScalarField(domain, "u"), ScalarField(domain, "v")
+        prob = InitialValueProblem([u, v])
+        add_equation!(prob, "dt(u) = 0")
+        add_equation!(prob, "dt(v) = 0")
+        solver = InitialValueSolver(prob, RK222(); dt=0.01)
+        previous_work = nothing
+        for amplitude in (1.0, 3.0)
+            set!(u, x -> amplitude * sin(x))
+            set!(v, x -> -2amplitude * cos(2x))
+            expected = map(f -> copy(grid_data!(f)), (u, v))
+            coeffs = map(f -> copy(coeff_data!(f)), (u, v))
+            path = save_state(solver, joinpath(dir, "rolling"))
+            for (i, f) in enumerate((u, v))
+                @test f.current_layout === :c
+                @test get_coeff_data(f) == coeffs[i]
+                @test Tarang.ncread(path, f.name) ≈ expected[i]
+            end
+            work = solver.checkpoint_workspace.field
+            @test work !== u && work !== v
+            isnothing(previous_work) || @test work === previous_work
+            previous_work = work
+        end
+        @test readdir(dir) == ["rolling.nc"]
+    end
+end
+
 @testset "Failed replacement preserves the last complete checkpoint" begin
     mktempdir() do dir
         # The non-ASCII stem exercises character-safe suffix handling. On Windows the
@@ -216,13 +338,46 @@ end
         u = ScalarField(PeriodicDomain(8; dtype=ComplexF64), "u")
         problem = InitialValueProblem([u])
         add_equation!(problem, "dt(u) = 0")
-        @test_throws Exception save_state(InitialValueSolver(problem, RK111(); dt=0.1), path)
+        failing = InitialValueSolver(problem, RK111(); dt=0.1)
+        add_checkpointer!(failing, Checkpointer(path))
+        @test_throws Exception run!(failing; stop_iteration=0, checkpoint_at_end=true, progress=false)
         @test readdir(dir) == [stem * ".nc"]
         @test read(written) == saved
         restored = _decay_solver(RK222())
         load_state!(restored, written)
         @test (restored.sim_time, restored.iteration) == (source.sim_time, source.iteration)
         @test grid_data!(only(restored.state)) == grid_data!(only(source.state))
+    end
+end
+
+@testset "Interrupted publication and a rolling read overlapping replacement" begin
+    mktempdir() do dir
+        stem = joinpath(dir, "rolling")
+        writer = _decay_solver(RK222())
+        saved = save_state(writer, stem)
+        journal = mkdir(stem * ".tarang-publish")
+        mv(saved, joinpath(journal, "previous.nc"))
+        step!(writer)
+        save_state(writer, stem)
+        @test readdir(dir) == ["rolling.nc"]
+        # A job can also be killed while it is still writing the staged slabs.
+        partial = mkpath(joinpath(stem * ".tarang-publish", "writing"))
+        write(joinpath(partial, "partial.nc"), "unfinished")
+        save_state(writer, stem)
+        @test readdir(dir) == ["rolling.nc"]
+        attempts = Ref(0)
+        dist = only(writer.state).dist
+        iteration = Tarang._read_checkpoint_generation(dist, stem) do stem
+            attempts[] += 1
+            clock = Tarang._checkpoint_clock(Tarang.open_slab_source(stem), stem)
+            if attempts[] == 1
+                step!(writer)
+                save_state(writer, stem)
+            end
+            clock.iteration
+        end
+        @test attempts[] == 2
+        @test iteration == writer.iteration == 2
     end
 end
 
@@ -281,56 +436,109 @@ end
     @test get_grid_data(second_half.state[1]) ≈ reference atol=1e-13
 end
 
-@testset "a multistep restart warns that it re-seeds" begin
-    dir = mktempdir()
-    path = joinpath(dir, "chk")
-    a = _decay_solver(SBDF4())
-    for _ in 1:12
-        step!(a, 0.02)
-    end
-    save_state(a, path)
+@testset "multistep restart preserves accepted time levels and variable step sizes" begin
+    mktempdir() do dir
+        for scheme in (CNAB2, Tarang.MCNAB2, Tarang.CNLF2, SBDF2, SBDF3, SBDF4,
+                       Tarang.ETD_CNAB2, Tarang.ETD_SBDF2, Tarang.DiagonalIMEX_SBDF2)
+            writer = _decay_solver(scheme())
+            for dt in (0.018, 0.023, 0.021, 0.019, 0.025)
+                step!(writer, dt)
+            end
+            path = save_state(writer, joinpath(dir, "θ", string(scheme)))
+            restored = _decay_solver(scheme())
+            load_state!(restored, path)
+            @test restored.timestepper_state.dt_history == writer.timestepper_state.dt_history
+            for dt in (0.022, 0.017)
+                step!(writer, dt)
+                step!(restored, dt)
+            end
+            @test grid_data!(only(restored.state)) == grid_data!(only(writer.state))
+        end
 
-    b = _decay_solver(SBDF4())
-    @test_logs (:warn, r"SBDF4") match_mode=:any load_state!(b, path)
-    @test b.iteration == a.iteration
+        writer = _decay_solver(SBDF4())
+        step!(writer)  # Checkpoint during startup, before the longer history exists.
+        path = save_state(writer, joinpath(dir, "startup"))
+        restored = _decay_solver(SBDF4())
+        load_state!(restored, path)
+        for dt in (0.012, 0.017, 0.025, 0.024)
+            step!(writer, dt)
+            step!(restored, dt)
+        end
+        @test grid_data!(only(restored.state)) == grid_data!(only(writer.state))
+
+        previous = restored.timestepper_state
+        clock = (restored.iteration, restored.dt, restored.sim_time)
+        values = copy(grid_data!(only(restored.state)))
+        bytes = Tarang.ncread(path, Tarang._HISTORY_VAR)
+        bytes[end] = xor(bytes[end], Int8(1))
+        Tarang.ncwrite(bytes, path, Tarang._HISTORY_VAR)
+        @test_throws ErrorException load_state!(restored, path)
+        @test restored.timestepper_state === previous
+        @test (restored.iteration, restored.dt, restored.sim_time) == clock
+        @test grid_data!(only(restored.state)) == values
+    end
 end
 
-# --- Fix round: Finding 1 -- the multistep restart warning must fire once
-# PER SCHEME, not once per process.
-#
-# `@warn ... maxlog=1` with no `_id` dedups by macro-expansion CALLSITE, not
-# by message content: there is exactly one `@warn` callsite in
-# `_warn_multistep_restart` serving every scheme, so the first multistep
-# restart a process performs was the only one that would ever warn -- a
-# different scheme, or the same scheme on a different solver, restarted
-# silently for the rest of the session. The fix tags the warning with
-# `_id=Symbol(:multistep_restart_, scheme)` so each scheme gets its own
-# dedup identity.
-#
-# This test deliberately uses schemes not exercised by any earlier testset
-# in this file (RK222 above is not multistep; SBDF4 above already used its
-# one warning) so that a warning here is real evidence of per-scheme
-# identity working, not a stale pass left over from another test's restart.
-@testset "different multistep schemes each warn once on restart (per-scheme identity)" begin
-    dir = mktempdir()
-
-    path2 = joinpath(dir, "chk_sbdf2")
-    a2 = _decay_solver(SBDF2())
-    for _ in 1:12
-        step!(a2, 0.02)
+@testset "a changed model reseeds accepted tendencies" begin
+    function model(equation, rate)
+        u = ScalarField(PeriodicDomain(8), "u")
+        set!(u, x -> 1.0)
+        p = InitialValueProblem([u])
+        add_parameters!(p; rate)
+        add_equation!(p, equation)
+        return InitialValueSolver(p, CNAB2(); dt=0.05)
     end
-    save_state(a2, path2)
-    b2 = _decay_solver(SBDF2())
-    @test_logs (:warn, r"SBDF2") match_mode=:any load_state!(b2, path2)
-
-    path3 = joinpath(dir, "chk_sbdf3")
-    a3 = _decay_solver(SBDF3())
-    for _ in 1:12
-        step!(a3, 0.02)
+    mktempdir() do dir
+        equation = "dt(u) = -rate*u"
+        donor = model(equation, 1.0)
+        for _ in 1:3
+            step!(donor)
+        end
+        path = save_state(donor, joinpath(dir, "model"))
+        for target in (model("dt(u) = 0", 1.0), model(equation, 0.0))
+            @test_logs (:warn, r"re-seeds") load_state!(target, path)
+            @test target.timestepper_state === nothing
+            initial = copy(grid_data!(only(target.state)))
+            step!(target)
+            @test grid_data!(only(target.state)) ≈ initial
+        end
     end
-    save_state(a3, path3)
-    b3 = _decay_solver(SBDF3())
-    @test_logs (:warn, r"SBDF3") match_mode=:any load_state!(b3, path3)
+end
+
+@testset "an attached diagonal operator survives restart into a running solver" begin
+    mktempdir() do dir
+        writer = _decay_solver(SBDF2())
+        restored = _decay_solver(SBDF2())
+        for solver in (writer, restored)
+            step!(solver)
+            op = SpectralLinearOperator(only(solver.state), :laplacian; ν=0.1)
+            set_spectral_linear_operator!(solver, op)
+        end
+        for _ in 1:3
+            step!(writer)
+        end
+        path = save_state(writer, joinpath(dir, "operator"))
+        op = Tarang._get_spectral_linear_operator(restored)
+        load_state!(restored, path)
+        @test Tarang._get_spectral_linear_operator(restored) === op
+        step!(writer)
+        step!(restored)
+        @test grid_data!(only(restored.state)) == grid_data!(only(writer.state))
+    end
+end
+
+@testset "legacy checkpoints reseed with a scheme-specific warning" begin
+    mktempdir() do dir
+        donor = _decay_solver(RK222())
+        step!(donor)
+        path = save_state(donor, joinpath(dir, "legacy"))
+        for ts in (SBDF2(), SBDF3(), SBDF4(), Tarang.CNLF2())
+            target = _decay_solver(ts)
+            @test_logs (:warn, Regex(string(nameof(typeof(ts)), " restart re-seeds"))) load_state!(target, path)
+            @test target.iteration == donor.iteration
+            @test target.timestepper_state === nothing
+        end
+    end
 end
 
 # --- Final review wave: the clock attributes are REQUIRED ---
@@ -417,11 +625,6 @@ end
 # is affirmatively false for DiagonalIMEX_SBDF2 (its own docstring calls it a
 # multi-step method).
 #
-# This test is deliberately STATIC: it performs no restart, so it spends none
-# of the per-scheme `@warn ... _id` dedup identities that the testsets above
-# rely on (that dedup is process-global — see the note on
-# `_MULTISTEP_RESEED_STEPS`).
-
 @testset "every timestepper is classified as multistep-reseeding or one-step" begin
     all_schemes = sort(String[string(nameof(T)) for T in subtypes(Tarang.TimeStepper)
                              if isconcretetype(T)])
@@ -445,32 +648,6 @@ end
     @test Tarang._MULTISTEP_RESEED_STEPS["SBDF3"] == 2
     @test Tarang._MULTISTEP_RESEED_STEPS["SBDF4"] == 3
 
-end
-
-@testset "a newly-rostered multistep scheme warns, and the warning stops crediting DiagonalIMEX" begin
-    # CNLF2 (leapfrog: needs X^{n-1}) was absent from the roster and restarted
-    # in silence. It is used by no other testset in this file, so its
-    # process-global `_id` dedup identity is unspent here.
-    dir = mktempdir()
-    path = joinpath(dir, "chk_cnlf2")
-    a = _decay_solver(Tarang.CNLF2())
-    for _ in 1:12
-        step!(a, 0.02)
-    end
-    save_state(a, path)
-
-    b = _decay_solver(Tarang.CNLF2())
-    logger = Test.TestLogger()
-    Base.CoreLogging.with_logger(logger) do
-        load_state!(b, path)
-    end
-    warnings = [string(r.message) for r in logger.logs if r.level == Base.CoreLogging.Warn]
-    @test any(w -> occursin("CNLF2", w), warnings)
-    # The old text told the user "DiagonalIMEX_*" restarts exactly, which is
-    # false for DiagonalIMEX_SBDF2.
-    @test !any(w -> occursin("DiagonalIMEX_*", w), warnings)
-    @test any(w -> occursin("SBDF2 does NOT, including its internal diagonal implementation", w), warnings)
-    @test b.iteration == a.iteration
 end
 
 @testset "load_state! rejects a checkpoint from a different resolution" begin
@@ -566,6 +743,24 @@ function _cheb_tau_solver(stepper; dt=0.02, Nz=12, Nx=8, κ=0.1)
     return InitialValueSolver(problem, stepper; dt=dt)
 end
 
+@testset "checkpoint restores mixed-basis multistep rings" begin
+    mktempdir() do dir
+        writer = _cheb_tau_solver(SBDF3())
+        restored = _cheb_tau_solver(SBDF3())
+        for dt in (0.018, 0.020, 0.015, 0.022)
+            step!(writer, dt)
+        end
+        path = save_state(writer, joinpath(dir, "tau"))
+        load_state!(restored, path)
+        @test haskey(restored.timestepper_state.timestepper_data, :sp_multistep_F_rings)
+        for dt in (0.016, 0.021)
+            step!(writer, dt)
+            step!(restored, dt)
+        end
+        @test grid_data!(first(writer.state)) == grid_data!(first(restored.state))
+    end
+end
+
 @testset "checkpoint/restart round-trips a Chebyshev tau problem (zero-dim tau skip path)" begin
     dir = mktempdir()
     path = joinpath(dir, "chk")
@@ -643,4 +838,13 @@ end
     # Deleting arbitrary user files would be worse than failing: refuse loudly.
     @test_throws Exception save_state(a, path)
     @test isfile(joinpath(path, "unrelated.txt"))
+
+    target = mkdir(joinpath(dir, "archive"))
+    link = joinpath(dir, "linked")
+    write(joinpath(target, "linked_p0.nc"), "previous data")
+    symlink(target, link; dir_target=true)
+    @test_throws ErrorException save_state(a, link)
+    @test_throws ErrorException save_field(a.state[1], link)
+    @test islink(link)
+    @test read(joinpath(target, "linked_p0.nc"), String) == "previous data"
 end

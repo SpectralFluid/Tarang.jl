@@ -5,10 +5,12 @@ using Tarang: MPI, FFTW
 using .FFTW: fft, rfft
 using Random
 include("stochastic_forcing_layout_cases.jl")
+include("gpu_distributed_fft_cases.jl")
 
 const roc = Base.get_extension(Tarang, :TarangAMDGPUExt)
 const comm = MPI.COMM_WORLD
 include("gpu_workspace_cases.jl")
+include("gpu_float32_cases.jl")
 
 @testset "AMDGPU extension" begin
     @test roc !== nothing
@@ -160,8 +162,13 @@ if has_amdgpu()
     finally
         MPI.free(node)
     end
+    check_distributed_fft_precision(arch, comm, (Float32, Float64))
+    check_gpu_halo_buffers(arch, comm)
     if MPI.Comm_size(comm) == 1
         @testset "AMD GPU numerical checks" begin
+            check_scaled_field_diagnostics(arch)
+            check_device_rolling_pickup(arch)
+            check_device_constraint_cases(arch)
             check_forcing_grid_registration(arch)
             check_gpu_workspace_cases(arch, roc, () -> AMDGPU.alloc_stats.alloc_bytes)
             sample = AMDGPU.zeros(Float32, 8, 12)

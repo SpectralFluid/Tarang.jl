@@ -246,7 +246,7 @@ close!(handler)
 This writes `output/manual_s1/manual_s1.nc` holding three records — the initial state and iterations
 5 and 10.
 
-#### merge_netcdf_files
+#### [`merge_netcdf_files`](@id analysis-merge-netcdf)
 
 Reconstruct the **per-process** files written under MPI into one global file. Serial output is
 already a single file, so there is nothing to merge.
@@ -322,10 +322,9 @@ Exported builders: `grad`/`Gradient`, `divergence`/`Divergence`, `curl`/`Curl`,
 `lap`/`Laplacian` (and the Unicode `∇`, `Δ`), plus `Differentiate(field, coord, order)`
 for a single-axis derivative.
 
-!!! warning "Prefer operator objects over string expressions"
-    `add_task!` also accepts a string (`add_task!(h, "u*u")`), but the string parser handles only
-    the most trivial cases and fails **silently** — a string task typically lands in the file as a
-    length-1 array of zeros instead of the field. Build operator objects instead.
+Field names and scalar derivatives such as `"∂x(T)"` also work as string tasks.
+Pass products as operator objects, as shown above. Unresolved string expressions
+can produce a zero-filled variable.
 
 ### Reduction tasks
 
@@ -480,7 +479,7 @@ run!(solver; stop_time=t_end, cfl=cfl, log_interval=100)
 ### Merging Parallel Output
 
 After a simulation with MPI, reconstruct the per-rank files from the handler's output root
-(see [merge_netcdf_files](#merge_netcdf_files)):
+(see [`merge_netcdf_files`](@ref analysis-merge-netcdf)):
 
 ```julia
 if MPI.Comm_rank(MPI.COMM_WORLD) == 0

@@ -189,20 +189,27 @@ Concretely, for RK222 (`γ = 1 − 1/√2 ≈ 0.293`), the naive formula enforce
 rhs = M*X_n + dt * Σ (A^E[i,j]*F_j − A^I[i,j]*L*X_j)
 
 # Override BC rows with the correct direct-enforcement value:
-for r in sp.bc_rows
+for r in sp.constraint_rows
     rhs[r] = dt * a_ii * F_BC[r]
 end
 ```
 
-After this override, the stage solve `(M + dt·a_ii·L)·X = rhs` gives `dt·a_ii·L_row·X = dt·a_ii·F_BC` → `L_row·X = F_BC` directly, at every stage. Since the singular-`M` final-update path keeps the last stage's value, this guarantees the BC is correctly enforced in the final solution.
+Each implicit stage solves `(M + dt·a_ii·L)·X = rhs`. On the selected rows
+this gives `L_row·X = F_BC`. The final update also enforces the constraints
+at the end of the step.
 
-`sp.bc_rows` comes from the subproblem builder's equation-size classification (rows with `eq_size < Nz` — small algebraic rows like wall BCs and gauge constraints). The override only touches those rows; larger `Nz`-sized algebraic rows like `trace(grad_u) + tau_p = 0` (continuity) have `F = 0` and ride the normal accumulation path without issue.
+The subproblem solver identifies algebraic rows from zero rows in the mass
+matrix. This includes wall conditions, gauge constraints, and full-field
+equations such as `q = f`, where `f` can be a constant or a spatially varying
+parameter field.
 
 `step_subproblem_multistep!` does the same thing for CNAB / SBDF — the override coefficient there is `b[0]` (the implicit-diagonal coefficient of the multistep formula) instead of `dt·a_ii`, but the mechanism is identical.
 
 ### Time- and space-dependent BCs
 
-For BCs that vary with time (`T(z=0) = sin(t)`) or space (`T(z=0) = sin(2πx/Lx)`) or both, the stepper refreshes the BC F value **before each stage solve**:
+For wall data that vary in time, such as `T(z=0) = sin(t)`, the stepper
+refreshes the boundary values at the implicit stage times. Spatial wall
+profiles that stay fixed in time can reuse values computed during setup.
 
 1. `update_time_dependent_bcs!(bc_manager, t + c[i]·dt)` — evaluates the BC expression string at the stage time.
 2. `_apply_bc_values_to_equations!(solver, stage_time)` — writes the fresh value into `equation_data[eq_idx]["F"]` (as `ConstantOperator` for scalar values or `ArrayOperator` for spatially-varying ones).

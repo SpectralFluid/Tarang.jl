@@ -367,11 +367,13 @@ Applying `Differentiate` to a `VectorField` operates component-wise — each com
 ```julia
 # Differentiate(VectorField, coord) works component-wise
 # e.g. ∂z(u) differentiates each component of u with respect to z
-add_bc!(problem, "∂z(u)(z=0) = 0")   # stress-free BC for a vector field
+add_bc!(problem, "∂z(u)(z=0) = 0")   # homogeneous Neumann BC on every component
 add_bc!(problem, "∂z(u)(z=1) = 0")
 ```
 
-This means you can apply `∂z`, `∂x`, etc. directly to vector fields in equations and boundary conditions without manually indexing components. Note that boundary conditions must be declared with `add_bc!`, not `add_equation!` — see [Boundary Conditions](../tutorials/boundary_conditions.md).
+Use `add_bc!` to register wall data with the boundary-condition manager. For
+an impermeable stress-free wall, impose zero normal velocity and zero normal
+derivative of the tangential velocity separately. See [Boundary Conditions](../tutorials/boundary_conditions.md).
 
 ## Implementation Details
 

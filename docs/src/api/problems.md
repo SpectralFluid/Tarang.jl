@@ -818,11 +818,12 @@ ensure_layout!(T, :c)
 run!(solver; stop_iteration=20, progress=false)
 ```
 
-!!! warning "This example is serial-only"
-    The `-u⋅∇(T)` / `-u⋅∇(u)` advection expands to a Chebyshev derivative on the
-    explicit side, which the distributed RHS cannot evaluate (each rank owns only
-    part of the Chebyshev spectrum). Under MPI the first step errors out. See
-    [Running with MPI](../getting_started/running_with_mpi.md).
+!!! note "Running this example"
+    Use one rank for the Fourier-first grid above. A distributed 2-D channel
+    needs a Chebyshev-first grid. The default MPI RHS compiler rejects explicit
+    wall-normal derivatives at solver construction. See [compiled RHS](@ref rhs-compilation)
+    for the supported CPU/MPI compatibility path and [Running with MPI](../getting_started/running_with_mpi.md)
+    for distributed grid layouts.
 
 ---
 

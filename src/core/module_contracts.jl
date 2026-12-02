@@ -30,6 +30,13 @@ abstract type Problem end
 
 abstract type AbstractNonlinearEvaluator end
 abstract type AbstractEvaluator end
+"""
+    _gpu_sparse_csr(A::SparseMatrixCSC, T::Type)
+
+Convert sparse matrix to GPU CSR format for cuSPARSE operations.
+"""
+function _gpu_sparse_csr end
+
 abstract type AbstractDistributedGPUConfig end
 abstract type AbstractTransposeComms end
 abstract type AbstractTransposeCounts end

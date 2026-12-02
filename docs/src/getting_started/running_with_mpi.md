@@ -30,13 +30,11 @@ launch the script directly.
 
 ### Process Mesh Configuration
 
-The process mesh determines how MPI processes are arranged. The one rule that governs every choice below:
-
-!!! warning "The mesh must have exactly one fewer dimension than the domain"
-    A parallel FFT needs at least one array axis to stay **local** on each rank. PencilArrays
-    decomposes the trailing `length(mesh)` axes, so a mesh whose rank equals the domain
-    dimension decomposes *every* axis and leaves nothing for the transform. A 2-D domain takes
-    a **1-D** mesh; a 3-D domain takes a **2-D** mesh.
+The examples below use the default CPU MPI backend, PencilArrays/PencilFFTs.
+Its grid layout distributes the trailing `length(mesh)` axes. A parallel FFT
+needs at least one whole axis on each rank. Use a slab mesh in 2D. In 3D, use
+either a slab that splits the last axis or a pencil mesh that splits the last two.
+For the explicit transpose backend, see [Domain Decomposition](../pages/parallelism.md#Domain-Decomposition).
 
 ```julia
 # 2D domain, 4 processes: slab decomposition (one axis split, one axis local)
@@ -54,8 +52,8 @@ to the equivalent slab mesh `(4,)`, so those forms work too. A genuine 2-D mesh 
 does **not**:
 
 ```julia
-dist = Distributor(coords; mesh=(2, 2))   # 2D domain, 4 ranks -> HARD ERROR
-# ERROR: PencilFFT plan creation failed with 4 MPI processes.
+dist = Distributor(coords; mesh=(2, 2))   # allowed for data distribution
+# Building a 2D spectral domain with this distributor raises an ArgumentError.
 ```
 
 !!! tip "Matching Process Count"
@@ -86,8 +84,8 @@ so that some ranks get one extra plane (a 10-point axis over 4 ranks gives local
 
 ### 3D Problems
 
-For 3D problems, Tarang.jl uses **pencil decomposition**: two axes are distributed while the
-third remains contiguous (local) on each rank, which is what makes the parallel FFT efficient.
+The default 3D mesh distributes the last two axes. An explicit slab mesh
+distributes only the last axis.
 
 ```julia
 # Square pencil mesh (for isotropic domains)
@@ -95,6 +93,9 @@ mesh=(8, 8)     # 64 processes
 
 # Anisotropic mesh
 mesh=(16, 4)    # 64 processes
+
+# Slab mesh
+mesh=(64,)      # 64 processes, last axis split
 ```
 
 **Rule of thumb**: match the mesh aspect ratio to the sizes of the two decomposed (trailing)
@@ -102,7 +103,7 @@ axes, so each rank's block is roughly cubic.
 
 ## Which Basis Layouts Work Under MPI
 
-### Pure Fourier — any dimension ≥ 2D
+### Pure Fourier in 2D and 3D
 
 ```julia
 coords = CartesianCoordinates("x", "y")
@@ -127,11 +128,8 @@ xb = RealFourier(coords["x"]; size=16, bounds=(0.0, 2π))
 domain = Domain(dist, (zb, xb))                    # Chebyshev FIRST
 ```
 
-Getting this wrong is a loud error, not a silent wrong answer:
-
-> `MPI mixed Fourier-Chebyshev: the decomposed (trailing) axis/axes [2] are non-Fourier (e.g.
-> Chebyshev), but PencilArrays decomposes the LAST 1 dimension(s) and a Chebyshev axis cannot be
-> decomposed ... Reorder your bases so the Chebyshev axis comes BEFORE the Fourier axes`
+Domain construction reports the offending axis if a trailing mesh dimension
+would split the Chebyshev grid.
 
 Because the Chebyshev axis must stay local, a 2-D Chebyshev–Fourier domain has exactly one
 decomposable axis and therefore only ever supports a 1-D mesh.
@@ -182,20 +180,22 @@ These all raise clear errors; none of them silently produce wrong answers.
 | **1D domains** | `MPI parallelization is not supported for 1D problems. 1D FFT requires global data access.` | Run 1D problems serially. |
 | **Pure-Chebyshev domains** | `MPI parallelization is not supported for pure Chebyshev domains.` | Needs at least one Fourier axis to decompose; run serially. |
 | **Chebyshev axis not first** | The "Reorder your bases" error above. | Put the Chebyshev axis first. |
-| **Mesh rank == domain rank** | `PencilFFT plan creation failed with N MPI processes.` | Use a mesh with one fewer dimension than the domain. |
-| **`set!(field, ::Function)`** | `DimensionMismatch` (it builds the *global* meshgrid and writes it into the *local* slab). | Use `local_grids(dist, bases...)` and broadcast into `get_grid_data(field)`. |
+| **Mesh leaves no local spectral axis** | Domain construction raises an `ArgumentError` about the process-mesh dimensionality. | Omit `mesh` or use a lower-dimensional mesh. |
 | **Resolution-changing `set_scales!`, `preset_scales!`, or `change_scales!`** | The operation throws before changing field metadata or storage; distributed transform plans have a fixed global shape. | Construct the field/domain at the required basis resolution. For nonlinear terms, use Tarang's automatic distributed padded dealiasing path. |
-| **Chebyshev derivative on the explicit (RHS) side** | First step errors: `Lazy RHS: cannot differentiate along the non-Fourier axis 1 (ChebyshevT) of a DISTRIBUTED field` | Move the term to the implicit (L) side. RHS derivatives along **Fourier** axes are fine. |
+| **Legendre, ChebyshevU or other Jacobi bases as distributed coupled axes** | MPI transform planning rejects these basis types. | Use a mixed `ChebyshevT`–Fourier domain or run those bases in serial. |
 
-The last one is worth spelling out: on a Chebyshev–Fourier domain, `-u⋅∇(u)` and `-u⋅∇(T)`
-expand to include `∂z`, so the classic 2D Rayleigh–Bénard / channel setup with advection runs
-in **serial only**. A nonlinearity whose derivatives are all along Fourier axes — e.g.
-`-b*∂x(b)` — runs distributed and matches serial to roundoff.
+On a Chebyshev-first domain, a linear implicit Chebyshev derivative and an
+explicit Fourier derivative such as `-b*∂x(b)` work with the default solver.
+An explicit Chebyshev derivative requires the interpreted RHS because the
+coefficient pencil splits that axis. The default MPI solver rejects uncompiled
+terms at construction. For example, `dt(q) = nu*lap(q)` can use
+`InitialValueSolver(problem, RK222(); dt=1e-4, rhs_fallback=:interpreted)`
+to evaluate derivatives on a grid pencil that holds the full Chebyshev axis.
 
 ## Setting Initial Conditions in Parallel
 
-`set!(field, ::Function)` is serial-only. The distributed-safe idiom uses the rank's *local*
-grid vectors:
+`set!(u, (x, y) -> sin(x) * cos(y))` evaluates the function at each rank's local
+coordinates. Use `local_grids` when you also need the coordinate vectors:
 
 ```julia
 xg, yg = local_grids(dist, xb, yb)
@@ -250,7 +250,7 @@ Example SLURM submission script:
 #SBATCH --partition=compute
 
 # Load modules
-module load julia/1.9
+module load julia/1.10
 module load openmpi/4.1
 
 # Set environment
@@ -282,7 +282,7 @@ Example PBS script:
 
 cd $PBS_O_WORKDIR
 
-module load julia/1.9
+module load julia/1.10
 module load openmpi/4.1
 
 export OMP_NUM_THREADS=1
@@ -301,9 +301,9 @@ qsub submit_tarang.pbs
 
 Tarang.jl automatically distributes work across MPI processes using PencilArrays. For balanced performance:
 
-1. **Divide the decomposed axes evenly**: `nprocs` should divide the size of the trailing axis
-   (2D) or of both trailing axes (3D); otherwise some ranks carry an extra plane.
-2. **Use power-of-2 process counts** when possible (4, 8, 16, 32, ...) — spectral sizes usually are.
+1. **Divide each distributed axis evenly** when possible. For a grid of size
+   `(Nx, Ny, Nz)` on `mesh=(Py, Pz)`, check that `Py` divides `Ny` and `Pz` divides `Nz`.
+2. **Compare candidate meshes** on the same problem to measure transpose and load-balancing costs.
 3. **Consider memory**: each process needs enough RAM for its subdomain.
 
 ### Checking Load Distribution
@@ -345,11 +345,12 @@ reduction operators are currently not supported on non-Intel architectures"*). R
 **local** storage and do one explicit collective, or use Tarang's helpers:
 
 ```julia
-comm = MPI.COMM_WORLD
-gd   = get_grid_data(u)
+comm = u.dist.comm
+gd   = grid_data!(u)
 
 # Correct: reduce the local slab, then one collective
-lmax = maximum(abs, parent(gd));  gmax = MPI.Allreduce(lmax, MPI.MAX, comm)
+lmax = maximum(abs, parent(gd); init=0.0)
+gmax = MPI.Allreduce(lmax, MPI.MAX, comm)
 
 # Correct: Tarang's helpers already do exactly that
 global_max(u)     # Float64
@@ -534,15 +535,11 @@ ERROR: ArgumentError: Mesh size 9 does not match number of processes 4
 mesh=(4, 2)  # 3D domain, requires 8 MPI ranks
 ```
 
-### PencilFFT Plan Creation Failed
+### No local axis for the FFT
 
-**Symptom**:
-
-```
-ERROR: PencilFFT plan creation failed with 4 MPI processes.
-```
-
-**Cause**: the mesh has as many dimensions as the domain, so no axis is left local for the FFT.
+For example, constructing a 2D spectral domain on `mesh=(2, 2)` raises
+`ArgumentError: Process-mesh dimensionality (2) must be less than spectral domain dimensionality (2)`.
+PencilFFTs needs a whole local axis for each transform stage.
 
 **Solution**: drop a mesh dimension — `(2, 2)` → `(4,)` on a 2-D domain — or omit `mesh=`.
 
@@ -550,7 +547,7 @@ ERROR: PencilFFT plan creation failed with 4 MPI processes.
 
 ### Optimal Process Count
 
-1. **Divide the decomposed axis evenly**: `nprocs | N_trailing` (2D), or both trailing axes (3D)
+1. Choose mesh factors that divide their respective distributed grid axes evenly.
 2. **Profile with different counts**: Try 4, 8, 16, 32 processes
 3. **Check scaling**: Plot speedup vs. process count
 4. **Consider communication**: More processes = more transpose traffic per FFT
@@ -580,6 +577,19 @@ mpiexecjl --project=. -n 32 julia script.jl
 ```
 
 ## Benchmarking
+
+From the repository root, run the CPU benchmark driver to compare a fixed
+periodic advection–diffusion problem at one, two, and four MPI ranks:
+
+```bash
+julia --project=. scripts/benchmark_cpu_parallel.jl results/mpi
+```
+
+The driver launches MPI workers, warms up each solver and writes
+`results/mpi/summary.toml`. Step times use the slowest rank in each sample.
+With its default settings the driver also compares the final field against
+the first rank count. Set `TARANG_BENCH_SHAPE` and `TARANG_BENCH_RANKS`
+to compare sizes and rank counts appropriate for your machine.
 
 ### Weak Scaling
 

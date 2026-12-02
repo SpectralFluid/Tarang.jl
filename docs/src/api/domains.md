@@ -359,7 +359,7 @@ function validate_domain(domain)
     @assert prod(dist.mesh) == dist.size
 
     # MPI decomposes the TRAILING axes: those must be Fourier
-    if dist.size > 1
+    if dist.size > 1 && dist.use_pencil_arrays
         ndecomp = length(dist.mesh)
         for basis in domain.bases[(end - ndecomp + 1):end]
             @assert basis isa FourierBasis "decomposed axis '$(basis.meta.element_label)' must be Fourier"
@@ -395,10 +395,9 @@ end
 
 ## Domains under MPI
 
-Nothing in the domain changes under MPI — the decomposition is entirely the distributor's job —
-but two rules are hard constraints.
+These rules apply to the default CPU backend, PencilArrays/PencilFFTs.
 
-### 1. The process mesh has one dimension fewer than the domain
+### 1. Keep at least one axis local
 
 PencilArrays decomposes the *trailing* axes and keeps the leading axis local for the FFT.
 
@@ -406,8 +405,9 @@ PencilArrays decomposes the *trailing* axes and keeps the leading axis local for
 |---|---|---|
 | 2D | omitted | `(2,)` at 2 ranks, `(4,)` at 4 ranks — a **1D** mesh |
 | 2D | `(nprocs,)` | works — same decomposition as the automatic mesh |
-| 2D | `(2, 2)` on 4 ranks | **hard error**: `PencilFFT plan creation failed with 4 MPI processes` |
+| 2D | `(2, 2)` on 4 ranks | Domain construction raises an `ArgumentError` because both axes would be split |
 | 3D | omitted | `(1, 2)` at 2 ranks, `(2, 2)` at 4 ranks — a **2D** mesh |
+| 3D | `(nprocs,)` | A slab mesh splitting only the last axis |
 
 A mesh whose rank equals the domain dimension decomposes *every* axis and leaves nothing local
 for the FFT. Just omit `mesh=` unless you have a specific reason to pin it.

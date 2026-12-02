@@ -138,10 +138,8 @@ end
 initialize_field!(T, (x, z) -> sin(x) * cos(z))
 ```
 
-`set!(field, ::Function)` is a shorthand for the same thing, but it is **serial
-only** — it builds the global meshgrid and throws a `DimensionMismatch` when the
-field is distributed. Use the `local_grids` form above in code that must run under
-MPI.
+`set!(T, (x, z) -> sin(x) * cos(z))` evaluates the same initializer on each
+rank's local grid at the field's current scale.
 
 ### Random Perturbations
 

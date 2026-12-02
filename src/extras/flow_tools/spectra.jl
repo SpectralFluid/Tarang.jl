@@ -61,6 +61,9 @@ function energy_spectrum(velocity::VectorField;
     # energy. Use the physical radial Nyquist (min over axes of each axis's max |k|).
     # Pass the field's distributor so the ceiling is reduced GLOBALLY across ranks
     # (identical num_bins on every rank -> matched MPI.Allreduce buffers below).
+    if !radial_average
+        return calculate_full_energy_spectrum(velocity, wavenumber_info, something(max_wavenumber, Inf))
+    end
     phys_kmax = _physical_radial_kmax(wavenumber_info, velocity.components[1].dist)
     if max_wavenumber === nothing
         max_wavenumber = phys_kmax
@@ -69,11 +72,7 @@ function energy_spectrum(velocity::VectorField;
     end
 
     # Calculate energy spectrum
-    if radial_average
-        return calculate_radial_energy_spectrum(velocity, wavenumber_info, max_wavenumber, binning)
-    else
-        return calculate_full_energy_spectrum(velocity, wavenumber_info, max_wavenumber)
-    end
+    return calculate_radial_energy_spectrum(velocity, wavenumber_info, max_wavenumber, binning)
 end
 
 """Validate and extract Fourier basis information"""
@@ -99,34 +98,7 @@ end
     wavenumber values for each local grid point using the PencilArray offsets.
     """
 function get_wavenumber_info(velocity::VectorField, fourier_axes::Vector{Int}, fourier_bases::Vector)
-
-    # Get domain information
-    domain = velocity.domain
-    domain_size = get_domain_size(domain)
-
-    # Get local spectral shape
-    fourier_shape = get_fourier_shape(velocity, fourier_axes)
-
-    # Get global index offsets for MPI mode
-    offsets = _get_pencil_array_offsets(velocity)
-
-    # Get global coefficient shape for proper wavenumber mapping
-    global_coeff_shape = _get_global_coeff_shape(velocity, fourier_bases)
-
-    # Calculate wavenumber grids with global indexing
-    kx_grid, ky_grid, kz_grid = calculate_wavenumber_grids_global(
-        fourier_bases, fourier_shape, domain_size, offsets, global_coeff_shape;
-        first_rfft=_spectrum_rfft_grid_size(first(velocity.components), 1, global_coeff_shape[1]) > 0
-    )
-
-    # Calculate wavenumber magnitudes
-    k_magnitudes = calculate_k_magnitudes(kx_grid, ky_grid, kz_grid)
-
-    # Determine maximum wavenumber (Nyquist limit) - use global shape
-    # CRITICAL: Pass fourier_bases to correctly handle RFFT sizing
-    kmax = calculate_kmax_global(global_coeff_shape, fourier_bases)
-
-    return WavenumberInfo(kmax, k_magnitudes, kx_grid, ky_grid, kz_grid, domain_size, fourier_shape)
+    return _spectrum_geometry(first(velocity.components), fourier_axes, fourier_bases, false)
 end
 
 """
@@ -154,7 +126,8 @@ function _physical_radial_kmax(wi::WavenumberInfo, dist=nothing)
     # (grid dimensionality is global), so the collective stays in lock-step.
     use_mpi = dist !== nothing && MPI.Initialized() && dist.size > 1
     _axis_kmax = function (grid)
-        m = (grid === nothing || isempty(grid)) ? -Inf : Float64(maximum(abs, grid))
+        axis = grid isa _WavenumberAxis ? grid.vector : grid
+        m = (axis === nothing || isempty(axis)) ? -Inf : Float64(maximum(abs, axis))
         return use_mpi ? MPI.Allreduce(m, MPI.MAX, dist.comm) : m
     end
     kmaxes = Float64[]
@@ -378,7 +351,7 @@ function _fft_index_to_wavenumber(idx::Int, N::Int)
 end
 
 """Calculate wavenumber magnitudes |k| = √(kx² + ky² + kz²)"""
-function calculate_k_magnitudes(kx_grid::Array{Float64}, ky_grid::Array{Float64}, kz_grid::Union{Array{Float64}, Nothing})
+function calculate_k_magnitudes(kx_grid::AbstractArray{Float64}, ky_grid::AbstractArray{Float64}, kz_grid::Union{AbstractArray{Float64}, Nothing})
     
     if kz_grid !== nothing
         # 3D case
@@ -410,16 +383,10 @@ Returns a NamedTuple with:
 """
 function calculate_radial_energy_spectrum(velocity::VectorField, wavenumber_info::WavenumberInfo,
                                           max_wavenumber::Real, binning::SpectrumBinning=LinearBinning())
-    ke_spectral = calculate_spectral_kinetic_energy(velocity)
-    return _radial_spectrum(ke_spectral, wavenumber_info, max_wavenumber, binning,
-                            velocity.dist, velocity.components[1].dist.comm)
+    return _radial_spectrum(Tuple(velocity.components), wavenumber_info, max_wavenumber, binning, 0.5)
 end
 
-# Shell binning and the full-spectrum dictionaries read the density one mode at a
-# time. On a device array that is scalar indexing — an error under CUDA, and where
-# it is allowed, one transfer per mode — so a device density is copied to the host
-# ONCE and binned there; binning is cheap next to that copy. Host densities,
-# including PencilArrays (the loops rely on their logical indexing), are used as is.
+# Full mode dictionaries are returned to the caller on the host.
 _host_density(density::AbstractArray) = _host_density(architecture(density), density)
 _host_density(::CPU, density::AbstractArray) = density
 _host_density(::GPU, density::AbstractArray) = on_architecture(CPU(), density)
@@ -435,38 +402,132 @@ function _logical_multiplier(coeffs::PencilArrays.PencilArray, host::AbstractArr
     return perm === nothing ? host : PermutedDimsArray(host, perm)
 end
 
-# Shared shell averaging for kinetic energy, scalar power, and vector magnitude.
-# The caller supplies the density with its own normalization and RFFT weights.
-function _radial_spectrum(density, wavenumber_info::WavenumberInfo,
-                          max_wavenumber::Real, binning::SpectrumBinning, dist, comm)
-    density = _host_density(density)
-    k_magnitudes = wavenumber_info.k_magnitudes
-    is_3d = wavenumber_info.kz_grid !== nothing
+# Store the coefficient indices contiguously by shell. A negative index marks
+# an RFFT mode whose conjugate partner must also contribute to its power.
+function _make_shell_plan(magnitudes::AbstractArray{T,N}, edges, perm, rfft_n, offset, arch, data) where {T,N}
+    sorted_edges = issorted(edges)
+    counts = zeros(Int, length(edges) - 1)
+    for idx in CartesianIndices(magnitudes)
+        shell = _find_bin(magnitudes[idx], edges, sorted_edges)
+        shell > 0 && (counts[shell] += 1)
+    end
+    Index = length(magnitudes) < typemax(Int32) ? Int32 : Int
+    starts = ones(Index, length(counts) + 1)
+    for shell in eachindex(counts)
+        starts[shell + 1] = starts[shell] + counts[shell]
+    end
+    indices = Vector{Index}(undef, starts[end] - 1)
+    next = copy(starts)
+    linear = LinearIndices(ntuple(d -> size(magnitudes, perm[d]), Val(N)))
+    last_interior = (rfft_n - 1) ÷ 2
+    for idx in CartesianIndices(magnitudes)
+        shell = _find_bin(magnitudes[idx], edges, sorted_edges)
+        shell == 0 && continue
+        i = linear[ntuple(d -> idx[perm[d]], Val(N))...]
+        k = idx[1] - 1 + offset
+        indices[next[shell]] = 1 <= k <= last_interior ? -i : i
+        next[shell] += 1
+    end
+    buffers = if arch isa GPU
+        W = _widest_real_type(data)
+        (; partial=similar(data, W, 64, length(counts)), out=similar(data, W, length(counts)),
+           lock=ReentrantLock())
+    end
+    # Retain the geometry whose identity is used for the bounded cache key.
+    return (; geometry=magnitudes, starts=to_architecture(arch, starts),
+            indices=to_architecture(arch, indices), counts, buffers)
+end
 
-    # Build bin edges based on binning mode
-    bin_edges = _build_bin_edges(binning, max_wavenumber)
-    num_bins = length(bin_edges) - 1
+@inline function _weighted_mode(components, signed_index, ::Type{W}) where W
+    i = abs(signed_index)
+    power = sum(map(a -> W(abs2(@inbounds a[i])), components))
+    return signed_index < 0 ? power + power : power
+end
 
-    # Initialize spectrum arrays
-    spectrum = zeros(Float64, num_bins)
-    bin_counts = zeros(Int, num_bins)
+function _sum_spectrum_shells(::CPU, plan, components, factor)
+    spectrum = zeros(Float64, length(plan.counts))
+    for shell in eachindex(spectrum)
+        total = 0.0
+        @inbounds for j in plan.starts[shell]:(plan.starts[shell + 1] - 1)
+            total += _weighted_mode(components, plan.indices[j], Float64)
+        end
+        spectrum[shell] = factor * total
+    end
+    return spectrum
+end
 
-    # Bin by wavenumber magnitude
-    for idx in CartesianIndices(density)
-        k_mag = k_magnitudes[idx]
-        bin_idx = _find_bin(k_mag, bin_edges)
+# Each lane accumulates disjoint coefficients. The second kernel reduces the
+# partials, leaving only one scalar per shell to transfer to the host.
+@kernel function _spectrum_shell_partials!(partial, components, starts, indices)
+    lane, shell = @index(Global, NTuple)
+    total = zero(eltype(partial))
+    @inbounds for j in (starts[shell] + lane - 1):size(partial, 1):(starts[shell + 1] - 1)
+        total += _weighted_mode(components, indices[j], eltype(partial))
+    end
+    @inbounds partial[lane, shell] = total
+end
 
-        if bin_idx > 0 && bin_idx <= num_bins
-            spectrum[bin_idx] += density[idx]
-            bin_counts[bin_idx] += 1
+@kernel function _spectrum_shell_totals!(out, partial, factor)
+    shell = @index(Global, Linear)
+    total = zero(eltype(out))
+    @inbounds for lane in axes(partial, 1)
+        total += partial[lane, shell]
+    end
+    @inbounds out[shell] = factor * total
+end
+
+function _sum_spectrum_shells(arch::GPU, plan, components, factor)
+    partial, out = plan.buffers.partial, plan.buffers.out
+    isempty(out) && return Float64[]
+    lock(plan.buffers.lock) do
+        launch!(arch, _spectrum_shell_partials!, partial, components, plan.starts, plan.indices;
+                ndrange=size(partial))
+        launch!(arch, _spectrum_shell_totals!, out, partial, eltype(out)(factor); ndrange=length(out))
+        return convert(Vector{Float64}, on_architecture(CPU(), out))
+    end
+end
+
+function _radial_spectrum(fields::Tuple, info::WavenumberInfo, max_wavenumber, binning, factor)
+    field = first(fields)
+    coeffs = map(coeff_data!, fields)
+    components = map(get_local_data, coeffs)
+    coeff = first(coeffs)
+    size(info.k_magnitudes) == size(coeff) || throw(DimensionMismatch(
+        "wavenumber geometry must match the coefficient grid"))
+    for other in Base.tail(coeffs)
+        size(other) == size(coeff) || throw(DimensionMismatch("velocity coefficient grids must match"))
+        if coeff isa PencilArrays.PencilArray && !_same_pencil_geometry(
+            PencilArrays.pencil(coeff), PencilArrays.pencil(other))
+            throw(DimensionMismatch("velocity coefficient pencils must use the same layout"))
         end
     end
-
-    # Perform MPI reduction across processes using field's communicator
-    if MPI.Initialized() && dist.size > 1
-        spectrum = MPI.Allreduce(spectrum, MPI.SUM, comm)
-        bin_counts = MPI.Allreduce(bin_counts, MPI.SUM, comm)
+    raw_perm = coeff isa PencilArrays.PencilArray ? Tuple(PencilArrays.permutation(coeff)) : nothing
+    perm = something(raw_perm, ntuple(identity, ndims(coeff)))
+    rfft_n = _spectrum_rfft_grid_size(field, 1, first(_get_global_coeff_shape_internal(field)))
+    offset = first(_get_pencil_array_offsets_internal(field))
+    arch = architecture(first(components))
+    bin_edges = _build_bin_edges(binning, max_wavenumber)
+    num_bins = length(bin_edges) - 1
+    # Keep only the latest shell layout. Copy edges because callers own their
+    # custom binning and the vectors returned with each spectrum.
+    data = first(components)
+    make_plan() = _make_shell_plan(info.k_magnitudes, bin_edges, perm, rfft_n, offset, arch, data)
+    plan = if info.k_magnitudes isa _WavenumberMagnitudes
+        key = (objectid(info.k_magnitudes), perm, rfft_n, offset, copy(bin_edges), arch,
+               _device_cache_token(data), _widest_real_type(data))
+        slot = length(fields) == 1 ? :scalar_shell_plan : :vector_shell_plan
+        _cached_spectrum_value(make_plan, field.domain, slot, key)
+    else
+        # An explicitly supplied WavenumberInfo may hold mutable user data.
+        make_plan()
     end
+    spectrum = _sum_spectrum_shells(arch, plan, components, factor)
+    bin_counts = copy(plan.counts)
+    if MPI.Initialized() && field.dist.size > 1
+        MPI.Allreduce!(spectrum, MPI.SUM, field.dist.comm)
+        MPI.Allreduce!(bin_counts, MPI.SUM, field.dist.comm)
+    end
+    is_3d = info.kz_grid !== nothing
 
     # Calculate bin centers
     bin_centers = _calculate_bin_centers(bin_edges, binning.mode)
@@ -546,45 +607,11 @@ function calculate_spectral_kinetic_energy(velocity::VectorField; apply_conjugat
 end
 
 """
-    Calculate full energy spectrum without radial averaging.
-    Returns E(kx, ky) or E(kx, ky, kz) for detailed analysis.
-
-    IMPORTANT: In MPI mode with PencilArrays, the returned dictionary uses GLOBAL
-    wavenumber indices as keys (accounting for the local rank's offset in the
-    distributed decomposition). Each rank returns its portion of the spectrum.
-
-    To combine across ranks, use MPI gather operations (not reduce, since each rank
-    has different wavenumbers). The keys are globally unique across ranks.
-    """
+Return the local kinetic-energy density keyed by physical wavevector.
+"""
 function calculate_full_energy_spectrum(velocity::VectorField, wavenumber_info::WavenumberInfo, max_wavenumber::Real)
-
-    ke_spectral = _host_density(calculate_spectral_kinetic_energy(velocity))
-
-    # Get global index offsets for MPI with PencilArrays
-    # For serial or non-PencilArrays, offsets are (0, 0, ...)
-    offsets = _get_pencil_array_offsets(velocity)
-
-    # Return as dictionary with GLOBAL wavenumber indices as keys
-    full_spectrum = Dict{Tuple{Vararg{Int}}, Float64}()
-
-    for idx in CartesianIndices(ke_spectral)
-        # Convert local indices to global indices
-        if length(idx.I) >= 3
-            global_kx = idx.I[1] + offsets[1]
-            global_ky = idx.I[2] + offsets[2]
-            global_kz = idx.I[3] + offsets[3]
-            full_spectrum[(global_kx, global_ky, global_kz)] = ke_spectral[idx]
-        elseif length(idx.I) >= 2
-            global_kx = idx.I[1] + offsets[1]
-            global_ky = idx.I[2] + offsets[2]
-            full_spectrum[(global_kx, global_ky)] = ke_spectral[idx]
-        else
-            global_kx = idx.I[1] + offsets[1]
-            full_spectrum[(global_kx,)] = ke_spectral[idx]
-        end
-    end
-
-    return full_spectrum
+    density = calculate_spectral_kinetic_energy(velocity)
+    return _full_power_spectrum(density, wavenumber_info, max_wavenumber)
 end
 
 # ============================================================================
@@ -657,6 +684,9 @@ function power_spectrum(field::ScalarField;
     # wavenumber_info.kmax is only a MODE COUNT and would drop modes on L<2π domains
     # (same fix already applied to energy_spectrum).
     # Reduce the ceiling globally so num_bins matches across ranks (see line ~1013).
+    if !radial_average
+        return calculate_full_power_spectrum(field, wavenumber_info, something(max_wavenumber, Inf))
+    end
     phys_kmax = _physical_radial_kmax(wavenumber_info, field.dist)
     if max_wavenumber === nothing
         max_wavenumber = phys_kmax
@@ -665,11 +695,7 @@ function power_spectrum(field::ScalarField;
     end
 
     # Calculate power spectrum
-    if radial_average
-        return calculate_radial_power_spectrum(field, wavenumber_info, max_wavenumber, binning)
-    else
-        return calculate_full_power_spectrum(field, wavenumber_info, max_wavenumber)
-    end
+    return calculate_radial_power_spectrum(field, wavenumber_info, max_wavenumber, binning)
 end
 
 """
@@ -740,6 +766,9 @@ function enstrophy_spectrum(velocity::VectorField;
         # wavenumber_info.kmax is a mode count and would discard resolved vorticity
         # modes on L<2π domains — mirror the energy_spectrum fix.
         # Reduce globally for identical num_bins across ranks (vector Allreduce ~1208).
+        if !radial_average
+            return calculate_full_vector_spectrum(vorticity, wavenumber_info, something(max_wavenumber, Inf))
+        end
         phys_kmax = _physical_radial_kmax(wavenumber_info, velocity.components[1].dist)
         if max_wavenumber === nothing
             max_wavenumber = phys_kmax
@@ -747,11 +776,7 @@ function enstrophy_spectrum(velocity::VectorField;
             max_wavenumber = min(float(max_wavenumber), phys_kmax)
         end
 
-        if radial_average
-            return calculate_radial_vector_spectrum(vorticity, wavenumber_info, max_wavenumber, binning)
-        else
-            return calculate_full_vector_spectrum(vorticity, wavenumber_info, max_wavenumber)
-        end
+        return calculate_radial_vector_spectrum(vorticity, wavenumber_info, max_wavenumber, binning)
     else
         throw(ArgumentError("Enstrophy spectrum requires 2D or 3D velocity field, got $(dim)D"))
     end
@@ -803,82 +828,64 @@ end
 Get wavenumber grid information for a scalar field.
 """
 function get_wavenumber_info_scalar(field::ScalarField, fourier_axes::Vector{Int}, fourier_bases::Vector)
-    # Get spectral data shape
-    coeff_data = get_coeff_data(field)
-    if coeff_data === nothing
-        error("get_wavenumber_info_scalar: field has no coefficient data. Call forward_transform! first.")
+    return _spectrum_geometry(field, fourier_axes, fourier_bases, true)
+end
+
+const _SPECTRUM_CACHE_LOCK = ReentrantLock()
+
+# Keep the most recent geometry for each convention on its owning domain.
+function _cached_spectrum_value(make, domain, slot, key)
+    lock(_SPECTRUM_CACHE_LOCK) do
+        cached = get(domain.attribute_cache, slot, nothing)
+        if cached === nothing || cached[1] != key
+            cached = domain.attribute_cache[slot] = (key, make())
+        end
+        return cached[2]
     end
+end
 
-    local_shape = size(coeff_data)
-    ndims_field = length(local_shape)
-
+function _spectrum_geometry(field, axes, bases, scalar)
+    shape = size(get_coeff_data(field))
+    N = length(shape)
+    N == length(axes) && 1 <= N <= 3 ||
+        throw(ArgumentError("Spectrum requires one to three Fourier dimensions"))
     global_shape = _get_global_coeff_shape_internal(field)
     offsets = _get_pencil_array_offsets_internal(field)
-
-    # Get domain size
-    domain_size = _get_domain_size_from_bases(fourier_bases)
-
-    # Build wavenumber grids for each dimension
-    k_grids = []
-    for (dim_idx, axis) in enumerate(fourier_axes)
-        if dim_idx <= length(local_shape)
-            local_n = local_shape[dim_idx]
-            offset = offsets[dim_idx]
-            L = domain_size[dim_idx]
-
-            # Physical fundamental wavenumber. The grids must hold PHYSICAL
-            # wavenumbers k = k0·n (k0 = 2π/L), matching the vector path
-            # (calculate_wavenumber_grids_global) and energy_spectrum; the integer
-            # mode index alone is wrong on any non-2π domain (off by 1/k0).
-            k0 = 2π / L
-            if _spectrum_rfft_grid_size(field, axis, global_shape[dim_idx]) > 0
-                # RFFT half-spectrum (the FIRST RealFourier axis): k = 0, 1, ..., N/2
-                k_indices = offset:(offset + local_n - 1)
-                k_1d = k0 .* collect(k_indices)
-            else
-                # Full FFT storage: ComplexFourier, OR a RealFourier axis that is NOT the
-                # first one — those are stored as a full complex FFT (length N) with
-                # FFT-ordered wavenumbers including the negative half. Treating such an
-                # axis as 0..N-1 (the rfft assumption above) mislabels every negative-
-                # frequency mode as a large positive |k|, corrupting the spectrum.
-                global_n = global_shape[dim_idx]
-                global_k = FFTW.fftfreq(global_n, global_n)
-                k_1d = k0 .* global_k[(offset+1):(offset+local_n)]
+    lengths = _get_domain_size_from_bases(bases)
+    half = ntuple(d -> _spectrum_rfft_grid_size(field, axes[d], global_shape[d]) > 0, N)
+    slot = scalar ? :scalar_spectrum_geometry : :vector_spectrum_geometry
+    key = (shape, global_shape, offsets, half, lengths)
+    return _cached_spectrum_value(field.domain, slot, key) do
+        vectors = ntuple(N) do d
+            n = global_shape[d]
+            k0 = 2π / lengths[d]
+            map(offsets[d]:(offsets[d] + shape[d] - 1)) do j
+                # Scalar FFT grids use fftfreq's negative even Nyquist.
+                mode = if half[d]
+                    j
+                elseif scalar && 2j == n
+                    -j
+                else
+                    _fft_index_to_wavenumber(j, n)
+                end
+                k0 * mode
             end
-            push!(k_grids, k_1d)
         end
+        grids = ntuple(N) do d
+            if scalar
+                _WavenumberAxis{d,N}(vectors[d], shape)
+            else
+                rank = N == 1 ? 1 : max(2, d)
+                dims = ntuple(i -> i == d ? shape[d] : 1, rank)
+                _WavenumberAxis{d,rank}(vectors[d], dims)
+            end
+        end
+        kmax = scalar ? calculate_kmax_from_bases(bases, global_shape) :
+                        calculate_kmax_global(global_shape, bases)
+        WavenumberInfo(kmax, _WavenumberMagnitudes(vectors), grids[1],
+                       N >= 2 ? grids[2] : Float64[], N == 3 ? grids[3] : nothing,
+                       lengths, shape)
     end
-
-    # Build multi-dimensional k-magnitude grid
-    if ndims_field == 2 && length(k_grids) >= 2
-        kx, ky = k_grids[1], k_grids[2]
-        k_magnitudes = sqrt.(reshape(kx, :, 1).^2 .+ reshape(ky, 1, :).^2)
-        kx_grid = reshape(Float64.(kx), :, 1) .* ones(1, length(ky))
-        ky_grid = ones(length(kx), 1) .* reshape(Float64.(ky), 1, :)
-        kz_grid = nothing
-        fourier_shape = (length(kx), length(ky))
-    elseif ndims_field >= 3 && length(k_grids) >= 3
-        kx, ky, kz = k_grids[1], k_grids[2], k_grids[3]
-        k_magnitudes = sqrt.(reshape(kx, :, 1, 1).^2 .+ reshape(ky, 1, :, 1).^2 .+ reshape(kz, 1, 1, :).^2)
-        kx_grid = reshape(Float64.(kx), :, 1, 1) .* ones(1, length(ky), length(kz))
-        ky_grid = ones(length(kx), 1, 1) .* reshape(Float64.(ky), 1, :, 1) .* ones(1, 1, length(kz))
-        kz_grid = ones(length(kx), 1, 1) .* ones(1, length(ky), 1) .* reshape(Float64.(kz), 1, 1, :)
-        fourier_shape = (length(kx), length(ky), length(kz))
-    elseif ndims_field == 1 && length(k_grids) >= 1
-        kx = k_grids[1]
-        k_magnitudes = abs.(Float64.(kx))
-        kx_grid = Float64.(kx)
-        ky_grid = zeros(0)
-        kz_grid = nothing
-        fourier_shape = (length(kx),)
-    else
-        error("Unsupported field dimensions: $ndims_field with $(length(k_grids)) Fourier bases")
-    end
-
-    # Calculate kmax
-    kmax = calculate_kmax_from_bases(fourier_bases, global_shape)
-
-    return WavenumberInfo(kmax, k_magnitudes, kx_grid, ky_grid, kz_grid, domain_size, fourier_shape)
 end
 
 """
@@ -940,9 +947,7 @@ Returns a NamedTuple with:
 """
 function calculate_radial_power_spectrum(field::ScalarField, wavenumber_info::WavenumberInfo,
                                          max_wavenumber::Real, binning::SpectrumBinning=LinearBinning())
-    power_spectral = calculate_spectral_power(field)
-    return _radial_spectrum(power_spectral, wavenumber_info, max_wavenumber, binning,
-                            field.dist, field.dist.comm)
+    return _radial_spectrum((field,), wavenumber_info, max_wavenumber, binning, 1.0)
 end
 
 """
@@ -992,18 +997,18 @@ end
 Find which bin index a wavenumber k belongs to.
 Returns 0 if k is outside all bins.
 """
-function _find_bin(k::Real, bin_edges::Vector{Float64})
+function _find_bin(k::Real, bin_edges::Vector{Float64}, sorted_edges::Bool=issorted(bin_edges))
     n = length(bin_edges)
     if n < 2
         return 0
     end
 
-    # Binary search for bin
-    if k < bin_edges[1] || k >= bin_edges[end]
+    if !(bin_edges[1] <= k < bin_edges[end])
         return 0
     end
 
-    # Linear search (can be optimized to binary search for large num_bins)
+    sorted_edges && return searchsortedlast(bin_edges, k)
+    # Retain first-matching-interval behavior for irregular custom edges.
     for i in 1:(n-1)
         if k >= bin_edges[i] && k < bin_edges[i+1]
             return i
@@ -1049,10 +1054,10 @@ function calculate_full_power_spectrum(field::ScalarField, wavenumber_info::Wave
         _get_pencil_array_offsets_internal(field)
     end
 
-    return _full_power_spectrum(power_spectral, wavenumber_info)
+    return _full_power_spectrum(power_spectral, wavenumber_info, max_wavenumber)
 end
 
-function _full_power_spectrum(density::AbstractArray{<:Real, N}, wavenumber_info::WavenumberInfo) where N
+function _full_power_spectrum(density::AbstractArray{<:Real, N}, wavenumber_info::WavenumberInfo, max_wavenumber::Real) where N
     density = _host_density(density)
     full_spectrum = Dict{NTuple{N, Float64}, Float64}()
     grids = (wavenumber_info.kx_grid, wavenumber_info.ky_grid, wavenumber_info.kz_grid)
@@ -1064,7 +1069,7 @@ function _full_power_spectrum(density::AbstractArray{<:Real, N}, wavenumber_info
             indices = ntuple(d -> size(grid, d) == 1 ? 1 : idx[d], Val(N))
             grid[indices...]
         end
-        full_spectrum[k] = density[idx]
+        sqrt(sum(abs2, k)) <= max_wavenumber && (full_spectrum[k] = density[idx])
     end
 
     return full_spectrum
@@ -1084,11 +1089,7 @@ Returns a NamedTuple with:
 """
 function calculate_radial_vector_spectrum(vector_field::VectorField, wavenumber_info::WavenumberInfo,
                                           max_wavenumber::Real, binning::SpectrumBinning=LinearBinning())
-    # Plain squared magnitude has no kinetic-energy factor of 1/2.
-    vector_spectral = calculate_spectral_kinetic_energy(vector_field;
-        apply_conjugate_symmetry=true, apply_half=false)
-    return _radial_spectrum(vector_spectral, wavenumber_info, max_wavenumber, binning,
-                            vector_field.dist, vector_field.components[1].dist.comm)
+    return _radial_spectrum(Tuple(vector_field.components), wavenumber_info, max_wavenumber, binning, 1.0)
 end
 
 """
@@ -1106,7 +1107,7 @@ function calculate_full_vector_spectrum(vector_field::VectorField, wavenumber_in
         _get_pencil_array_offsets(vector_field)
     end
 
-    return _full_power_spectrum(vector_spectral, wavenumber_info)
+    return _full_power_spectrum(vector_spectral, wavenumber_info, max_wavenumber)
 end
 
 """

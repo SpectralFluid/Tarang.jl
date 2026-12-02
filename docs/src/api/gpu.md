@@ -37,16 +37,16 @@ Useful public helpers include:
 Architecture-aware allocation uses the architecture as the first argument:
 
 ```julia
-a = zeros(GPU(), Float32, 128, 128)
-b = ones(GPU(), Float32, 256)
-c = create_array(GPU(), ComplexF32, 16, 16)
+a = zeros(arch, Float32, 128, 128)
+b = ones(arch, Float32, 256)
+c = create_array(arch, ComplexF32, 16, 16)
 ```
 
 Use `on_architecture` for an explicit transfer:
 
 ```julia
 a_host = on_architecture(CPU(), a)
-a_device = on_architecture(GPU(), a_host)
+a_device = on_architecture(arch, a_host)
 ```
 
 `allocate_like`, `similar_zeros`, and `copy_to_device` infer the target from an
@@ -94,8 +94,8 @@ add = KernelOperation(add_kernel!) do c, a, b
 end
 
 arch = GPU()
-a = ones(arch, Float64, 1024)
-b = ones(arch, Float64, 1024)
+a = ones(arch, Float32, 1024)
+b = ones(arch, Float32, 1024)
 c = similar(a)
 add(arch, c, a, b)
 ```

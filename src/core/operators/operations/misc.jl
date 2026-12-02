@@ -18,14 +18,10 @@ function evaluate_general_function(gf_op::GeneralFunction, layout::Symbol=:g)
         throw(ArgumentError("GeneralFunction currently only supports scalar fields"))
     end
 
-    # Work in grid space
-    ensure_layout!(operand, :g)
-
-    # Create result field
-    result = ScalarField(operand.dist, "$(name)_$(operand.name)", operand.bases, operand.dtype)
+    result = _allocate_field_arithmetic_result(operand, operand.dtype, "$(name)_$(operand.name)")
 
     # Apply function element-wise
-    grid_data!(result) .= f.(get_grid_data(operand))
+    grid_data!(result) .= f.(grid_data!(operand))
 
     if layout == :c
         forward_transform!(result)
@@ -222,6 +218,8 @@ function evaluate_hilbert_transform(op::HilbertTransform, layout::Symbol=:g)
     end
 
     result = deepcopy(operand)
+    # set_scales! can leave the old coefficient buffer current until the grid is materialized.
+    _has_nonunit_arithmetic_scale(result) && grid_data!(result)
     coeff = coeff_data!(result)
 
     # The spectral Hilbert multiplier −i·sign(k) needs each mode's GLOBAL wavenumber.
@@ -240,7 +238,7 @@ function evaluate_hilbert_transform(op::HilbertTransform, layout::Symbol=:g)
         end
     end
 
-    _apply_hilbert_spectral!(coeff, result.bases)
+    _apply_hilbert_spectral!(coeff, result.bases, get_scaled_shape(result))
 
     if layout == :g
         backward_transform!(result)
@@ -258,7 +256,7 @@ periodic dimensions).
 For GPU arrays, only the one-dimensional multiplier is transferred to the
 device. The coefficient array is modified in place by a device broadcast.
 """
-function _apply_hilbert_spectral!(coeff::AbstractArray, bases::Tuple)
+function _apply_hilbert_spectral!(coeff::AbstractArray, bases::Tuple, grid_shape=map(b -> b.meta.size, bases))
     local_coeff = coeff isa PencilArrays.PencilArray ? parent(coeff) : coeff
 
     # PencilArray parents may store logical axes in a permuted physical order.
@@ -273,7 +271,7 @@ function _apply_hilbert_spectral!(coeff::AbstractArray, bases::Tuple)
         if isa(basis, RealFourier) || isa(basis, ComplexFourier)
             physical_axis = findfirst(==(logical_axis), perm_tuple)
             physical_axis === nothing && (physical_axis = logical_axis)
-            _apply_hilbert_along_axis!(local_coeff, basis, physical_axis)
+            _apply_hilbert_along_axis!(local_coeff, basis, physical_axis, grid_shape[logical_axis])
         end
     end
     return coeff
@@ -293,7 +291,7 @@ function _apply_hilbert_1d!(coeff::AbstractVector, basis::Basis)
 end
 
 """Build the one-dimensional `-im * sign(k)` Hilbert multiplier."""
-function _hilbert_multiplier(basis::Basis, N::Int, ::Type{T}) where T
+function _hilbert_multiplier(basis::Basis, N::Int, ::Type{T}, grid_size::Int=basis.meta.size) where T
     multiplier = ones(T, N)
     if isa(basis, ComplexFourier)
         for i in 1:N
@@ -316,7 +314,6 @@ function _hilbert_multiplier(basis::Basis, N::Int, ::Type{T}) where T
         # WRONG for a full-FFT axis — its negative-frequency modes need +i. Detect the
         # layout by the stored length and apply -i*sign(k) accordingly. Hilbert: multiply
         # by -i*sign(k); the DC and (even-N) Nyquist modes map to 0 for a real field.
-        grid_size = basis.meta.size
         half = grid_size ÷ 2 + 1
         if N == half && half != grid_size
             # rfft half-spectrum (first RealFourier axis): all stored k >= 0.
@@ -346,8 +343,8 @@ end
 Apply Hilbert transform along a specific axis of a multi-dimensional array.
 Uses a broadcast and is valid on CPU and GPU arrays.
 """
-function _apply_hilbert_along_axis!(coeff::AbstractArray, basis::Basis, axis::Int)
-    multiplier = _hilbert_multiplier(basis, size(coeff, axis), eltype(coeff))
+function _apply_hilbert_along_axis!(coeff::AbstractArray, basis::Basis, axis::Int, grid_size::Int=basis.meta.size)
+    multiplier = _hilbert_multiplier(basis, size(coeff, axis), eltype(coeff), grid_size)
     if is_gpu_array(coeff)
         multiplier = copy_to_device(multiplier, coeff)
     end

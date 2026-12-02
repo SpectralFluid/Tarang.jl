@@ -6,6 +6,7 @@ using Tarang: MPI, FFTW, RKGFY, MCNAB2, CNLF2
 include("gpu_boundary_cases.jl")
 include("gpu_workspace_cases.jl")
 include("stochastic_forcing_layout_cases.jl")
+include("gpu_distributed_fft_cases.jl")
 include("gpu_float32_cases.jl")
 include("timestepper_fourier_cases.jl")
 
@@ -21,9 +22,14 @@ include("timestepper_fourier_cases.jl")
         @test_skip has_metal()
     else
         arch = GPU(backend=:metal)
+        check_distributed_fft_precision(arch, MPI.COMM_SELF, (Float32,); device_id=0)
+        check_gpu_halo_buffers(arch, MPI.COMM_SELF)
         check_variable_timestep_cases(arch, Float32)
         check_forcing_grid_registration(arch)
         check_gpu_workspace_cases(arch, ext, () -> Metal.alloc_stats.alloc_bytes)
+        check_scaled_field_diagnostics(arch)
+        check_device_rolling_pickup(arch)
+        check_device_constraint_cases(arch)
         check_float32_device_paths(arch)
         @testset "Complex LU on the device" begin
             A = ComplexF32[0 2+im; 3-im 1]

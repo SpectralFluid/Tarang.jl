@@ -195,7 +195,7 @@ Unsupported configurations raise an error.
 | Path | File | When |
 |---|---|---|
 | per-mode subproblem RK / multistep | `step_subproblem_rk.jl`, `step_subproblem_multistep.jl` | any coupled (Chebyshev/Jacobi) axis; CPU, MPI, and single GPU |
-| batched per-mode RK | `step_subproblem_rk_batched.jl` | supported 2D/3D Fourier–Chebyshev layouts; default on GPU, `batched_modes=true` on CPU |
+| batched per-mode RK | `step_subproblem_rk_batched.jl` | supported 2D/3D Fourier–Chebyshev layouts, enabled by default on CUDA and ROCm and opt-in on CPU with `batched_modes=true`. Metal uses individual mode solves. |
 | global-matrix IMEX | `step_rk.jl`, `step_multistep.jl`, `step_global_matrix.jl`, `step_etd.jl` | serial CPU with no subproblems (pure Fourier) |
 | explicit field path | `step_rk.jl` (`_step_explicit_rk_gpu!`), `step_multistep_field.jl` | GPU or MPI pure-Fourier problem with no implicit operator |
 | serial diagonal IMEX | `step_diagonal_imex.jl` | Selected internally by `RK222`, `RK443`, or `SBDF2` on GPU Fourier problems or serial problems with an attached diagonal operator: per-mode division by `1 + a·dt·L̂(k)` |
@@ -223,6 +223,8 @@ depend on file formats:
 | Field persistence | `field_netcdf_io.jl` | field metadata, layouts, and redistribution across restart decompositions |
 | Stochastic state | `stochastic_checkpoint.jl` | forcing configuration, private RNG state, cached draw, and update time |
 | Solver restart | `solver_checkpoint.jl` | collective preflight, field restoration, simulation clock, and restartable timestepper checks |
+| Scheduled checkpoints | `checkpoint_restart.jl` | fixed-path or numbered generation selection for `restart!` |
+| History and filters | `timestepper_checkpoint.jl`, `filter_checkpoint.jl` | integrator history and temporal filter accumulators |
 
 `tools/load_output.jl` loads scheduled output before the evaluator;
 `tools/load_runtime.jl` loads reconstruction and slab I/O before field,
@@ -270,9 +272,9 @@ The core/extension split is:
 | Concern | Core | GPU extensions |
 |---|---|---|
 | Architecture contract | `AbstractArchitecture`, `GPU`, dispatch hooks | CUDA, ROCm and Metal device and array methods |
-| Fourier transforms | field/layout contract | cuFFT or rocFFT plans and execution |
+| Fourier transforms | field/layout contract | cuFFT on NVIDIA, rocFFT on AMD, MPSGraph FFTs on Apple |
 | Mixed transforms | basis/operator selection | cached Fourier–Chebyshev plans and DCT kernels |
-| Matrix solves | solver types, selection policy, reusable buffers | cuSOLVER/cuSPARSE or rocSOLVER/rocSPARSE |
+| Matrix solves | solver types, selection policy, reusable buffers | cuSOLVER/cuSPARSE on NVIDIA, rocSOLVER/rocSPARSE on AMD, Metal Performance Shaders LU on Apple |
 | Output | scheduling and NetCDF staging contract | device-to-host bulk copy methods |
 
 Supported single-GPU IVPs are 2D/3D pure Fourier and mixed

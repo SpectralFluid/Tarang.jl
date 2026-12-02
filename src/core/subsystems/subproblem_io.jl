@@ -222,7 +222,7 @@ function to_solve_layout!(fields, dist; fuse_from_grid::Bool=false)
     # only iterates the stash (never mutates), so a shared const is safe.
     (dist === nothing || dist.size <= 1) && return _EMPTY_SOLVE_STASH
     stash = Pair{ScalarField, Any}[]
-    cache = get_transpose_cache()
+    cache = get_transpose_cache(dist)
     # `collect_state_fields`/buffered-RHS lists are ALREADY flat `ScalarField`
     # vectors, so iterate them directly — `_iter_scalar_fields` would rebuild an
     # identical `ScalarField[]` every call. Only the Vector/Tensor-component case
@@ -304,7 +304,7 @@ function from_solve_layout!(stash, dist; to_grid::Bool=false)
             f.current_layout === :c || error("from_solve_layout!(to_grid=true) requires " *
                 ":c-flagged fields; got :$(f.current_layout) for '$(f.name)'")
             _solve_layout_backward_transform!(solve_pa, bundle)   # inverse coupled DCT, local, in solve pencil
-            transpose_multistep!(fft_pa, solve_pa, get_transpose_cache(),
+            transpose_multistep!(fft_pa, solve_pa, get_transpose_cache(dist),
                                 (:solve, objectid(f), objectid(solve_pencil)))  # solve→fft (coupled axis now GRID)
             set_coeff_data!(f, fft_pa)
             backward_transform!(f, :g; apply_coupled_dct=false)   # Fourier ldiv! only → :g
@@ -313,7 +313,7 @@ function from_solve_layout!(stash, dist; to_grid::Bool=false)
             # forward_transform!/backward_transform! (see _apply_distributed_coupled_dct!),
             # so `:c` is Chebyshev-SPECTRAL in both the fft and solve pencils. The
             # solve↔fft transpose preserves those coefficients; no DCT here.
-            transpose_multistep!(fft_pa, solve_pa, get_transpose_cache(),
+            transpose_multistep!(fft_pa, solve_pa, get_transpose_cache(dist),
                                 (:solve, objectid(f), objectid(solve_pencil)))
             set_coeff_data!(f, fft_pa)
         end
@@ -353,7 +353,7 @@ function _apply_distributed_coupled_dct!(field::ScalarField, forward::Bool)
     (fft_pa isa PencilArrays.PencilArray) || return field
     _count_transform!(:coupled_dct)   # 2 collective transposes below
 
-    cache = get_transpose_cache()
+    cache = get_transpose_cache(dist)
     dtype = eltype(fft_pa)
     # Per-pencil key (drops objectid(field) but KEEPS objectid(dist.pencil_solve)):
     # the coupled-DCT solve_pa is pure transient scratch — fully overwritten by the
@@ -449,7 +449,7 @@ end
 """
     _bc_rows_device(sp, reference)
 
-Return `sp.bc_rows` as an index vector on the same device as `reference`.
+Return `sp.constraint_rows` as an index vector on the same device as `reference`.
 
 For CPU `reference`, returns the CPU `Vector{Int}` as-is. For a GPU
 `reference`, returns (and caches) a device-side `Int` array so that vectorized
@@ -457,15 +457,15 @@ For CPU `reference`, returns the CPU `Vector{Int}` as-is. For a GPU
 scalar indexing when `CUDA.allowscalar(false)` is set.
 """
 function _bc_rows_device(sp::Subproblem, reference::AbstractVector)
-    if isempty(sp.bc_rows) || !is_gpu_array(reference)
-        return sp.bc_rows
+    if isempty(sp.constraint_rows) || !is_gpu_array(reference)
+        return sp.constraint_rows
     end
     cached = sp.runtime.bc_rows_device
-    if cached !== nothing && length(cached) == length(sp.bc_rows)
+    if cached !== nothing && length(cached) == length(sp.constraint_rows)
         return cached
     end
-    device_rows = similar(reference, Int, length(sp.bc_rows))
-    copyto!(device_rows, sp.bc_rows)
+    device_rows = similar(reference, Int, length(sp.constraint_rows))
+    copyto!(device_rows, sp.constraint_rows)
     sp.runtime.bc_rows_device = device_rows
     return device_rows
 end
@@ -480,18 +480,18 @@ buffer. The CPU updates the same rows in a scalar loop.
 """
 function apply_bc_override!(rhs::AbstractVector, alg_f::AbstractVector,
                             sp::Subproblem, coeff)
-    isempty(sp.bc_rows) && return rhs
+    isempty(sp.constraint_rows) && return rhs
     c = eltype(rhs)(coeff)
     if is_gpu_array(rhs)
-        checkbounds(axes(rhs, 1), sp.bc_rows)
-        checkbounds(axes(alg_f, 1), sp.bc_rows)
+        checkbounds(axes(rhs, 1), sp.constraint_rows)
+        checkbounds(axes(alg_f, 1), sp.constraint_rows)
         bc_rows = _bc_rows_device(sp, rhs)
         launch!(rhs, _batched_bc_override_kernel!, rhs, alg_f, bc_rows, c;
                 ndrange=(length(bc_rows), 1))
     else
         # CPU path — scalar loop, zero allocation. For small bc_rows counts
         # (typical: 5–20) this is faster than broadcast-gather anyway.
-        bc_rows = sp.bc_rows  # CPU Vector{Int}
+        bc_rows = sp.constraint_rows  # CPU Vector{Int}
         @inbounds @simd for i in eachindex(bc_rows)
             r = bc_rows[i]
             rhs[r] = c * alg_f[r]
@@ -536,6 +536,7 @@ function _subproblem_selection_indices!(sp::Subproblem, matrix::Union{Nothing, S
 end
 
 function _assign_to_buffer!(dest::_SubproblemVector, src)
+    ndims(src) > 1 && (src = vec(src))  # multiple coupled axes share one packed block
     dest_gpu = is_gpu_array(dest)
     src_gpu = is_gpu_array(src)
     dest_gpu == src_gpu || error(
@@ -552,6 +553,7 @@ function _assign_to_buffer!(dest::_SubproblemVector, src)
 end
 
 function _assign_from_buffer!(dest, src)
+    ndims(dest) > 1 && (dest = vec(dest))
     dest_gpu = is_gpu_array(dest)
     src_gpu = is_gpu_array(src)
     dest_gpu == src_gpu || error(
@@ -747,10 +749,9 @@ function _gather_field_raw!(buffer::_SubproblemVector, offset::Int, field::Scala
         end
         return offset + 1
     elseif ndims(cd) == 1
-        if any(b -> !is_fourier_axis(b), field.bases)
-            # Pure 1D coupled field (e.g. a single Chebyshev/Jacobi axis, no
-            # separable Fourier direction): there is no Fourier mode to select,
-            # so gather the ENTIRE coefficient spectrum for this subproblem.
+        if subproblem_field_size(sp, field) > 1
+            # A coupled 1-D axis, including a Fourier axis in a global BVP block,
+            # contributes its entire spectrum.
             n = length(cd)
             dest = view(buffer, offset + 1:offset + n)
             _assign_to_buffer!(dest, cd)
@@ -829,9 +830,8 @@ function _scatter_field_raw!(field::ScalarField, data::AbstractVector, offset::I
         end
         return offset + 1
     elseif ndims(cd) == 1
-        if any(b -> !is_fourier_axis(b), field.bases)
-            # Pure 1D coupled field: write back the ENTIRE coefficient spectrum
-            # (mirror of the gather path above).
+        if subproblem_field_size(sp, field) > 1
+            # Mirror the full-spectrum gather for a coupled 1-D axis.
             n = length(cd)
             _assign_from_buffer!(view(cd, 1:n), view(data, offset + 1:offset + n))
             return offset + n

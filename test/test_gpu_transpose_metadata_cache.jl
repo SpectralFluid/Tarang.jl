@@ -240,6 +240,31 @@ end
     @test restored == data
 end
 
+@testset "DistributedGPUFFT transpose buffer precision" begin
+    plan = DistributedGPUFFT(DistributedGPUConfig(MPI.COMM_SELF, (4, 8)))
+    for T in (ComplexF32, ComplexF64, ComplexF32)
+        data = ones(T, 4, 8)
+        Tarang._ensure_transpose_buffers!(plan, data, length(data))
+        send, recv = plan.transpose_send, plan.transpose_recv
+        @test eltype(send) === eltype(recv) === T
+        Tarang._ensure_transpose_buffers!(plan, data, length(data) - 1)
+        @test plan.transpose_send === send && plan.transpose_recv === recv
+    end
+end
+
+@testset "FFT computes in the input precision with a wider output" begin
+    plan = DistributedGPUFFT(DistributedGPUConfig(MPI.COMM_SELF, (4, 8)))
+    input = reshape(ComplexF32.(1:32) .* (0.7f0 + 0.9f0im), 4, 8)
+    reference = Tarang.FFTW.fft(input)
+    out = zeros(ComplexF64, size(input))
+    distributed_fft_forward!(out, input, plan)
+    scratch = plan.transform_work
+    @test eltype(scratch) === ComplexF32
+    @test out ≈ reference rtol=10eps(Float32)
+    distributed_fft_forward!(out, input, plan)
+    @test plan.transform_work === scratch
+end
+
 @testset "DistributedGPUFFT transforms on the data's device, never the rank's" begin
     MPI.Initialized() || MPI.Init()
     config = DistributedGPUConfig(MPI.COMM_SELF, (8, 6, 4))

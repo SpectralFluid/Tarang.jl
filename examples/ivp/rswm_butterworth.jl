@@ -144,7 +144,7 @@ u = ScalarField(dist, "u", (basis_x, basis_y), Float64)
 v = ScalarField(dist, "v", (basis_x, basis_y), Float64)
 η = ScalarField(dist, "η", (basis_x, basis_y), Float64)
 
-local_shape = size(parent(u.grid_data))
+local_shape = size(parent(grid_data!(u)))
 
 # ============================================================================
 # Temporal Filters (Second-Order Butterworth)
@@ -176,8 +176,7 @@ v_prime = zeros(local_shape)
 # Initial Conditions (same as exponential example)
 # ============================================================================
 
-x_local = parent(coords(domain, "x"))
-y_local = parent(coords(domain, "y"))
+x_local, y_local = local_grids(dist, basis_x, basis_y)
 
 function initial_jet(x, y)
     u0 = U * sin(2 * y)
@@ -199,12 +198,12 @@ function wave_perturbation(x, y, t=0.0)
     return u_wave, v_wave, η_wave
 end
 
-u_data = parent(u.grid_data)
-v_data = parent(v.grid_data)
-η_data = parent(η.grid_data)
+u_data = parent(grid_data!(u))
+v_data = parent(grid_data!(v))
+η_data = parent(grid_data!(η))
 
-for j in axes(x_local, 2), i in axes(x_local, 1)
-    x, y = x_local[i, j], y_local[i, j]
+for j in eachindex(y_local), i in eachindex(x_local)
+    x, y = x_local[i], y_local[j]
 
     u0, v0, η0 = initial_jet(x, y)
     uw, vw, ηw = wave_perturbation(x, y)
@@ -219,81 +218,18 @@ end
 # ============================================================================
 
 f_coriolis = zeros(local_shape)
-for j in axes(y_local, 2), i in axes(y_local, 1)
-    f_coriolis[i, j] = f₀ + β * y_local[i, j]
-end
+f_coriolis .= f₀ .+ β .* reshape(y_local, 1, :)
 
 # ============================================================================
 # Diagnostics
 # ============================================================================
 
-function compute_energies(u_data, v_data, η_data)
-    KE = 0.5 * H * sum(u_data.^2 + v_data.^2) / (Nx * Ny)
-    PE = 0.5 * g * sum(η_data.^2) / (Nx * Ny)
-    return KE, PE
-end
+include(joinpath(@__DIR__, "common", "shallow_water.jl"))
 
-function compute_wave_energy(u_prime, v_prime, η_prime)
-    WKE = 0.5 * H * sum(u_prime.^2 + v_prime.^2) / (Nx * Ny)
-    WPE = 0.5 * g * sum(η_prime.^2) / (Nx * Ny)
-    return WKE, WPE
-end
-
-function compute_enstrophy(u_data, v_data)
-    dx = Lx / Nx
-    dy = Ly / Ny
-
-    ζ = zeros(size(u_data))
-    for j in 2:size(u_data, 2)-1, i in 2:size(u_data, 1)-1
-        dvdx = (v_data[i+1, j] - v_data[i-1, j]) / (2 * dx)
-        dudy = (u_data[i, j+1] - u_data[i, j-1]) / (2 * dy)
-        ζ[i, j] = dvdx - dudy
-    end
-
-    return sum(ζ.^2) / (Nx * Ny)
-end
-
-# ============================================================================
-# Time Integration
-# ============================================================================
-
-function rhs_shallow_water!(du, dv, dη, u_data, v_data, η_data, f_coriolis)
-    dx = Lx / Nx
-    dy = Ly / Ny
-
-    for j in 2:Ny-1, i in 2:Nx-1
-        dηdx = (η_data[mod1(i+1, Nx), j] - η_data[mod1(i-1, Nx), j]) / (2 * dx)
-        dηdy = (η_data[i, mod1(j+1, Ny)] - η_data[i, mod1(j-1, Ny)]) / (2 * dy)
-
-        dudx = (u_data[mod1(i+1, Nx), j] - u_data[mod1(i-1, Nx), j]) / (2 * dx)
-        dudy = (u_data[i, mod1(j+1, Ny)] - u_data[i, mod1(j-1, Ny)]) / (2 * dy)
-        dvdx = (v_data[mod1(i+1, Nx), j] - v_data[mod1(i-1, Nx), j]) / (2 * dx)
-        dvdy = (v_data[i, mod1(j+1, Ny)] - v_data[i, mod1(j-1, Ny)]) / (2 * dy)
-
-        f = f_coriolis[i, j]
-
-        adv_u = u_data[i, j] * dudx + v_data[i, j] * dudy
-        adv_v = u_data[i, j] * dvdx + v_data[i, j] * dvdy
-
-        du[i, j] = -adv_u + f * v_data[i, j] - g * dηdx
-        dv[i, j] = -adv_v - f * u_data[i, j] - g * dηdy
-
-        div_u = dudx + dvdy
-        dη[i, j] = -H * div_u
-    end
-
-    # Periodic boundaries
-    du[1, :] = du[Nx-1, :]; du[Nx, :] = du[2, :]
-    du[:, 1] = du[:, Ny-1]; du[:, Ny] = du[:, 2]
-    dv[1, :] = dv[Nx-1, :]; dv[Nx, :] = dv[2, :]
-    dv[:, 1] = dv[:, Ny-1]; dv[:, Ny] = dv[:, 2]
-    dη[1, :] = dη[Nx-1, :]; dη[Nx, :] = dη[2, :]
-    dη[:, 1] = dη[:, Ny-1]; dη[:, Ny] = dη[:, 2]
-end
-
-du = zeros(local_shape)
-dv = zeros(local_shape)
-dη = zeros(local_shape)
+fields = (u_data, v_data, η_data)
+base = map(similar, fields)
+rhs = map(similar, fields)
+halos = shallow_water_halos(u_data)
 
 # ============================================================================
 # Main Time Loop
@@ -317,13 +253,9 @@ KE_mean_series = Float64[]
 KE_wave_series = Float64[]
 
 while t < t_end
-    # Compute RHS
-    rhs_shallow_water!(du, dv, dη, u_data, v_data, η_data, f_coriolis)
-
-    # Forward Euler step
-    @. u_data = u_data + dt * du
-    @. v_data = v_data + dt * dv
-    @. η_data = η_data + dt * dη
+    global t, step, next_output
+    shallow_water_step!(fields, base, rhs, halos, f_coriolis, dist,
+                        dt, Lx/Nx, Ly/Ny, g, H)
 
     # Update Butterworth filters (coupled system)
     update!(u_filter, u_data, dt)
@@ -352,8 +284,8 @@ while t < t_end
     if t >= next_output
         KE, PE = compute_energies(u_data, v_data, η_data)
         KE_mean, _ = compute_energies(u_mean, v_mean, η_mean)
-        KE_wave, PE_wave = compute_wave_energy(u_prime, v_prime, η_prime)
-        enstrophy = compute_enstrophy(u_data, v_data)
+        KE_wave, PE_wave = compute_energies(u_prime, v_prime, η_prime)
+        enstrophy = shallow_water_enstrophy(fields, halos, dist, Lx/Nx, Ly/Ny, Nx*Ny)
 
         push!(time_series, t)
         push!(KE_total_series, KE)
@@ -373,16 +305,16 @@ end
 # Final Summary with Filter Comparison
 # ============================================================================
 
+KE_final, PE_final = compute_energies(u_data, v_data, η_data)
+KE_mean_final, _ = compute_energies(u_mean, v_mean, η_mean)
+KE_wave_final, _ = compute_energies(u_prime, v_prime, η_prime)
+
 if rank == 0
     println()
     println("=" ^ 70)
     println("Simulation Complete")
     println("=" ^ 70)
     println()
-
-    KE_final, PE_final = compute_energies(u_data, v_data, η_data)
-    KE_mean_final, _ = compute_energies(u_mean, v_mean, η_mean)
-    KE_wave_final, _ = compute_wave_energy(u_prime, v_prime, η_prime)
 
     println("Final state diagnostics:")
     @printf("  Total KE: %.6f\n", KE_final)

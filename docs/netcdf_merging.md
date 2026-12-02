@@ -187,9 +187,15 @@ chmod +x scripts/merge_netcdf.jl
 julia scripts/merge_netcdf.jl [OPTIONS] HANDLER_NAME [HANDLER_NAME2 ...]
 ```
 
+Handler arguments may include their run directory, for example `runs/day1/snapshots`.
+The command exits with status zero when every requested merge succeeds. With
+`--cleanup`, it deletes a set's rank files after publishing that set's verified output.
+The ranks must agree on their committed simulation times and iterations.
+
 ### Options
-- `--set=N`: Set number to merge (default: 1)
-- `--output=FILE`: Output filename (auto-generated if not specified)
+
+- `--set=N` selects one set. The default includes all discovered sets.
+- `--output=FILE` sets the destination for a single handler and set. Each requested merge must have its own destination.
 - `--mode=MODE`: Merge mode (concat, reconstruct, decomp)
 - `--cleanup`: Delete source files after successful merge
 - `--auto`: Auto-discover all mergeable handlers
@@ -202,7 +208,7 @@ julia scripts/merge_netcdf.jl [OPTIONS] HANDLER_NAME [HANDLER_NAME2 ...]
 julia scripts/merge_netcdf.jl snapshots
 
 # Advanced options
-julia scripts/merge_netcdf.jl --mode=concat --cleanup --output=final.nc snapshots
+julia scripts/merge_netcdf.jl --mode=concat --cleanup --set=1 --output=final.nc snapshots
 
 # Auto-discovery
 julia scripts/merge_netcdf.jl --auto --quiet

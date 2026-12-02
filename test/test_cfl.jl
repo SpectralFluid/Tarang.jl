@@ -59,3 +59,24 @@ end
 
     @test isapprox(dt, expected_dt; rtol=1e-6)
 end
+
+@testset "CFL uses the minimum polynomial node spacing" begin
+    coords = CartesianCoordinates("z")
+    dist = Distributor(coords; dtype=Float64)
+    for basis_type in (Legendre, ChebyshevU, ChebyshevV)
+        basis = basis_type(coords["z"]; size=32, bounds=(-1.0, 1.0))
+        u = VectorField(dist, coords, "u", (basis,), Float64)
+        fill!(grid_data!(only(u.components)), 1.0)
+        problem = InitialValueProblem([u])
+        add_equation!(problem, "dt(u) = 0")
+        cfl = CFL(InitialValueSolver(problem, RK111()); initial_dt=1.0, safety=0.5)
+        add_velocity!(cfl, u)
+        spacing = minimum(diff(vec(Tarang.local_grid(basis, dist, 1))))
+        @test only(Tarang.grid_spacing(u.domain)) ≈ spacing
+        if basis isa Legendre
+            frequency = evaluate(advective_cfl(u, coords))
+            @test grid_data!(frequency) ≈ fill(inv(spacing), 32)
+        end
+        @test compute_timestep(cfl) ≈ 0.5 * spacing
+    end
+end

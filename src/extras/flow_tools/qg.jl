@@ -25,7 +25,7 @@ with Neumann BCs from surface buoyancy:
 
 **Surfaces (InitialValueProblem for θ):**
 ```
-∂θ/∂t + u·∇θ = κ(-Δ)^α θ
+∂θ/∂t + u·∇θ = -κ(-Δ)^α θ
 ```
 where u = ∇⊥ψ evaluated at the surface.
 """
@@ -66,7 +66,9 @@ end
         f0=1.0, N=1.0,       # Physical parameters
         κ=0.0, α=0.5,        # Surface dissipation
         mesh_xy=(1,1),       # MPI mesh for horizontal
-        mesh_z=1             # MPI mesh for vertical (usually 1)
+        mesh_z=1,            # Vertical mesh
+        device=CPU(),        # Execution architecture
+        dtype                # Defaults to the device's floating-point type
     )
 
 Set up a full 3D Quasi-Geostrophic system with surface buoyancy dynamics.
@@ -110,11 +112,13 @@ function qg_system_setup(;
     f0::Real=1.0, N::Real=1.0,
     κ::Real=0.0, α::Real=0.5,
     mesh_xy::Tuple{Int,Int}=(1,1),
-    mesh_z::Int=1
+    mesh_z::Int=1,
+    device::AbstractArchitecture=CPU(),
+    dtype::Type=_default_field_dtype(device)
 )
     # 3D coordinates and distributor for interior
     coords_3d = CartesianCoordinates("x", "y", "z")
-    dist_3d = Distributor(coords_3d; mesh=(mesh_xy..., mesh_z), dtype=Float64)
+    dist_3d = Distributor(coords_3d; mesh=(mesh_xy..., mesh_z), dtype, device)
 
     # 3D bases
     x_basis = RealFourier(coords_3d["x"]; size=Nx, bounds=(0.0, Float64(Lx)))
@@ -124,8 +128,8 @@ function qg_system_setup(;
 
     # 2D coordinates and distributors for surfaces
     coords_2d = CartesianCoordinates("x", "y")
-    dist_2d_bot = Distributor(coords_2d; mesh=mesh_xy, dtype=Float64)
-    dist_2d_top = Distributor(coords_2d; mesh=mesh_xy, dtype=Float64)
+    dist_2d_bot = Distributor(coords_2d; mesh=mesh_xy, dtype, device)
+    dist_2d_top = Distributor(coords_2d; mesh=mesh_xy, dtype, device)
 
     # 2D bases for surfaces
     x_basis_2d = RealFourier(coords_2d["x"]; size=Nx, bounds=(0.0, Float64(Lx)))
@@ -133,21 +137,21 @@ function qg_system_setup(;
     bases_2d = (x_basis_2d, y_basis_2d)
 
     # Create 3D fields
-    ψ = ScalarField(dist_3d, "ψ", bases_3d, Float64)
-    q = ScalarField(dist_3d, "q", bases_3d, Float64)
+    ψ = ScalarField(dist_3d, "ψ", bases_3d, dtype)
+    q = ScalarField(dist_3d, "q", bases_3d, dtype)
 
     # Create 2D surface fields
-    θ_bot = ScalarField(dist_2d_bot, "θ_bot", bases_2d, Float64)
-    θ_top = ScalarField(dist_2d_top, "θ_top", bases_2d, Float64)
+    θ_bot = ScalarField(dist_2d_bot, "θ_bot", bases_2d, dtype)
+    θ_top = ScalarField(dist_2d_top, "θ_top", bases_2d, dtype)
 
     # Interior LinearBoundaryValueProblem: ∇²ψ + (f₀/N)² ∂²ψ/∂z² = q.  A second-order
     # Chebyshev equation with two boundary rows needs two horizontal tau fields;
     # without them each Fourier-mode system has Nz+2 rows but only Nz unknowns.
     # The Neumann--Neumann horizontal zero mode also has an arbitrary additive
     # constant, so a scalar tau and integral constraint fix that gauge.
-    tau_ψ0 = ScalarField(dist_3d, "tau_ψ0", (), Float64)
-    tau_ψ1 = ScalarField(dist_3d, "tau_ψ1", (x_basis, y_basis), Float64)
-    tau_ψ2 = ScalarField(dist_3d, "tau_ψ2", (x_basis, y_basis), Float64)
+    tau_ψ0 = ScalarField(dist_3d, "tau_ψ0", (), dtype)
+    tau_ψ1 = ScalarField(dist_3d, "tau_ψ1", (x_basis, y_basis), dtype)
+    tau_ψ2 = ScalarField(dist_3d, "tau_ψ2", (x_basis, y_basis), dtype)
     lift_basis = derivative_basis(z_basis, 2)
     interior_bvp = LinearBoundaryValueProblem([ψ, tau_ψ0, tau_ψ1, tau_ψ2])
     add_parameters!(interior_bvp;
@@ -175,7 +179,7 @@ function qg_system_setup(;
             neumann_bc("ψ", "z", Float64(H), "(N/f0)*θ_top"))
     add_bc!(interior_bvp, "integ(ψ) = 0")
 
-    # Surface IVPs: ∂θ/∂t + u·∇θ = κ(-Δ)^α θ
+    # Surface IVPs: ∂θ/∂t + u·∇θ = -κ(-Δ)^α θ
     surface_ivp_bot = InitialValueProblem([θ_bot])
     surface_ivp_bot.parameters["κ"] = Float64(κ)
     surface_ivp_bot.parameters["α"] = Float64(α)
@@ -315,7 +319,7 @@ function qg_advection_rhs(qg::QGSystem)
     dθ_dx_bot = evaluate_differentiate(Differentiate(qg.θ_bot, coord_x, 1), :g)
     dθ_dy_bot = evaluate_differentiate(Differentiate(qg.θ_bot, coord_y, 1), :g)
 
-    rhs_bot = ScalarField(qg.dist_2d_bot, "rhs_bot", qg.θ_bot.bases, Float64)
+    rhs_bot = ScalarField(qg.dist_2d_bot, "rhs_bot", qg.θ_bot.bases, qg.θ_bot.dtype)
     grid_data!(rhs_bot) .= -(get_grid_data(qg.u_bot.components[1]) .* get_grid_data(dθ_dx_bot) .+
                         get_grid_data(qg.u_bot.components[2]) .* get_grid_data(dθ_dy_bot))
 
@@ -327,7 +331,7 @@ function qg_advection_rhs(qg::QGSystem)
     dθ_dx_top = evaluate_differentiate(Differentiate(qg.θ_top, coord_x, 1), :g)
     dθ_dy_top = evaluate_differentiate(Differentiate(qg.θ_top, coord_y, 1), :g)
 
-    rhs_top = ScalarField(qg.dist_2d_top, "rhs_top", qg.θ_top.bases, Float64)
+    rhs_top = ScalarField(qg.dist_2d_top, "rhs_top", qg.θ_top.bases, qg.θ_top.dtype)
     grid_data!(rhs_top) .= -(get_grid_data(qg.u_top.components[1]) .* get_grid_data(dθ_dx_top) .+
                         get_grid_data(qg.u_top.components[2]) .* get_grid_data(dθ_dy_top))
 
@@ -342,7 +346,7 @@ Perform one timestep of the QG system.
 Algorithm:
 1. Invert PV: solve LinearBoundaryValueProblem for ψ given q, θ_bot, θ_top
 2. Compute surface velocities from ψ
-3. Advance surface buoyancy: θ_new = θ + dt * (-u·∇θ + κ(-Δ)^α θ)
+3. Advance surface buoyancy: θ_new = θ + dt * (-u·∇θ - κ(-Δ)^α θ)
 
 # Arguments
 - `qg`: QGSystem to advance
@@ -350,6 +354,7 @@ Algorithm:
 - `timestepper`: Time integration method (:RK4, :RK2, :Euler)
 """
 function qg_step!(qg::QGSystem, dt::Real; timestepper::Symbol=:RK4)
+    dt = convert(real(qg.θ_bot.dtype), dt)
     if timestepper == :RK4
         qg_step_rk4!(qg, dt)
     elseif timestepper == :RK2
@@ -375,8 +380,8 @@ function qg_step_euler!(qg::QGSystem, dt::Real)
     if qg.κ > 0
         frac_lap_bot = evaluate_fractional_laplacian(FractionalLaplacian(qg.θ_bot, qg.α), :g)
         frac_lap_top = evaluate_fractional_laplacian(FractionalLaplacian(qg.θ_top, qg.α), :g)
-        get_grid_data(rhs_bot) .-= qg.κ .* get_grid_data(frac_lap_bot)
-        get_grid_data(rhs_top) .-= qg.κ .* get_grid_data(frac_lap_top)
+        get_grid_data(rhs_bot) .-= convert(real(qg.θ_bot.dtype), qg.κ) .* get_grid_data(frac_lap_bot)
+        get_grid_data(rhs_top) .-= convert(real(qg.θ_bot.dtype), qg.κ) .* get_grid_data(frac_lap_top)
     end
 
     # 5. Euler step
@@ -386,8 +391,8 @@ end
 
 function qg_step_rk2!(qg::QGSystem, dt::Real)
     # Save initial state
-    θ_bot_0 = copy(get_grid_data(qg.θ_bot))
-    θ_top_0 = copy(get_grid_data(qg.θ_top))
+    θ_bot_0 = copy(grid_data!(qg.θ_bot))
+    θ_top_0 = copy(grid_data!(qg.θ_top))
 
     # Stage 1: Euler step to midpoint
     qg_step_euler!(qg, dt / 2)
@@ -400,8 +405,8 @@ function qg_step_rk2!(qg::QGSystem, dt::Real)
     if qg.κ > 0
         frac_lap_bot = evaluate_fractional_laplacian(FractionalLaplacian(qg.θ_bot, qg.α), :g)
         frac_lap_top = evaluate_fractional_laplacian(FractionalLaplacian(qg.θ_top, qg.α), :g)
-        get_grid_data(rhs_bot) .-= qg.κ .* get_grid_data(frac_lap_bot)
-        get_grid_data(rhs_top) .-= qg.κ .* get_grid_data(frac_lap_top)
+        get_grid_data(rhs_bot) .-= convert(real(qg.θ_bot.dtype), qg.κ) .* get_grid_data(frac_lap_bot)
+        get_grid_data(rhs_top) .-= convert(real(qg.θ_bot.dtype), qg.κ) .* get_grid_data(frac_lap_top)
     end
 
     get_grid_data(qg.θ_bot) .= θ_bot_0 .+ dt .* get_grid_data(rhs_bot)
@@ -410,8 +415,8 @@ end
 
 function qg_step_rk4!(qg::QGSystem, dt::Real)
     # Save initial state
-    θ_bot_0 = copy(get_grid_data(qg.θ_bot))
-    θ_top_0 = copy(get_grid_data(qg.θ_top))
+    θ_bot_0 = copy(grid_data!(qg.θ_bot))
+    θ_top_0 = copy(grid_data!(qg.θ_top))
 
     function compute_rhs()
         qg_invert!(qg)
@@ -421,8 +426,8 @@ function qg_step_rk4!(qg::QGSystem, dt::Real)
         if qg.κ > 0
             frac_lap_bot = evaluate_fractional_laplacian(FractionalLaplacian(qg.θ_bot, qg.α), :g)
             frac_lap_top = evaluate_fractional_laplacian(FractionalLaplacian(qg.θ_top, qg.α), :g)
-            get_grid_data(rhs_bot) .-= qg.κ .* get_grid_data(frac_lap_bot)
-            get_grid_data(rhs_top) .-= qg.κ .* get_grid_data(frac_lap_top)
+            get_grid_data(rhs_bot) .-= convert(real(qg.θ_bot.dtype), qg.κ) .* get_grid_data(frac_lap_bot)
+            get_grid_data(rhs_top) .-= convert(real(qg.θ_bot.dtype), qg.κ) .* get_grid_data(frac_lap_top)
         end
 
         return copy(get_grid_data(rhs_bot)), copy(get_grid_data(rhs_top))
@@ -454,7 +459,7 @@ end
 """
     qg_energy(qg::QGSystem)
 
-Compute total QG energy: E = ∫∫∫ (|∇ψ|² + S|∂ψ/∂z|²) dx dy dz
+Compute the volume-averaged QG energy density ⟨|∇ₕψ|² + S|∂ψ/∂z|²⟩, with S = (f₀/N)².
 
 For surface-only dynamics (SQG limit with q=0), this reduces to
 surface integrals involving θ.
@@ -465,7 +470,7 @@ function qg_energy(qg::QGSystem)
     ensure_layout!(qg.ψ, :g)
 
     coords = qg.ψ.dist.coordsys
-    S = (qg.f0 / qg.N)^2
+    S = convert(real(qg.ψ.dtype), (qg.f0 / qg.N)^2)
 
     # Compute gradient components
     coord_x = coords[1]
@@ -488,7 +493,7 @@ function qg_energy(qg::QGSystem)
     # Compute domain volume for averaging
     domain_volume = 1.0
     for basis in qg.ψ.bases
-        domain_volume *= (basis.bounds[2] - basis.bounds[1])
+        domain_volume *= (basis.meta.bounds[2] - basis.meta.bounds[1])
     end
 
     # `integrate()` already performs the global MPI.Allreduce internally

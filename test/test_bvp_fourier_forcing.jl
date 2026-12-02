@@ -119,29 +119,8 @@ end
     end
 end
 
-@testset "_bvp_bulk_target_vars picks a container for a pure-Fourier state" begin
-    # Independent of the assembly guard: the BVP forcing gather chose its per-equation
-    # containers from the NON-Fourier variables only, so a pure-Fourier state produced
-    # an empty list and no equation ever received its forcing. Selecting on that alone
-    # is wrong regardless of whether the operator assembles.
-    domain = PeriodicDomain(8)
-    u = ScalarField(domain, "u")
-    @test Tarang._bvp_bulk_target_vars([u]) == [1]
-
-    # A coupled state still prefers the non-Fourier variable, and 0-D tau variables
-    # are never valid containers.
-    coords = CartesianCoordinates("x", "z")
-    dist = Distributor(coords; dtype = Float64, device = CPU())
-    xb = RealFourier(coords["x"]; size = 8, bounds = (0.0, 2π))
-    zb = ChebyshevT(coords["z"]; size = 12, bounds = (0.0, 1.0))
-    dom = Domain(dist, (xb, zb))
-    v = ScalarField(dom, "v")
-    tau = ScalarField(dist, "tau", (), Float64)
-    @test Tarang._bvp_bulk_target_vars([v, tau]) == [1]
-
-    pure = ScalarField(Domain(dist, (xb, RealFourier(coords["z"]; size = 8, bounds = (0.0, 2π)))), "w")
-    @test Tarang._bvp_bulk_target_vars([pure, tau]) == [1]
-end
+include("periodic_forcing_cases.jl")
+check_periodic_steady_forcing(CPU())
 
 @testset "The global forcing vector refuses a non-constant RHS instead of zeroing it" begin
     # `build_forcing_vector` can only place a scalar per equation block: any RHS that

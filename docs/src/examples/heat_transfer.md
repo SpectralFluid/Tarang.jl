@@ -204,18 +204,12 @@ run!(solver; stop_iteration=20, progress=false)
 See the [Rayleigh-Bénard tutorial](../tutorials/ivp_2d_rbc.md) for the full-resolution
 version with output.
 
-!!! warning "Not available under MPI"
-    This example is serial-only, and it fails twice over. First, MPI decomposes the
-    *trailing* axes, and a Chebyshev axis cannot be decomposed (its DCT needs the whole
-    axis on each rank), so the `(x_fourier, z_chebyshev)` order above errors at `Domain`
-    construction: *"Reorder your bases so the Chebyshev axis comes BEFORE the Fourier
-    axes."* Second, even after reordering to `(z_chebyshev, x_fourier)`, the `-u⋅∇(T)` /
-    `-u⋅∇(u)` advection terms expand to a `∂z` derivative on the Chebyshev axis in the
-    *explicit* right-hand side; no rank owns the whole Chebyshev axis, so the solver
-    builds and then dies on the first step: *"cannot differentiate along the non-Fourier
-    axis of a DISTRIBUTED field ... Move the term to the implicit (L) side, or run in
-    serial."* What does run distributed is a Chebyshev-first domain whose explicit
-    right-hand side differentiates only along **Fourier** axes.
+!!! note "Run this example on one rank"
+    This example puts the Chebyshev axis last and builds horizontal tau fields
+    on the Fourier basis. Under CPU MPI that grid would split the Chebyshev
+    axis, so domain construction rejects it. The MPI guide shows the supported
+    Chebyshev-first grid and explains the RHS evaluator options.
+    [Running with MPI](../getting_started/running_with_mpi.md)
 
 ## Boundary Conditions
 

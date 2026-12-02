@@ -65,26 +65,24 @@ is exceeded the handler rolls over to `output/snapshots_s2/…`. (A base path wi
 directory part, `"snapshots"`, uses the name itself as the root, i.e.
 `snapshots/snapshots_s1/…` — passing a directory is clearer.)
 
-Tasks must be **field or operator objects**. A string expression
-(`add_task!(handler, "u*u")`) is accepted silently and then writes zeros — build the
-operator instead: `add_task!(handler, u ⋅ u; name="u2")`.
+For a product, pass the operator object, for example
+`add_task!(handler, u ⋅ u; name="u2")`. The handler also resolves a field name
+such as `"T"` or a scalar derivative such as `"∂x(T)"`. Unresolved string
+expressions can produce a zero-filled variable.
 
-On a CUDA run the same API stages each unique field/layout to a CPU array once
-per write, because NetCDF cannot write a `CuArray` directly. This is a bulk,
-synchronizing device-to-host copy; it does not use scalar GPU indexing and it
-does not move the solver field itself off the GPU. Grid- and coefficient-layout
-tasks are both supported. A completed timestep's algebraic constraints are not
-re-solved by the writer, so producing a snapshot is observational and leaves the
-live solver state unchanged.
+On CUDA, ROCm and Metal, the handler copies each requested field, layout and
+scale to host memory once per write. Tasks that use the same data share that
+copy. The solver field stays on the GPU. The handler can reuse staging buffers
+across writes up to its `staging_max_bytes` and `staging_max_entries` limits.
 
 ### Handler bound to the distributor
 
-The `dist` method takes a `vars` Dict and does **not** register itself with a solver.
-If you use it, hand it to `run!` via `outputs=` (or call `process!` yourself):
+The `dist` method takes a dictionary of named fields. Supply the solver for
+clock metadata and pass the handler to `run!` through `outputs=`.
 
 ```julia
 handler_dist = add_file_handler("output/snapshots_dist", dist, Dict("T" => T);
-                                parallel="virtual", iter=5, max_writes=100)
+                                solver=solver, parallel="virtual", iter=5, max_writes=100)
 add_task!(handler_dist, T; name="temperature")
 
 run!(solver; stop_iteration=20, outputs=[handler_dist], progress=false)
@@ -99,7 +97,7 @@ h_gather  = add_file_handler("output/snap_gather",  solver; parallel="gather")
 h_virtual = add_file_handler("output/snap_virtual", solver; parallel="virtual")
 ```
 
-On the CPU NetCDF path, `parallel` only decides the file layout in the serial case:
+For NetCDF output, `parallel` selects the file layout in the serial case:
 `"gather"` with one process writes a single file, `output/snap_gather_s1/snap_gather_s1.nc`.
 With more than one process — in **either** mode — every rank writes its own file,
 `…_s1/…_s1_p0.nc`, `…_s1_p1.nc`, …, each holding that rank's slab: on two ranks of a
@@ -118,7 +116,7 @@ keywords are `sim_dt` (simulation time), `iter` (iterations) and `wall_dt`
 ```julia
 h1 = add_file_handler("output/snaps_simdt", solver; sim_dt=0.002)  # every 0.002 sim-time
 h2 = add_file_handler("output/timeseries",  solver; iter=5)        # every 5 iterations
-h3 = add_file_handler("output/restarts",    solver; wall_dt=60.0)  # every 60 wall seconds
+h3 = add_file_handler("output/wall_snaps",  solver; wall_dt=60.0)  # every 60 wall seconds
 ```
 
 If you drive the loop yourself instead of using `run!`, call `process!` each step and
@@ -365,21 +363,35 @@ data = Array(get_grid_data(T))    # dense (16, 16) Matrix{Float64}, ready to plo
 
 ## Checkpointing
 
-Tarang has a built-in checkpoint type: `save_state` writes every field in
-`solver.state` plus the simulation clock (`sim_time`, `iteration`, `dt`) to
-NetCDF via the slab layer, and `load_state!` restores them — on CPU, at any rank
-count. On GPU, single-device staging is covered but **GPU + MPI checkpointing is
-untested**: it takes a different geometry branch that no test executes. See
-[Checkpoint and restart](../api/io.md#Checkpoint-and-restart) for the full API,
-including what GPU support does and does not cover and which schemes warn on
-restart.
+Register a periodic checkpoint writer on the solver. Here Tarang writes every
+100 iterations and once more at the final iteration.
 
 ```julia
-save_state(solver, "checkpoints/run1")
-# … later, or in a new process, with the same problem/solver built …
-load_state!(solver, "checkpoints/run1")
-run!(solver; stop_iteration=solver.iteration + 20, cfl=cfl, progress=false)
+add_checkpointer!(solver, Checkpointer("checkpoints/run1"; interval=100))
+run!(solver; stop_iteration=250, checkpoint_at_end=true)
 ```
+
+On a single CPU process or a single GPU, the writer saves iteration 100
+to `checkpoints/run1.nc`, then replaces that file at iterations 200 and 250.
+With multiple MPI ranks, each save replaces the rank files in the same
+`checkpoints/run1/` directory. Keep those files together for pickup.
+To retain earlier iterations as separate checkpoints, pass `overwrite=false`
+to `Checkpointer`.
+
+In a new process, reconstruct the same problem and solver. Registering the same
+prefix lets `pickup=true` find iteration 250 and continue from step 251.
+Open diagnostic handlers with `mode="append"` to retain existing records.
+If diagnostics extend beyond the checkpoint, Tarang resumes writing after
+the last committed iteration and simulation time.
+
+```julia
+add_checkpointer!(solver, Checkpointer("checkpoints/run1"; interval=100))
+run!(solver; pickup=true, stop_iteration=500)
+```
+
+For a one-off save use `save_state(solver, path)`; restore it with
+`load_state!(solver, path)`. See [Checkpoint and restart](../api/io.md#Checkpoint-and-restart)
+for supported solver state, MPI layouts, and the runnable two-process example.
 
 `load_state!` writes into `solver.state` (the integrator's live fields), **not**
 the problem-variable handles — that is required, not optional:

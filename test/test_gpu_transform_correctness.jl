@@ -25,6 +25,8 @@ using Test
 using Tarang
 using LinearAlgebra
 using Random
+include("gpu_float32_cases.jl")
+include("gpu_boundary_cases.jl")
 try
     using CUDA
 catch
@@ -81,6 +83,9 @@ else
     end
 
     @testset "GPU transform correctness vs CPU" begin
+        check_scaled_field_diagnostics(GPU(backend=:cuda))
+        check_device_rolling_pickup(GPU(backend=:cuda))
+        check_device_constraint_cases(GPU(backend=:cuda))
         @testset "2D RealFourier" begin
             mk(c) = (RealFourier(c["x"]; size=16, bounds=(0.0, 2π)),
                      RealFourier(c["y"]; size=16, bounds=(0.0, 2π)))

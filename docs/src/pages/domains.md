@@ -178,8 +178,9 @@ The round trip is exact to roundoff (measured `4.4e-16` on a 32×16 Fourier–Ch
 
 ## Domain Decomposition
 
-PencilArrays decomposes the **trailing** dimensions of the domain, so a 2D domain gets a
-**1D** mesh and a 3D domain gets a **2D** mesh:
+The CPU PencilArrays grid layout splits the **trailing** dimensions. The
+default is a 1D mesh for a 2D domain and a 2D mesh for a 3D domain.
+A 3D slab mesh splits only the last grid axis.
 
 ```
 2D Domain (32 × 16), pure Fourier, on 2 processes (auto mesh = (2,)):
@@ -272,17 +273,15 @@ coordinate system.
 
 ### Mesh Selection
 
-Do not hand-pick a mesh; omit `mesh=` and let the distributor choose. The rule it follows is
-forced by the decomposition:
+Omit `mesh=` to use the default, or select a mesh for your domain.
 
 | Domain | Valid mesh | Auto choice on 4 ranks |
 |--------|------------|------------------------|
 | 2D | 1D, e.g. `(4,)` | `(4,)` |
-| 3D | 2D, e.g. `(2, 2)` | `(2, 2)` |
+| 3D | 1D slab `(4,)` or 2D pencil `(2, 2)` | `(2, 2)` |
 
-A mesh whose rank equals the domain dimension (a 2D domain with a `(2, 2)` mesh) decomposes
-*every* axis, leaves no axis local for the FFT, and fails hard with
-`PencilFFT plan creation failed with 4 MPI processes`.
+Building a 2D spectral domain on a `(2, 2)` mesh raises an `ArgumentError`
+because PencilFFTs needs a local axis in every transform stage.
 
 ### Resolution Balance
 

@@ -81,4 +81,30 @@ end
     @test all(isapprox.(prof_y, collect(1.0:N); rtol=1e-12))
 end
 
+@testset "MPI output slices use global positions (np=$nprocs)" begin
+    coords = CartesianCoordinates("lon", "y")
+    dist = Distributor(coords)
+    n = 9
+    bases = ntuple(i -> RealFourier(coords[("lon", "y")[i]]; size=n, bounds=(0.0, 2π)), 2)
+    u = ScalarField(dist, "u", bases, Float64)
+    mpired_fill!(u, (i, j) -> Float64(100i + j), n)
+    v = ScalarField(dist, "v", bases, Float64)
+    mpired_fill!(v, (i,j) -> sinpi(2*(i-1)/n) * (j+2), n)
+    root = MPI.bcast(rank == 0 ? mktempdir() : "", 0, comm)
+    h = Tarang.add_file_handler(joinpath(root, "slices"), dist, Dict("u" => u, "v" => v))
+    Tarang.add_slice_task!(h, u; dim=:lon, idx=n, name="row")
+    Tarang.add_slice_task!(h, u; dim=2, idx=n, name="column")
+    Tarang.add_slice_task!(h, u; slices=(lon=0.5, y=n), name="point")
+    Tarang.add_slice_task!(h, "u"; dim=:y, idx=n, name="named_column")
+    Tarang.add_slice_task!(h, "d(v,lon)"; dim=:y, idx=n, name="derivative")
+    @test Tarang.process!(h)
+    file = Tarang.current_file(h)
+    @test vec(Tarang.group_ncread(file, "vars", "row")) == 100n .+ (1:n)
+    @test vec(Tarang.group_ncread(file, "vars", "column")) == 100 .* (1:n) .+ n
+    @test only(Tarang.group_ncread(file, "vars", "point")) == 500 + n
+    @test vec(Tarang.group_ncread(file, "vars", "named_column")) == 100 .* (1:n) .+ n
+    @test vec(Tarang.group_ncread(file, "vars", "derivative")) ≈ (n+2) .* cospi.(2 .* (0:n-1) ./ n)
+    close(h)
+end
+
 MPI.Finalize()

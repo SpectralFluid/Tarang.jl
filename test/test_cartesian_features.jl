@@ -110,6 +110,20 @@ end
         @test isapprox(Tarang.get_grid_data(h2), -original; atol=1e-10)
     end
 
+    @testset "Unary operators on scaled working grids" begin
+        for n in (23, 24), source_layout in (:g, :c)
+            field, x, _, _, _ = make_1d_fourier_field(N=16)
+            grid_data!(field) .= cos.(7 .* x)
+            ensure_layout!(field, source_layout)
+            set_scales!(field, n / 16)
+            scaled_x = 2π .* (0:n-1) ./ n
+            h = evaluate(Tarang.hilbert(field), :c)
+            @test grid_data!(h) ≈ sin.(7 .* scaled_x) atol=1e-12
+            s = evaluate(Tarang.sin_field(field), :c)
+            @test grid_data!(s) ≈ sin.(cos.(7 .* scaled_x)) atol=1e-12
+        end
+    end
+
     @testset "hilbert constructor" begin
         field, _, _, _, _ = make_1d_fourier_field()
         ht = Tarang.hilbert(field)

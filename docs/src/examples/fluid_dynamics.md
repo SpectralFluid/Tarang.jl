@@ -524,10 +524,10 @@ mpiexecjl --project=. -n 2 julia kelvin_helmholtz.jl
 The Kelvin-Helmholtz script above gives bit-identical output at 1 and 2 ranks
 (`max|zeta| = 18.62`, `E = 0.3948`).
 
-The wall-bounded examples (channel, double-diffusive, rotating convection) are **serial**: their
-right-hand sides contain `-u⋅∇(u)`, a Chebyshev derivative in the explicit RHS, which a
-distributed run rejects (each rank owns only part of the Chebyshev axis). MPI also requires the
-Chebyshev axis to come *first* in the domain. See [Running with MPI](../getting_started/running_with_mpi.md).
+Run the wall-bounded examples here on one rank. Their Chebyshev-last grids
+would split the wall axis across ranks under CPU MPI. The MPI guide covers
+Chebyshev-first grids and the evaluator for explicit wall-normal derivatives.
+[Running with MPI](../getting_started/running_with_mpi.md)
 
 ## See Also
 

@@ -9,6 +9,29 @@ function _derivative_result_test_domain(N=16)
     return coords, dist, (basis,)
 end
 
+@noinline function _retired_derivative_references(close_dist)
+    coords, dist, bases = _derivative_result_test_domain(32)
+    field = ScalarField(dist, "u", bases, Float64)
+    set!(field, sin)
+    result = Tarang.evaluate_differentiate(Differentiate(field, coords["x"], 1), :g; own=false)
+    scratch = first(only(values(dist.derivative_fft_buffers)))[1]
+    refs = (WeakRef(dist), WeakRef(result), WeakRef(scratch))
+    if close_dist
+        close(dist)
+        @test isempty(dist.derivative_result_pools)
+        @test isempty(dist.derivative_fft_buffers)
+    end
+    return refs
+end
+
+@testset "a long-lived task releases derivative fields and FFT plans with their distributor" begin
+    for close_dist in (true, false)
+        refs = _retired_derivative_references(close_dist)
+        GC.gc(true)
+        @test all(r -> r.value === nothing, refs)
+    end
+end
+
 @testset "active tasks have exclusive derivative result buffers" begin
     _, dist, bases = _derivative_result_test_domain()
     count = 2 * Tarang._DERIV_RESULT_POOL_SIZE + 3

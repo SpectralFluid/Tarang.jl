@@ -8,22 +8,77 @@
 Distributed FFT using GPU computation and MPI communication.
 
 For a domain decomposed along dimension `decomp_dim`:
-- FFTs along other dimensions are local (use CUFFT)
+- FFTs along other dimensions use the active GPU backend
 - FFT along decomp_dim requires distributed transpose
 """
 mutable struct DistributedGPUFFT
     config::DistributedGPUConfig
+    execution_lock::ReentrantLock
+    workspace_queue::Union{Nothing, Tuple}
 
-    # Local FFT plans (for non-distributed dimensions)
-    local_plans::Dict{Int, Any}
+    # CPU FFTW plans and per-device/queue GPU transform workspaces
+    local_plans::Dict{Tuple, Any}
 
     # Transpose buffers
-    transpose_send::Union{Nothing, Any}  # GPU array for send
-    transpose_recv::Union{Nothing, Any}  # GPU array for recv
+    transpose_send::Union{Nothing, AbstractVector}
+    transpose_recv::Union{Nothing, AbstractVector}
+    transpose_work::Union{Nothing, AbstractArray}
+    transform_work::Union{Nothing, AbstractArray}
 
     function DistributedGPUFFT(config::DistributedGPUConfig)
-        new(config, Dict{Int, Any}(), nothing, nothing)
+        new(config, ReentrantLock(), nothing, Dict{Tuple, Any}(), nothing, nothing, nothing, nothing)
     end
+end
+
+# Bare backend transforms borrow scratch through the active workspace scope.
+# Give each distributed plan its own cache, partitioned by execution queue.
+function _with_distributed_fft_workspace(transform!::F, output, input, dfft) where F
+    lock(dfft.execution_lock) do
+        arch = architecture(input)
+        is_gpu(arch) || return transform!(output, input, dfft)
+        ensure_device!(arch)
+        key = (:gpu, arch.device, _gpu_workspace_queue(arch))
+        if dfft.workspace_queue != key
+            # A previous queue can still be unpacking into the output. Its
+            # in-flight commands keep their buffers; this queue gets its own.
+            dfft.transpose_send = dfft.transpose_recv = nothing
+            dfft.transpose_work = dfft.transform_work = nothing
+            dfft.workspace_queue = key
+        end
+        workspace = get!(IdDict{Any,Any}, dfft.local_plans, key)
+        return task_local_storage(() -> transform!(output, input, dfft), _GPU_WORKSPACE_SCOPE,
+                                  (current_task(), workspace))
+    end
+end
+
+# Complex-to-complex transforms can use the destination as their working array.
+# A destination with another precision or storage layout needs a separate buffer
+# so that every dimension is computed in the input's transform precision.
+function _distributed_fft_input!(output, input, dfft)
+    size(output) == size(input) || throw(DimensionMismatch("distributed FFT input and output sizes must match"))
+    arch = architecture(input)
+    T = complex(promote_type(Float32, float(eltype(input))))
+    if output isa array_type(arch, T) && _device_cache_token(output) == _device_cache_token(input)
+        work = output
+    else
+        work = dfft.transform_work
+        if !_matches_fft_work(work, input, T, size(input))
+            work = dfft.transform_work = similar(input, T, size(input))
+        end
+    end
+    if work !== input
+        if eltype(work) === eltype(input)
+            copyto!(work, input)
+        else
+            work .= input
+        end
+    end
+    return work
+end
+
+function _matches_fft_work(work, input, T, dims)
+    return work isa array_type(architecture(input), T) && size(work) == dims &&
+           _device_cache_token(work) == _device_cache_token(input)
 end
 
 """
@@ -38,15 +93,16 @@ Strategy:
 4. Distributed transpose back to original layout
 """
 function distributed_fft_forward!(output, input, dfft::DistributedGPUFFT)
+    return _with_distributed_fft_workspace(_distributed_fft_forward!, output, input, dfft)
+end
+
+function _distributed_fft_forward!(output, input, dfft)
     config = dfft.config
     ndims_data = ndims(input)
     decomp_dim = config.decomp_dim
-    # Transpose buffers and intermediates are allocated on the current device:
-    # make it the device holding the data (never one derived from the rank).
-    ensure_device!(architecture(input))
 
     # Step 1: Local FFTs on non-distributed dimensions
-    current = input
+    current = _distributed_fft_input!(output, input, dfft)
     for dim in 1:ndims_data
         if dim != decomp_dim
             current = local_fft_dim!(current, dim, dfft)
@@ -62,7 +118,9 @@ function distributed_fft_forward!(output, input, dfft::DistributedGPUFFT)
         current = local_fft_dim!(current, decomp_dim, dfft)
     end
 
-    output .= current
+    if output !== current
+        output .= current
+    end
     return output
 end
 
@@ -72,12 +130,15 @@ end
 Perform backward (inverse) distributed FFT.
 """
 function distributed_fft_backward!(output, input, dfft::DistributedGPUFFT)
+    return _with_distributed_fft_workspace(_distributed_fft_backward!, output, input, dfft)
+end
+
+function _distributed_fft_backward!(output, input, dfft)
     config = dfft.config
     ndims_data = ndims(input)
     decomp_dim = config.decomp_dim
-    ensure_device!(architecture(input))   # see distributed_fft_forward!
 
-    current = input
+    current = _distributed_fft_input!(output, input, dfft)
 
     # Step 1: Distributed inverse FFT on decomp_dim
     if config.size > 1
@@ -93,24 +154,19 @@ function distributed_fft_backward!(output, input, dfft::DistributedGPUFFT)
         end
     end
 
-    output .= current
+    if output !== current
+        output .= current
+    end
     return output
 end
 
 """
     local_fft_dim!(data, dim, dfft)
 
-Perform local FFT along dimension `dim` using GPU.
-This is a placeholder - actual implementation requires CUDA extension.
+Perform a local FFT along dimension `dim` using the array’s backend.
 """
 function local_fft_dim!(data, dim::Int, dfft::DistributedGPUFFT)
-    arch = architecture(data)
-    if is_gpu(arch)
-        # Delegate to fft_in_dim! which the CUDA extension overrides for CuArray
-        return fft_in_dim!(data, dim, :forward, arch)
-    end
-    data .= FFTW.fft(data, dim)
-    return data
+    return _local_distributed_fft!(data, dim, :forward, dfft)
 end
 
 """
@@ -119,12 +175,21 @@ end
 Perform local inverse FFT along dimension `dim` using GPU.
 """
 function local_ifft_dim!(data, dim::Int, dfft::DistributedGPUFFT)
-    arch = architecture(data)
-    if is_gpu(arch)
-        return fft_in_dim!(data, dim, :backward, arch)
+    return _local_distributed_fft!(data, dim, :backward, dfft)
+end
+
+function _local_distributed_fft!(data, dim, direction, dfft)
+    work = eltype(data) <: Complex ? data : complex.(data)
+    isempty(work) && return work
+    arch = architecture(work)
+    is_gpu(arch) && return fft_in_dim!(work, dim, direction, arch)
+    # Caller-owned output buffers can have different FFTW alignment.
+    key = (eltype(work), size(work), strides(work), dim, direction)
+    plan = get!(dfft.local_plans, key) do
+        flags = FFTW.ESTIMATE | FFTW.UNALIGNED
+        direction === :forward ? FFTW.plan_fft!(work, dim; flags) : FFTW.plan_ifft!(work, dim; flags)
     end
-    data .= FFTW.ifft(data, dim)
-    return data
+    return mul!(work, plan, work)
 end
 
 """
@@ -188,6 +253,16 @@ function distributed_fft_staged!(data, dim::Int, dfft::DistributedGPUFFT, direct
     return arch isa CPU ? final_cpu : on_architecture(arch, final_cpu)
 end
 
+function _ensure_transpose_buffers!(dfft::DistributedGPUFFT, data, buf_size)
+    send = dfft.transpose_send
+    if send === nothing || eltype(send) !== eltype(data) || length(send) < buf_size ||
+       architecture(send) != architecture(data) || _device_cache_token(send) != _device_cache_token(data)
+        # Allocate both before publishing to leave a usable pair if allocation fails.
+        dfft.transpose_send, dfft.transpose_recv = similar(data, buf_size), similar(data, buf_size)
+    end
+    return nothing
+end
+
 """
     distributed_fft_cuda_aware!(data, dim, dfft, direction)
 
@@ -217,12 +292,9 @@ function distributed_fft_cuda_aware!(data, dim::Int, dfft::DistributedGPUFFT, di
     end
 
     comm = config.comm
-    nprocs = config.size
-    rank = config.rank
 
     # Get data dimensions
     dims = size(data)
-    global_n = config.global_shape[dim]
 
     # Compute transposed dimensions and buffer sizes
     transposed_dims = _compute_transposed_dims(dims, dim, config)
@@ -230,11 +302,7 @@ function distributed_fft_cuda_aware!(data, dim::Int, dfft::DistributedGPUFFT, di
     recv_elements = prod(transposed_dims)
     buf_size = max(send_elements, recv_elements)
 
-    # Ensure transpose buffers are large enough for both directions
-    if dfft.transpose_send === nothing || length(dfft.transpose_send) < buf_size
-        dfft.transpose_send = similar(data, buf_size)
-        dfft.transpose_recv = similar(data, buf_size)
-    end
+    _ensure_transpose_buffers!(dfft, data, buf_size)
 
     # Step 1: Pack data into send buffer. The direction is passed explicitly: it
     # cannot be inferred from the shape when global_n == 1 (see the CUDA override).
@@ -252,7 +320,10 @@ function distributed_fft_cuda_aware!(data, dim::Int, dfft::DistributedGPUFFT, di
     MPI.Alltoallv!(sendbuf, recvbuf, comm)
 
     # Step 4: Unpack into transposed layout using GPU kernels
-    gpu_transposed = similar(data, transposed_dims...)
+    gpu_transposed = dfft.transpose_work
+    if !_matches_fft_work(gpu_transposed, data, eltype(data), transposed_dims)
+        gpu_transposed = dfft.transpose_work = similar(data, transposed_dims)
+    end
     _gpu_unpack_from_transpose!(gpu_transposed, dfft.transpose_recv, dim, config; reverse=false)
 
     # Step 5: Local FFT on now-local dimension
@@ -279,10 +350,9 @@ function distributed_fft_cuda_aware!(data, dim::Int, dfft::DistributedGPUFFT, di
     MPI.Alltoallv!(sendbuf_r, recvbuf_r, comm)
 
     # Step 8: Unpack back to original layout using GPU kernels
-    output = similar(data, dims...)
-    _gpu_unpack_from_transpose!(output, dfft.transpose_recv, dim, config; reverse=true)
+    _gpu_unpack_from_transpose!(data, dfft.transpose_recv, dim, config; reverse=true)
 
-    return output
+    return data
 end
 
 """

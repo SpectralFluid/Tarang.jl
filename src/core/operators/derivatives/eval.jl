@@ -542,13 +542,13 @@ dimension) returns a zeroed field. Note the result basis can differ from the
 operand's — e.g. Chebyshev differentiation maps `ChebyshevT → ChebyshevU` — so
 the result is built from the differentiated component's bases, not the operand's.
 
-Scalar derivatives use a rotating internal result pool owned by the current
-task. The public default `own=true` copies those borrowed buffers before returning
+Each distributor maintains a rotating internal result pool for each active task.
+The public default `own=true` copies those borrowed buffers before returning
 them, so callers may retain results safely. Internal callers that fully consume a
 scalar result before the pool can wrap may pass `own=false` to avoid that copy.
 """
-# Each task owns its rotating derivative-result buffers, keyed by basis, dtype,
-# and distributor. A thread-local pool would still allow overlapping tasks on
+# Each distributor owns task-exclusive derivative-result buffers, keyed by basis
+# and dtype. A thread-local pool would still allow overlapping tasks on
 # the same worker to reuse live buffers when an evaluation yields.
 # Reuses fields instead of allocating a fresh ScalarField per derivative.
 # Uses N=16 distinct buffers (vs the global FieldPool's single-buffer reuse that
@@ -558,33 +558,39 @@ scalar result before the pool can wrap may pass `own=false` to avoid that copy.
 # one loop) never aliases buffer 1 with buffer 9 (8 was too small → T[3,3]
 # overwrote T[1,1]).
 const _DERIV_RESULT_POOL_SIZE = 16
-const _DERIV_RESULT_POOL_KEY = gensym(:tarang_derivative_results)
+const _DERIV_RESULT_POOL_LOCK = ReentrantLock()
 
 mutable struct _DerivativeResultPool
-    owner::Task
     buffers::Dict{Tuple, Vector{ScalarField}}
     index::Int
 end
 
-function _derivative_result_pool()
-    storage = task_local_storage()
-    pool = get(storage, _DERIV_RESULT_POOL_KEY, nothing)
+function _derivative_result_pool(dist::Distributor)
     owner = current_task()
-    # Check ownership even if a caller explicitly propagates task-local values
-    # into a child. Only the task holds this cache; no global registry keeps
-    # finished tasks or their fields alive.
-    if !(pool isa _DerivativeResultPool) || pool.owner !== owner
-        pool = _DerivativeResultPool(owner, Dict{Tuple, Vector{ScalarField}}(), 0)
-        storage[_DERIV_RESULT_POOL_KEY] = pool
+    key = objectid(owner)
+    return lock(_DERIV_RESULT_POOL_LOCK) do
+        pools = dist.derivative_result_pools
+        entry = get(pools, key, nothing)
+        if entry !== nothing && entry[1].value === owner
+            return entry[2]::_DerivativeResultPool
+        end
+        # New tasks retire dead task slots. Only the distributor strongly
+        # owns the fields, so an active task cannot keep a retired domain alive.
+        filter!(pools) do (_, (owner_ref, _))
+            task = owner_ref.value
+            task !== nothing && !istaskdone(task)
+        end
+        pool = _DerivativeResultPool(Dict{Tuple, Vector{ScalarField}}(), 0)
+        pools[key] = (WeakRef(owner), pool)
+        return pool
     end
-    return pool::_DerivativeResultPool
 end
 
 # `_checkout_deriv_result!` returns pool memory. Public evaluation owns it by
 # default; internal callers may explicitly borrow only for immediate consumption.
 function _checkout_deriv_result!(bases::Tuple, dtype::DataType, dist)
-    pool = _derivative_result_pool()
-    key = (bases, dtype, objectid(dist))
+    pool = _derivative_result_pool(dist)
+    key = (bases, dtype)
     bufs = get!(() -> Vector{ScalarField}(undef, _DERIV_RESULT_POOL_SIZE),
                 pool.buffers, key)
     i = (pool.index % _DERIV_RESULT_POOL_SIZE) + 1

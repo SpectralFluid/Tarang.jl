@@ -51,6 +51,12 @@ rank == 0 && println("=" ^ 60)
         @test global_nonzero_count(get_grid_data(field)) == 0
         @test global_nonzero_count(get_coeff_data(field)) == 0
     end
+    field = first(fields)
+    set!(field, (x, y) -> sin(x) + cos(y))
+    local_grid = get_grid_data(field)
+    xs, ys = PencilArrays.range_local(local_grid)
+    @test parent(local_grid) ≈ [sinpi(2(i-1)/N) + cospi(2(j-1)/N) for i in xs, j in ys]
+
 end
 
 rank == 0 && println("MPI field initialization tests completed")
