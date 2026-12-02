@@ -295,7 +295,8 @@ function _prepare_timestepper_restart(solver, src, clock)
     attrs = netcdf_file_info(path).gatts
     attrs["history_geometry"] == _history_local_geometry(solver) ||
         return nothing, "the rank-local decomposition or subproblem ordering changed"
-    bytes = reinterpret(UInt8, ncread(path, _HISTORY_VAR)::Vector{Int8})
+    payload = _with_netcdf_read_path(file -> ncread(file, _HISTORY_VAR), path)
+    bytes = reinterpret(UInt8, payload::Vector{Int8})
     io = IOBuffer(bytes)
     string(Base._crc32c(io)) == attrs["history_crc32c"] || error("Invalid timestepper history checksum in '$path'")
     seekstart(io)

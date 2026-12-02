@@ -71,20 +71,30 @@ function _with_staged_slabs(f, dist, stem)
     stage = joinpath(journal, "writing")
     staged_file = joinpath(stage, filename)
     _with_checkpoint_lock(dist, stem) do
+        scratch = nothing
         try
             _collectively(dist, "create slab staging directory") do
                 dist.rank == 0 && mkpath(stage)
+                if _needs_netcdf_alias(staged_file)
+                    scratch = mktempdir(_netcdf_temp_parent())
+                end
             end
             _collectively(dist, "write staged slab") do
-                f(staged_file, target)
-                ncputatt(staged_file, "global", Dict(_SLAB_GENERATION_ATTRIBUTE => generation))
+                payload = isnothing(scratch) ? staged_file : joinpath(scratch, "slab.nc")
+                f(payload, target)
+                ncputatt(payload, "global", Dict(_SLAB_GENERATION_ATTRIBUTE => generation))
+                isnothing(scratch) || _link_or_copy_slab(payload, staged_file)
             end
             _collectively(dist, "publish staged slabs") do
                 dist.rank == 0 && _publish_checkpoint_locked!(serial ? staged_file : stage, stem, dist.size)
             end
         finally
             _collectively(dist, "complete slab publication") do
-                dist.rank == 0 && _recover_checkpoint_publication!(stem)
+                try
+                    dist.rank == 0 && _recover_checkpoint_publication!(stem)
+                finally
+                    isnothing(scratch) || rm(scratch; recursive=true, force=true)
+                end
             end
         end
     end

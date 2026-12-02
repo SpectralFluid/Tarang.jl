@@ -69,6 +69,7 @@ NetCDF = "0.11, 0.12"
 OrderedCollections = "1"
 PencilArrays = "0.19, 0.20"
 PencilFFTs = "0.15, 0.16"
+Pkg = "1"
 Preferences = "1"
 Printf = "1"
 Random = "1"
@@ -88,7 +89,8 @@ CUDA = "052768ef-5323-5732-b1bb-66c8b64840ba"
 GPUArrays = "0c68f7d7-f131-5f86-a1c3-88cf8149b2d7"
 JET = "c3a54625-cd67-489e-a8e7-0a5a0ff4e31b"
 JLArrays = "27aeb0d3-9eb9-45fb-866b-73c2ecf80fcb"
+Pkg = "44cfe95a-1eb2-52ea-b672-e2afdf69b78f"
 Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 
 [targets]
-test = ["Aqua", "CUDA", "GPUArrays", "JET", "JLArrays", "Test"]
+test = ["Aqua", "CUDA", "GPUArrays", "JET", "JLArrays", "Pkg", "Test"]

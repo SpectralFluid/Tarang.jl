@@ -33,6 +33,57 @@ function _rename_output_path(src, dst)
     return nothing
 end
 
+# netCDF-C interprets Windows filenames in the active ANSI code page.
+# Julia's filesystem calls accept UTF-8, so only adapt names passed to netCDF.
+function _needs_netcdf_alias(path)
+    return Sys.iswindows() && !isascii(abspath(path)) &&
+           ccall(:GetACP, stdcall, UInt32, ()) != 65001
+end
+
+function _ascii_short_path(path)
+    wide = abspath(path)
+    n = ccall(:GetShortPathNameW, stdcall, UInt32,
+              (Cwstring, Ptr{UInt16}, UInt32), wide, C_NULL, 0)
+    n == 0 && return nothing
+    buf = Vector{UInt16}(undef, n)
+    len = ccall(:GetShortPathNameW, stdcall, UInt32,
+                (Cwstring, Ptr{UInt16}, UInt32), wide, buf, n)
+    0 < len < n || return nothing
+    short = transcode(String, buf[1:len])
+    return isascii(short) ? short : nothing
+end
+
+function _netcdf_temp_parent()
+    parent = abspath(tempdir())
+    isascii(parent) && return parent
+    short = _ascii_short_path(parent)
+    isnothing(short) && error("NetCDF needs an ASCII temporary path on this Windows volume. " *
+                              "Set TMP to an ASCII directory for this process.")
+    return short
+end
+
+# Same-volume files can be exposed under a second name without copying their
+# contents. Network shares and cross-volume temporary directories require a copy.
+function _link_or_copy_slab(src, dst)
+    try
+        hardlink(src, dst)
+    catch err
+        err isa Base.IOError || rethrow()
+        cp(src, dst)
+    end
+end
+
+function _with_netcdf_read_path(f, path)
+    _needs_netcdf_alias(path) || return f(path)
+    short = _ascii_short_path(path)
+    isnothing(short) || return f(short)
+    return mktempdir(_netcdf_temp_parent()) do dir
+        file = joinpath(dir, "slab.nc")
+        _link_or_copy_slab(realpath(path), file)
+        return f(file)
+    end
+end
+
 function create_empty_netcdf4_file!(filename::String)
     ncid = Int32[0]
     NetCDF.nc_create(filename, NetCDF.NC_NETCDF4 | NetCDF.NC_CLOBBER, ncid)
@@ -62,6 +113,9 @@ function _netcdf_absence(err)
 end
 
 function with_netcdf_file(filename::String, mode::Integer, f::Function)
+    if mode == NetCDF.NC_NOWRITE && _needs_netcdf_alias(filename)
+        return _with_netcdf_read_path(path -> with_netcdf_file(path, mode, f), filename)
+    end
     ncid = Int32[0]
     NetCDF.nc_open(filename, mode, ncid)
     try

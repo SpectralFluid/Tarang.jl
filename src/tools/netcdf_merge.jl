@@ -218,6 +218,7 @@ function _read_merge_variable(file, name, file_info)
 end
 
 function netcdf_file_info(file::String)
+    _needs_netcdf_alias(file) && return _with_netcdf_read_path(netcdf_file_info, file)
     NetCDF.open(file) do nc
         dims = [
             (name=dim.name, dimlen=Int(dim.dimlen), unlim=dim.unlim)
@@ -254,6 +255,9 @@ function netcdf_file_info(file::String)
 end
 
 function read_netcdf_variable(file::String, var_name::String; start=nothing, count=nothing)
+    if _needs_netcdf_alias(file)
+        return _with_netcdf_read_path(path -> read_netcdf_variable(path, var_name; start, count), file)
+    end
     for group in (NETCDF_VARS_GROUP, NETCDF_GRIDS_GROUP, NETCDF_TIME_GROUP)
         if group_var_exists(file, group, var_name)
             if start === nothing && count === nothing

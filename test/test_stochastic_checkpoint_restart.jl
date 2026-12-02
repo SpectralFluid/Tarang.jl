@@ -56,7 +56,7 @@ function _test_stochastic_restart(architecture)
         # alone would advance past this cached realization on the next step.
         precache && generate_forcing!(forcing, original.sim_time)
         saved_timestamp = forcing.last_update_time
-        path = save_state(original, joinpath(mktempdir(), "stochastic"))
+        path = save_state(original, joinpath(mktempdir(), "ψ", "stochastic"))
         resumed, restored = _stochastic_restart_solver(; architecture, separable, seed=999)
         output_buffer = get_cached_forcing(restored)
         load_state!(resumed, path)

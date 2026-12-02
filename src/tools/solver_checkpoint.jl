@@ -343,8 +343,10 @@ function _pin_checkpoint(path)
     try
         paths = _slab_files(path)
         isempty(paths) && return nothing
-        generation = NetCDF.open(first(paths)) do nc
-            get(nc.gatts, _SLAB_GENERATION_ATTRIBUTE, nothing)
+        generation = _with_netcdf_read_path(first(paths)) do path
+            NetCDF.open(path) do nc
+                get(nc.gatts, _SLAB_GENERATION_ATTRIBUTE, nothing)
+            end
         end
         generation === nothing || return (; file=nothing, identity=(length(paths), generation))
         file = open(first(paths), "r")

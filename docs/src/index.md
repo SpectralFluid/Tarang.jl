@@ -112,9 +112,9 @@ julia --project=. -e 'using Pkg; Pkg.add("MPI"); using MPI; MPI.install_mpiexecj
 On native Windows, launch through `MPI.mpiexec()` as shown in the
 [installation guide](getting_started/installation.md).
 
-For GPU execution, install the package for your hardware in the same Julia
-environment as Tarang. See the [GPU installation options](#Installation-Options)
-below.
+For GPU execution, install and load the backend for your hardware.
+The [GPU installation options](#Installation-Options) below show how to make
+each backend available to Tarang.
 
 ### 1D Diffusion
 
@@ -329,7 +329,7 @@ Depth = 1
 |-------|---------|----------|
 | **Default** | `Pkg.add(url="...")` | Single-process CPU |
 | **MPI** | Add `MPI`; use `mpiexecjl` (Unix/WSL) or `MPI.mpiexec()` (Windows) | Multi-process CPU with the matching MPI runtime |
-| **NVIDIA GPU** | `Pkg.add("CUDA")` | Load `CUDA` and select `GPU(backend=:cuda)` |
+| **NVIDIA GPU** | `julia --project=@v#.# -e 'using Pkg; Pkg.add("CUDA")'` | Load `CUDA` from Julia’s versioned default environment and select `GPU(backend=:cuda)` |
 | **AMD GPU** | `Pkg.add("AMDGPU")` | Load `AMDGPU` and select `GPU(backend=:amdgpu)` |
 | **Apple GPU** | `Pkg.add("Metal")` | Load `Metal` in a dedicated environment and select `GPU(backend=:metal)` |
 | **Cluster MPI** | `MPIPreferences.use_system_binary()` | Bind MPI.jl to the cluster's own MPI |

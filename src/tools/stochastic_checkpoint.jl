@@ -104,7 +104,7 @@ function _prepare_stochastic_restart(solver, src::SlabSource)
         version = slab_version
         get(attrs, "stochastic_forcing_julia", nothing) == _stochastic_checkpoint_julia() || error(
             "load_state!: stochastic RNG restart requires the same Julia major/minor version as the writer")
-        payload = ncread(file, _STOCHASTIC_CHECKPOINT_VAR)
+        payload = _with_netcdf_read_path(path -> ncread(path, _STOCHASTIC_CHECKPOINT_VAR), file)
         payload isa Vector{Int8} || error("load_state!: invalid stochastic forcing payload in '$file'")
         if reference === nothing
             reference = payload

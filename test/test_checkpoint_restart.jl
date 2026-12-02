@@ -444,7 +444,7 @@ end
             for dt in (0.018, 0.023, 0.021, 0.019, 0.025)
                 step!(writer, dt)
             end
-            path = save_state(writer, joinpath(dir, string(scheme)))
+            path = save_state(writer, joinpath(dir, "θ", string(scheme)))
             restored = _decay_solver(scheme())
             load_state!(restored, path)
             @test restored.timestepper_state.dt_history == writer.timestepper_state.dt_history
