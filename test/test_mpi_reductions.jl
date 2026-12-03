@@ -54,6 +54,28 @@ end
     @test isapprox(Tarang._global_var_val(local_slab, u),  var; rtol=1e-12)
     @test Tarang._global_extremum_val(local_slab, u, MPI.MIN) == 1.0
     @test Tarang._global_extremum_val(local_slab, u, MPI.MAX) == Float64(N)
+
+    fill!(grid_data!(u), rank + 1)
+    root = MPI.bcast(rank == 0 ? mktempdir() : "", 0, comm)
+    h = NetCDFFileHandler(joinpath(root, "named"), dist, Dict("u" => u))
+    add_mean_task!(h, "u"; name="mean")
+    add_mean_task!(h, "u + u"; name="twice")
+    add_rms_task!(h, "u"; name="rms")
+    add_variance_task!(h, "u"; name="variance")
+    add_extrema_task!(h, "u"; name="range")
+    @test Tarang.process!(h)
+    value(name) = only(Tarang.group_ncread(current_file(h), "vars", name))
+    @test value("mean") ≈ (nprocs + 1) / 2
+    @test value("twice") ≈ nprocs + 1
+    @test value("rms") ≈ sqrt((nprocs+1) * (2nprocs+1) / 6)
+    @test value("variance") ≈ (nprocs^2-1) / 12 * N^2 / (N^2-1)
+    @test (value("range_min"), value("range_max")) == (1, nprocs)
+    close(h)
+    if nprocs > 1
+        local_values = rank == 0 ? Float64[] : [Float64(rank)]
+        @test Tarang._global_extremum_val(local_values, u, MPI.MIN) == 1
+        @test Tarang._global_extremum_val(local_values, u, MPI.MAX) == nprocs - 1
+    end
 end
 
 @testset "MPI partial output reductions (profile / dims=) (np=$nprocs)" begin
@@ -69,13 +91,35 @@ end
 
     root = MPI.bcast(rank == 0 ? mktempdir() : "", 0, comm)
     h = NetCDFFileHandler(joinpath(root, "pencil"), dist, Dict("u" => u))
+    add_task!(h, u; name="raw")
     add_mean_task!(h, u; dims=:x, name="mean_x")
     add_profile_task!(h, u; dim=:x, name="profile_x")
+    add_variance_task!(h, u; dims=(:x, :y), name="variance_xy")
     @test Tarang.process!(h)
     file = Tarang.current_file(h)
     @test vec(Tarang.group_ncread(file, "vars", "mean_x")) ≈ fill((N+1)/2, N)
     @test vec(Tarang.group_ncread(file, "vars", "profile_x")) ≈ collect(1.0:N)
+    dim = Tarang.group_variable_metadata(file, "vars", "profile_x").dim_names[2]
+    @test Tarang.group_ncread(file, "grids", dim) ≈ (0:N-1) .* (2π/N)
+    @test Tarang.group_ncread(file, "vars", "variance_xy") ≈ [N^2/12]
     close(h)
+end
+
+if nprocs > 1
+    @testset "MPI profile collective allocates only profile-sized buffers" begin
+        n = 512
+        domain = PeriodicDomain(n, n)
+        u = ScalarField(domain, "u")
+        slab = fill(Float64(rank), size(grid_data!(u)))
+        root = MPI.bcast(rank == 0 ? mktempdir() : "", 0, comm)
+        h = NetCDFFileHandler(joinpath(root, "allocation"), domain.dist, Dict("u" => u))
+        add_profile_task!(h, u; dim=:y)
+        profile = only(h.tasks)["postprocess"]
+        @test length(profile(slab)) == n
+        # Exclude compilation and file I/O. Even one full-grid Float64 array
+        # exceeds this bound for a reduction returning just 512 numbers.
+        @test (@allocated profile(slab)) < n^2 * sizeof(Float64) ÷ 2
+    end
 end
 
 @testset "Transposable storage snapshots and profile output (np=$nprocs)" begin

@@ -146,6 +146,8 @@ add_profile_task!(handler, field; dim=2, name="field_profile_z")
 ```
 
 To average over several dimensions instead, use `add_mean_task!` with `dims=`.
+Grid-space profiles use the physical nodes of the retained axis. Under MPI, each
+rank writes the complete profile after combining contributions from its local slab.
 
 ---
 

@@ -425,7 +425,11 @@ function _make_shell_plan(magnitudes::AbstractArray{T,N}, edges, max_wavenumber,
         shell == 0 && continue
         i = linear[ntuple(d -> idx[perm[d]], Val(N))...]
         k = idx[1] - 1 + offset
-        indices[next[shell]] = 1 <= k <= last_interior ? -i : i
+        has_partner = 1 <= k <= last_interior
+        indices[next[shell]] = has_partner ? -i : i
+        # The offsets address stored coefficients. Shell averages count every
+        # physical mode, including the conjugate represented by this entry.
+        counts[shell] += has_partner
         next[shell] += 1
     end
     buffers = if arch isa GPU

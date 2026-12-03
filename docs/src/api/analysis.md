@@ -394,6 +394,8 @@ array dimensions.
 `power_spectrum` computes the radially-binned power spectrum of a scalar field. It puts the field in
 coefficient layout, then bins |f̂(k)|² by wavenumber magnitude, returning a NamedTuple with `k` (bin
 centres, physical wavenumber), `power`, `bin_counts` and `bin_edges`.
+Each bin counts physical Fourier modes, including the conjugate partners represented
+by a real FFT. Real and complex Fourier storage give the same shell average for the same field.
 
 **Every axis of the field must be a Fourier basis.** On a mixed Fourier×Chebyshev field it throws
 `Unsupported field dimensions: 2 with 1 Fourier bases`.

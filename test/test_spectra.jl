@@ -260,3 +260,20 @@ end
         @test maximum(spectrum.power) > 1
     end
 end
+
+@testset "Radial spectra count physical Fourier modes" begin
+    coords = CartesianCoordinates("x", "y")
+    dist = Distributor(coords; dtype=Float64)
+    for n in (15, 16)
+        spectra = map(((RealFourier, Float64), (ComplexFourier, ComplexF64))) do (basis, dtype)
+            bases = Tuple(basis(coords[axis]; size=n, bounds=(0.0, 2π)) for axis in ("x", "y"))
+            field = ScalarField(dist, "u", bases, dtype)
+            set!(field, (x, y) -> 1 + cos(x) + cos((n ÷ 2)*x))
+            power_spectrum(field; binning=CustomBinning([0., 0.5, 1.1, n ÷ 2 + 0.1]))
+        end
+        real_fft, full_fft = spectra
+        @test real_fft.bin_counts[1:2] == [1, 4]
+        @test real_fft.bin_counts == full_fft.bin_counts
+        @test real_fft.power ≈ full_fft.power
+    end
+end

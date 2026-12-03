@@ -127,14 +127,7 @@ function step_mcnab2!(state::TimestepperState, solver::InitialValueSolver)
         _apply_global_algebraic_rhs!(rhs, state, solver.problem, zero_rows, b[1])
 
         # Build and solve LHS: (a[0]*M + b[0]*L) X = RHS
-        # Cache single LU factorization; recompute only when (a[1],b[1]) changes.
-        cache_key = (a[1], b[1])
-        if get(state.timestepper_data, :mcnab2_lhs_key, nothing) !== cache_key
-            state.timestepper_data[:mcnab2_lhs_factor] = _factorize_timestep_matrix(a[1] * M_matrix + b[1] * L_matrix)
-            state.timestepper_data[:mcnab2_lhs_key] = cache_key
-        end
-        X_new = _timestep_vector_buffer!(state, :mcnab2_X_new_vec, length(rhs))
-        _timestep_ldiv!(X_new, state.timestepper_data[:mcnab2_lhs_factor], rhs)
+        X_new = _global_multistep_solve!(state, M_matrix, L_matrix, a[1], b[1], rhs)
 
         # Update state
         _push_vector_state!(state.history, X_new, current_state, 4)

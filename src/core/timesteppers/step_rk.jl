@@ -184,24 +184,15 @@ function step_rk_imex!(state::TimestepperState, solver::InitialValueSolver; ts::
     F_imp_vecs = _timestep_stage_vectors!(state, :imex_rk_F_imp_vecs, stages, vector_size)
     rhs_vec = _timestep_vector_buffer!(state, :imex_rk_rhs_vec, vector_size)
     Xs_vec = _timestep_vector_buffer!(state, :imex_rk_Xs_vec, vector_size)
-    # Cache LHS factorizations across timesteps, keyed by (dt, a_ii) so a stale
-    # factorization can never be served after dt changes.
-    #
-    # The key alone is not enough: under CFL-adaptive stepping every step has a
-    # new dt, so every step ADDED a factorization that no later step could ever
-    # look up again, and nothing ever removed it. Measured on 2-D 64^2 RealFourier
-    # with RK443 and a drifting dt: 72.2 KiB of retained sparse LU per step, for
-    # the life of the solver. Drop the whole table when dt changes — the entries
-    # from the previous dt are unreachable by construction — which bounds it at
-    # the number of distinct a_ii in one tableau. Constant dt keeps every hit, so
-    # the fixed-step path is unchanged. Mirrors the single-key caches used by
-    # `_global_multistep_solve!` and `step_mcnab2!`.
+    # Keep only the current step size and matrix pair. Stages with the same
+    # diagonal coefficient can share a factorization until a matrix is rebuilt.
     lhs_cache = get!(state.timestepper_data, :imex_rk_lhs_cache) do
         Dict{Tuple{Float64, Float64}, Any}()
     end::Dict{Tuple{Float64, Float64}, Any}
-    if get(state.timestepper_data, :imex_rk_lhs_dt, NaN) != dt
+    source = (dt, M_matrix, L_matrix)
+    if get(state.timestepper_data, :imex_rk_lhs_source, nothing) !== source
         empty!(lhs_cache)
-        state.timestepper_data[:imex_rk_lhs_dt] = dt
+        state.timestepper_data[:imex_rk_lhs_source] = source
     end
 
     skip_final_rhs = _rk_final_stage_rhs_unused(ts)

@@ -1279,24 +1279,9 @@ end
 """Evaluate NetCDF and dictionary handlers."""
 function evaluate_unified_handlers!(evaluator::UnifiedEvaluator, wall_time::Float64, sim_time::Float64, iteration::Int)
 
-    # Evaluate NetCDF handlers
+    # The handler applies its schedule and synchronizes wall-clock writes across ranks.
     for handler in evaluator.netcdf_handlers
-        # Broadcast write decision from rank 0 to prevent MPI deadlock
-        # (write_netcdf_data! may invoke collective MPI operations)
-        do_write = should_write(handler, wall_time, sim_time, iteration)
-        # Only the wall_dt cadence is rank-divergent; gate the deadlock-guard Bcast
-        # (and add the missing size>1 guard) on it (C1 efficiency fix).
-        if handler.wall_dt !== nothing && MPI.Initialized()
-            dist = get_solver_dist(evaluator.solver)
-            if dist.size > 1
-                do_write_arr = Ref(do_write)
-                MPI.Bcast!(do_write_arr, dist.comm; root=0)
-                do_write = do_write_arr[]
-            end
-        end
-        if do_write
-            write_netcdf_data!(handler, sim_time, iteration)
-        end
+        process!(handler, evaluator.solver; wall_time, sim_time, iteration)
     end
 
     # Evaluate dictionary handlers (in-memory). process! broadcasts its own

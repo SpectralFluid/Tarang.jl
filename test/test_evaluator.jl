@@ -37,6 +37,26 @@ using NetCDF
         @test should_write(handler_max, 0.0, 1.0, 2) == false  # max reached
     end
 
+    @testset "Unified NetCDF handlers use the supplied wall clock" begin
+        u = ScalarField(PeriodicDomain(8), "u")
+        problem = InitialValueProblem([u])
+        add_equation!(problem, "dt(u) = 0")
+        solver = InitialValueSolver(problem, RK111(); dt=0.125)
+        evaluator = UnifiedEvaluator(solver)
+        mktempdir() do dir
+            handler = add_netcdf_handler(evaluator, joinpath(dir, "wall"); wall_dt=1.0)
+            add_task!(handler, u; name="u")
+            for (i, wall) in enumerate((0.0, 0.25, 1.0, 1.75, 2.25))
+                evaluate_unified_handlers!(evaluator, wall, (i-1)*solver.dt, i-1)
+            end
+            file = current_file(handler)
+            @test vec(Tarang.group_ncread(file, "time", "iteration")) == [0, 2, 4]
+            @test vec(Tarang.group_ncread(file, "time", "wall_time")) == [0.0, 1.0, 2.25]
+            @test vec(Tarang.group_ncread(file, "time", "timestep")) == fill(solver.dt, 3)
+            close(handler)
+        end
+    end
+
     @testset "DictionaryHandler" begin
         handler = DictionaryHandler(; cadence=5)
 

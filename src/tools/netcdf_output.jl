@@ -476,6 +476,9 @@ function add_task!(handler::NetCDFFileHandler, task; layout="g", name=nothing, s
     task_dict["local_size"] = prod(local_shape)
     # Create tuple of ranges for local slices (convert 0-indexed start to 1-indexed Julia ranges)
     task_dict["local_slices"] = Tuple(i:j for (i,j) in zip(local_start .+ 1, local_start .+ local_shape))
+    if handler.mode == "append" && name in handler._created_vars
+        task_dict["resumed_set"] = handler.set_num
+    end
     
     push!(handler.tasks, task_dict)
     return handler
@@ -1639,23 +1642,28 @@ function fallback_coordinate_data(coord_length::Int)
     return coord_length == 1 ? [0.0] : collect(range(0.0, 1.0, length=coord_length))
 end
 
-function physical_coordinate_data(task::Dict, operator, data_shape::Tuple, data_dim_index::Int, is_complex_data::Bool)
+function _output_grid_axis(task, operator, data_dim_index, is_complex_data)
     layout_symbol = normalize_layout_symbol(get(task, "layout_symbol", get(task, "layout", :g)))
-    if layout_symbol != :g || get(task, "postprocess", nothing) !== nothing
-        return nothing
+    layout_symbol == :g || return nothing
+
+    index = data_dim_index - is_complex_data - length(get_operator_tensorsig(operator))
+    index > 0 || return nothing
+    if get(task, "postprocess", nothing) !== nothing
+        retained = get(task, "retained_axes", ())
+        index <= length(retained) || return nothing
+        index = retained[index]
     end
 
-    comp_dims = isa(operator, ScalarField) ? 0 : (isa(operator, VectorField) ? 1 : (isa(operator, TensorField) ? 2 : 0))
-    prefix_dims = (is_complex_data ? 1 : 0) + comp_dims
-    spatial_index = data_dim_index - prefix_dims
-    spatial_index <= 0 && return nothing
-
-    domain_info = get_operator_domain(operator)
-    domain = get(domain_info, "domain", nothing)
+    domain = get_operator_domain(operator)["domain"]
     domain === nothing && return nothing
-    spatial_index > length(domain.bases) && return nothing
+    index <= length(domain.bases) || return nothing
+    return (index, domain.bases[index])
+end
 
-    basis = domain.bases[spatial_index]
+function physical_coordinate_data(task::Dict, operator, data_shape::Tuple, data_dim_index::Int, is_complex_data::Bool)
+    axis = _output_grid_axis(task, operator, data_dim_index, is_complex_data)
+    axis === nothing && return nothing
+    spatial_index, basis = axis
     scales = task["scales"]
     scale = scales === nothing ? 1.0 : (scales isa Number ? scales : scales[spatial_index])
     native = _native_grid(basis, scale)
@@ -1663,6 +1671,7 @@ function physical_coordinate_data(task::Dict, operator, data_shape::Tuple, data_
                          basis.meta.COV !== nothing ? problem_coord(basis.meta.COV, native) :
                          _problem_coord_fallback(basis, native))
     coord_length = data_shape[data_dim_index]
+    length(full_coord) == coord_length && return full_coord
 
     local_start = get(task, "local_start", nothing)
     local_shape = get(task, "local_shape", nothing)
@@ -1674,7 +1683,7 @@ function physical_coordinate_data(task::Dict, operator, data_shape::Tuple, data_
         end
     end
 
-    return length(full_coord) == coord_length ? full_coord : nothing
+    return nothing
 end
 
 function coordinate_attributes(dim_name::String, task::Dict, operator, data_dim_index::Int, is_complex_data::Bool)
@@ -1682,48 +1691,22 @@ function coordinate_attributes(dim_name::String, task::Dict, operator, data_dim_
         return Dict("long_name" => "complex_component", "units" => "0=real, 1=imag")
     end
 
-    comp_dims = isa(operator, ScalarField) ? 0 : (isa(operator, VectorField) ? 1 : (isa(operator, TensorField) ? 2 : 0))
-    prefix_dims = (is_complex_data ? 1 : 0) + comp_dims
-    spatial_index = data_dim_index - prefix_dims
-
-    if spatial_index <= 0
-        return Dict("long_name" => dim_name)
-    end
-
-    axis = "XYZ"[min(spatial_index, 3):min(spatial_index, 3)]
-    attrs = Dict{String, Any}("long_name" => dim_name, "axis" => axis)
-
-    domain_info = get_operator_domain(operator)
-    domain = get(domain_info, "domain", nothing)
-    if domain !== nothing && spatial_index <= length(domain.bases)
-        basis = domain.bases[spatial_index]
-        coord_name = basis.meta.element_label
-        attrs["coordinate"] = coord_name
-        attrs["standard_name"] = coord_name
-        attrs["actual_grid"] = 1
-        attrs["bounds"] = collect(basis.meta.bounds)
-    end
-
-    return attrs
+    axis = _output_grid_axis(task, operator, data_dim_index, is_complex_data)
+    axis === nothing && return Dict("long_name" => dim_name)
+    index, basis = axis
+    name = basis.meta.element_label
+    label = uppercase(string(name))
+    return Dict{String, Any}("long_name" => dim_name, "coordinate" => name,
+        "standard_name" => name, "actual_grid" => 1, "bounds" => collect(basis.meta.bounds),
+        "axis" => (label in ("X", "Y", "Z") ? label : string("XYZ"[min(index, 3)])))
 end
 
 function physical_coordinate_name(task::Dict, operator, data_dim_index::Int, is_complex_data::Bool)
-    layout_symbol = normalize_layout_symbol(get(task, "layout_symbol", get(task, "layout", :g)))
-    if layout_symbol != :g || get(task, "postprocess", nothing) !== nothing
-        return nothing
-    end
-
-    comp_dims = isa(operator, ScalarField) ? 0 : (isa(operator, VectorField) ? 1 : (isa(operator, TensorField) ? 2 : 0))
-    prefix_dims = (is_complex_data ? 1 : 0) + comp_dims
-    spatial_index = data_dim_index - prefix_dims
-    spatial_index <= 0 && return nothing
-
-    domain_info = get_operator_domain(operator)
-    domain = get(domain_info, "domain", nothing)
-    domain === nothing && return nothing
-    spatial_index > length(domain.bases) && return nothing
-
-    return string(domain.bases[spatial_index].meta.element_label)
+    # A replicated profile and a local field slab can have different lengths
+    # on the same physical axis. Preserve task-specific dimensions for callbacks.
+    get(task, "postprocess", nothing) === nothing || return nothing
+    axis = _output_grid_axis(task, operator, data_dim_index, is_complex_data)
+    return axis === nothing ? nothing : string(last(axis).meta.element_label)
 end
 
 function output_dimension_name(task_name::String, task::Dict, operator, data_dim_index::Int, is_complex_data::Bool)
@@ -1854,9 +1837,11 @@ function write_task_data!(handler::NetCDFFileHandler, filename::String, task::Di
         variable_exists = group_var_exists(filename, NETCDF_VARS_GROUP, task_name)
     end
 
-    if !variable_exists
-        # Variable doesn't exist, create it
-        # Dimensions: (time, [components], spatial dims...)
+    # Older files stored normalized placeholder grids for reduced axes. Check
+    # the existing task-specific coordinates once when appending to that set.
+    check_saved_grid = variable_exists && haskey(task, "retained_axes") &&
+                       get(task, "resumed_set", nothing) == handler.set_num
+    if !variable_exists || check_saved_grid
         data_shape = size(data)
         dim_names = ["sim_time"]
         for i in 1:length(data_shape)
@@ -1867,16 +1852,30 @@ function write_task_data!(handler::NetCDFFileHandler, filename::String, task::Di
         for (i, dim_name) in enumerate(dim_names[2:end])
             coord_exists = group_var_exists(filename, NETCDF_GRIDS_GROUP, dim_name)
             
-            if !coord_exists
-                coord_length = data_shape[i]
-                coord_data = physical_coordinate_data(task, operator, data_shape, i, is_complex_data)
-                coord_data = coord_data === nothing ? fallback_coordinate_data(coord_length) : coord_data
-                coord_atts = coordinate_attributes(dim_name, task, operator, i, is_complex_data)
-                group_nccreate(filename, NETCDF_GRIDS_GROUP, dim_name, dim_name, coord_length, atts=coord_atts)
-                group_ncwrite(coord_data, filename, NETCDF_GRIDS_GROUP, dim_name)
+            coord_exists && !check_saved_grid && continue
+            coord_length = data_shape[i]
+            coord_data = physical_coordinate_data(task, operator, data_shape, i, is_complex_data)
+            if coord_exists
+                coord_data === nothing && continue
+                # A legacy placeholder was labelled by position in the input
+                # field. Leave coordinates with different provenance alone.
+                old_index = i - is_complex_data - length(get_operator_tensorsig(operator))
+                old_basis = get_operator_domain(operator)["domain"].bases[old_index]
+                attrs = group_variable_metadata(filename, NETCDF_GRIDS_GROUP, dim_name).atts
+                get(attrs, "coordinate", nothing) == old_basis.meta.element_label || continue
+                get(attrs, "bounds", nothing) == collect(old_basis.meta.bounds) || continue
+                saved = group_ncread(filename, NETCDF_GRIDS_GROUP, dim_name)
+                saved == fallback_coordinate_data(coord_length) || continue
             end
+            coord_data === nothing && (coord_data = fallback_coordinate_data(coord_length))
+            coord_atts = coordinate_attributes(dim_name, task, operator, i, is_complex_data)
+            group_nccreate(filename, NETCDF_GRIDS_GROUP, dim_name, dim_name, coord_length, atts=coord_atts)
+            group_ncwrite(coord_data, filename, NETCDF_GRIDS_GROUP, dim_name)
         end
-        
+        check_saved_grid && delete!(task, "resumed_set")
+    end
+
+    if !variable_exists
         # Create main data variable using NetCDF.jl syntax
         # Build dimension arguments for nccreate: dim1, size1, dim2, size2, ...
         # Use Inf for unlimited time dimension, actual sizes for spatial dims
@@ -2126,11 +2125,8 @@ function add_mean_task!(handler::NetCDFFileHandler, field; dims=nothing, name=no
         end
     end
 
-    # Create postprocess function for mean computation
     if dims === nothing
-        # Global mean (MPI-aware: combines across ranks)
-        postprocess = data -> [_global_mean_val(data, field)]
-        return add_task!(handler, field; name, layout, scales, postprocess)
+        return _add_global_reduction!(_global_mean_val, handler, field; name, layout, scales)
     end
     return _add_spatial_reduction!(netcdf_mean, handler, field, dims; name, layout, scales)
 end
@@ -2168,6 +2164,7 @@ function add_slice_task!(handler::NetCDFFileHandler, field; slices=Dict(), dim=n
     add_task!(handler, operator; name, layout, scales)
     task = last(handler.tasks)
     shape, ranges = task["global_shape"], task["local_slices"]
+    task["retained_axes"] = Tuple(i for i in eachindex(shape) if !haskey(selections, i))
     task["postprocess"] = data -> _slice_output_data(data, selections, shape, ranges, comm)
     return handler
 end
@@ -2214,8 +2211,7 @@ function add_variance_task!(handler::NetCDFFileHandler, field; dims=nothing, nam
     end
 
     if dims === nothing
-        postprocess = data -> [_global_var_val(data, field)]   # MPI-aware global variance
-        return add_task!(handler, field; name, postprocess)
+        return _add_global_reduction!(_global_var_val, handler, field; name)
     end
     return _add_spatial_reduction!(netcdf_var, handler, field, dims; name)
 end
@@ -2235,11 +2231,9 @@ function add_rms_task!(handler::NetCDFFileHandler, field; dims=nothing, name=not
     end
 
     if dims === nothing
-        postprocess = data -> [_global_rms_val(data, field)]   # MPI-aware global RMS
-        return add_task!(handler, field; name, postprocess)
+        return _add_global_reduction!(_global_rms_val, handler, field; name)
     end
-    rms(data; dims) = sqrt.(netcdf_mean(abs2.(data); dims))
-    return _add_spatial_reduction!(rms, handler, field, dims; name)
+    return _add_spatial_reduction!(netcdf_rms, handler, field, dims; name)
 end
 
 """
@@ -2250,11 +2244,11 @@ function add_extrema_task!(handler::NetCDFFileHandler, field; name=nothing)
 
     # Add min task
     min_name = name !== nothing ? "$(name)_min" : "$(field_name)_min"
-    add_task!(handler, field; name=min_name, postprocess=data -> [_global_extremum_val(data, field, MPI.MIN)])
+    _add_global_reduction!(_global_extremum_val, handler, field, MPI.MIN; name=min_name)
 
     # Add max task
     max_name = name !== nothing ? "$(name)_max" : "$(field_name)_max"
-    add_task!(handler, field; name=max_name, postprocess=data -> [_global_extremum_val(data, field, MPI.MAX)])
+    _add_global_reduction!(_global_extremum_val, handler, field, MPI.MAX; name=max_name)
 
     return handler
 end
@@ -2265,6 +2259,15 @@ end
 # otherwise every rank writes only its slab's statistic. These reduce locally and, when
 # the field is MPI-distributed, Allreduce across the field's communicator (serial →
 # identical to the old local computation).
+
+function _add_global_reduction!(reduce, handler, field, args...; kwargs...)
+    add_task!(handler, field; kwargs...)
+    task = last(handler.tasks)
+    operator = task["operator"]
+    geometry = something(get_operator_domain(operator)["domain"], operator)
+    task["postprocess"] = data -> [reduce(data, geometry, args...)]
+    return handler
+end
 
 # Communicator for a field's data distribution, or `nothing` when not MPI-distributed.
 function _reduction_comm(field)
@@ -2299,9 +2302,7 @@ function Base.:+(a::_VarianceMoments{T,R}, b::_VarianceMoments{T,R}) where {T,R}
                             a.squares + b.squares + abs2(delta) * (weight * a.count))
 end
 
-function _global_var_val(data, field)
-    ld = _local_reduction_data(data)
-    result_type = real(float(eltype(ld)))
+function _variance_moments(ld)
     T = promote_type(float(eltype(ld)), Float64)
     R = real(T)
     n = length(ld)
@@ -2310,10 +2311,19 @@ function _global_var_val(data, field)
     origin = isempty(ld) ? zero(T) : T(first(ld))
     shift = n == 0 ? zero(T) : sum(x -> T(x) - origin, ld) / n
     squares = sum(x -> abs2((T(x) - origin) - shift), ld; init=zero(R))
-    moments = _VarianceMoments(n, origin, shift, squares)
+    return _VarianceMoments(n, origin, shift, squares)
+end
+
+function _sample_variance(moments::_VarianceMoments{T,R}) where {T,R}
+    return moments.count == 0 ? R(NaN) : moments.squares / max(1, moments.count - 1)
+end
+
+function _global_var_val(data, field)
+    ld = _local_reduction_data(data)
+    moments = _variance_moments(ld)
     comm = _reduction_comm(field)
     comm === nothing || (moments = MPI.Allreduce(moments, _moment_sum_op(), comm))
-    return moments.count == 0 ? result_type(NaN) : result_type(moments.squares / max(1, moments.count - 1))
+    return real(float(eltype(ld)))(_sample_variance(moments))
 end
 
 function _global_rms_val(data, field)
@@ -2323,14 +2333,49 @@ function _global_rms_val(data, field)
 end
 
 function _global_extremum_val(data, field, op)   # op = MPI.MIN or MPI.MAX
-    v = (op === MPI.MIN) ? minimum(data) : maximum(data)
+    ld = _local_reduction_data(data)
     comm = _reduction_comm(field)
-    comm === nothing || (v = MPI.Allreduce(v, op, comm))
-    return v
+    if comm === nothing
+        return op === MPI.MIN ? minimum(ld) : maximum(ld)
+    end
+    # Empty slabs must still participate using the reduction's identity.
+    v = op === MPI.MIN ? minimum(ld; init=typemax(eltype(ld))) : maximum(ld; init=typemin(eltype(ld)))
+    return MPI.Allreduce(v, op, comm)
 end
 
-# Each rank writes the same partial reduction. Assemble the actual staged slabs
-# with the task's layout and scales, including any leading component dimensions.
+# Every rank writes the same result. Only retained axes and leading component
+# dimensions appear in the collective buffer.
+function _distributed_spatial_reduction(reduce, data, shape, ranges, reduced, kept, dist)
+    partials = _collectively(dist, "prepare distributed output reduction") do
+        leading = ndims(data) - length(shape)
+        leading >= 0 && size(data)[leading+1:end] == length.(ranges) || throw(DimensionMismatch(
+            "Staged array shape $(size(data)) disagrees with its spatial slab $(length.(ranges))"))
+        result_shape = (size(data)[1:leading]..., (shape[i] for i in kept)...)
+        placement = (axes(data)[1:leading]..., (ranges[i] for i in kept)...)
+        if reduce === netcdf_var
+            kept_axes = (ntuple(identity, leading)..., (i + leading for i in kept)...)
+            T = promote_type(float(eltype(data)), Float64)
+            empty_bin = _VarianceMoments(0, zero(T), zero(T), zero(real(T)))
+            moments = fill(empty_bin, result_shape)
+            view(moments, placement...) .= _variance_moments.(eachslice(data; dims=kept_axes))
+            return moments
+        end
+        dims = reduced .+ leading
+        f = reduce === netcdf_rms ? abs2 : identity
+        sums = dropdims(sum(f, data; dims); dims)
+        totals = zeros(eltype(sums), result_shape)
+        view(totals, placement...) .= sums
+        return totals
+    end
+    if reduce === netcdf_var
+        MPI.Allreduce!(partials, _moment_sum_op(), dist.comm)
+        return map(_sample_variance, partials)
+    end
+    MPI.Allreduce!(partials, MPI.SUM, dist.comm)
+    count = prod(i -> shape[i], reduced; init=1)
+    return reduce === netcdf_rms ? map(s -> sqrt(s / count), partials) : map(s -> s / count, partials)
+end
+
 function _add_spatial_reduction!(reduce, handler, field, dims; name, layout="g", scales=nothing, profile=false)
     operator = create_operator(field, handler.vars, handler.dist)
     info = get_operator_domain(operator isa LockedField ? operator.field : operator)
@@ -2339,14 +2384,18 @@ function _add_spatial_reduction!(reduce, handler, field, dims; name, layout="g",
     ndim = operator isa AbstractArray ? ndims(operator) : length(info["shape"])
     all(i -> 1 <= i <= ndim, indices) || throw(ArgumentError("Invalid spatial reduction axes $indices"))
     spatial_dims = profile ? Tuple(i for i in 1:ndim if i ∉ indices) : indices
+    kept = Tuple(i for i in 1:ndim if i ∉ spatial_dims)
     add_task!(handler, operator; name, layout, scales)
     task = last(handler.tasks)
+    task["retained_axes"] = kept
     shape, ranges, dist = task["global_shape"], task["local_slices"], info["dist"]
     task["postprocess"] = function(data)
-        full = dist === nothing || dist.size == 1 ? data : _allgather_spatial_slabs(data, shape, ranges, dist)
-        profile && isempty(spatial_dims) && return full
-        axes = spatial_dims .+ (ndims(full) - ndim)
-        return dropdims(reduce(full; dims=axes); dims=axes)
+        if dist !== nothing && dist.size > 1
+            return _distributed_spatial_reduction(reduce, data, shape, ranges, spatial_dims, kept, dist)
+        end
+        profile && isempty(spatial_dims) && return data
+        axes = spatial_dims .+ (ndims(data) - ndim)
+        return dropdims(reduce(data; dims=axes); dims=axes)
     end
     return handler
 end
@@ -2615,6 +2664,8 @@ function netcdf_mean(x; dims=nothing)
         return sum(x, dims=dims) ./ dim_sizes
     end
 end
+
+netcdf_rms(x; dims) = sqrt.(sum(abs2, x; dims) ./ prod(d -> size(x, d), dims; init=1))
 
 # Simple variance implementation
 function netcdf_var(x; dims=nothing)

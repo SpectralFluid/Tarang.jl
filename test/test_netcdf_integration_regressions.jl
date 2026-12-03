@@ -201,6 +201,46 @@ if get(ENV, "TARANG_TEST_NETCDF_OUTPUT", "1") != "0"
               collect(0:7) .* (2pi / 8)
     end
 
+    @testset "profiles and slices retain physical coordinates" begin
+        domain = ChannelDomain(8, 7; Lx=6, Lz=2)
+        u = ScalarField(domain, "u")
+        set!(u, (x, z) -> z)
+        base = joinpath(mktempdir(), "profiles")
+        h = NetCDFFileHandler(base, domain.dist, Dict("u" => u))
+        add_task!(h, u; name="raw")
+        add_profile_task!(h, "u"; dim=:z, name="profile")
+        add_slice_task!(h, u; dim=:x, idx=2, name="slice")
+        @test Tarang.process!(h)
+        file = current_file(h)
+        z = 1 .- cospi.((0:6) ./ 6)
+        for name in ("profile", "slice")
+            dims = Tarang.group_variable_metadata(file, "vars", name).dim_names
+            coord = Tarang.group_variable_metadata(file, "grids", dims[2])
+            @test coord.atts["coordinate"] == "z"
+            @test coord.atts["axis"] == "Z"
+            @test coord.atts["bounds"] == [0., 2.]
+            @test vec(Tarang.group_ncread(file, "grids", dims[2])) ≈ z
+            @test vec(Tarang.group_ncread(file, "vars", name)) ≈ z
+        end
+        close(h)
+
+        # Reproduce the coordinate values and labels written by older versions.
+        dim = Tarang.group_variable_metadata(file, "vars", "profile").dim_names[2]
+        Tarang.group_nccreate(file, "grids", dim, dim, 7;
+            atts=Dict("axis" => "X", "coordinate" => "x", "standard_name" => "x", "bounds" => [0., 6.]))
+        Tarang.group_ncwrite(collect(range(0., 1.; length=7)), file, "grids", dim)
+        resumed = NetCDFFileHandler(base, domain.dist, Dict("u" => u); mode="append")
+        add_task!(resumed, u; name="raw")
+        add_profile_task!(resumed, u; dim=:z, name="profile")
+        add_slice_task!(resumed, u; dim=:x, idx=2, name="slice")
+        @test Tarang.process!(resumed; iteration=1, sim_time=0.1)
+        @test current_file(resumed) == file
+        @test vec(Tarang.group_ncread(file, "grids", dim)) ≈ z
+        @test Tarang.group_variable_metadata(file, "grids", dim).atts["axis"] == "Z"
+        @test Tarang.group_ncread(file, "vars", "profile") ≈ repeat(reshape(z, 1, :), 2, 1)
+        close(resumed)
+    end
+
     @testset "2D output scales resample every Fourier axis" begin
         # The scaled-output backward used to refine only the first axis (a
         # (14, 8) grid for scales=2), and an rfft axis whose base and output

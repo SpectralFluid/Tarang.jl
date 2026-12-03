@@ -90,13 +90,15 @@ function check_scaled_field_diagnostics(arch)
                 expected_power = zeros(length(radial.power))
                 expected_counts = zeros(Int, length(radial.power))
                 radial_cutoff = minimum(size(grid)) ÷ 2  # both axes span 2π
+                nyquist_x = maximum(k -> abs(k[1]), keys(full))  # even, real grid
                 for (k, p) in full
                     radius = hypot(k...)
                     radius <= radial_cutoff || continue
                     bin = searchsortedlast(radial.bin_edges, radius)
                     1 <= bin <= length(expected_power) || continue
                     expected_power[bin] += p
-                    expected_counts[bin] += 1
+                    # Each interior RFFT entry already includes both modes' power.
+                    expected_counts[bin] += 0 < abs(k[1]) < nyquist_x ? 2 : 1
                 end
                 for i in eachindex(expected_power)
                     expected_counts[i] == 0 && continue
