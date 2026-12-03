@@ -194,6 +194,24 @@ end
         exp_p1 = zeros(N); exp_p1[1] = 1/3; exp_p1[3] = 2/3
         @test pc ≈ exp_p1
 
+        # The closed form and the public quadrature-based matrix must each
+        # reproduce the polynomial identities, including their selection-rule zeros.
+        M2 = product_matrix(leg, leg, leg, 2)
+        for (m, matrix, cases) in (
+            (0, M0, ((2, 2, 1.0),)),
+            (1, M1, ((1, 0, 1/3), (1, 2, 2/3), (1, 1, 0.0), (1, 4, 0.0))),
+            (2, M2, ((2, 0, 1/5), (2, 4, 18/35), (2, 1, 0.0), (3, 0, 0.0),
+                     (3, 1, legendre_lin_oracle(2, 3, 1)))),
+        )
+            for (n, k, expected) in cases
+                @test Tarang._legendre_linearization_coeff(m, n, k) ≈ expected rtol=1e-12
+                @test matrix[k+1, n+1] ≈ expected atol=1e-12
+            end
+        end
+        # At x=1 every Legendre polynomial equals 1, even for degrees whose
+        # factorials overflow Float64 in a direct evaluation.
+        @test sum(k -> Tarang._legendre_linearization_coeff(40, 60, k), 20:2:100) ≈ 1 rtol=1e-12
+
         # General Legendre NCC * arg, verified on the grid. Product degree
         # 3+4 = 7 < N = 12, so it is exactly representable.
         fc = zeros(N); fc[1]=1.0; fc[2]=2.0; fc[4]=0.5     # 1 + 2P_1 + 0.5P_3
@@ -342,46 +360,5 @@ end
         je = ([0, 1, 2, 3],)
         @test Tarang.elements_to_groups(leg, (false,), je) == je
         @test all(Tarang.valid_elements(leg, (), (false,), je))
-    end
-
-    # =======================================================================
-    # BUG: _legendre_linearization_coeff (Clebsch-Gordan helper) is WRONG.
-    #
-    # This helper is defined but has NO callers in src/ or test/ (the working
-    # product path uses the quadrature-based _jacobi_linearization_clenshaw).
-    # Its values disagree with the correct Legendre linearization
-    # coefficients (verified independently via Gauss-Legendre projection in
-    # legendre_lin_oracle and by the exact rationals below).
-    #
-    # The selection-rule ZEROS are correct (parity / triangle handling is OK),
-    # so those are asserted as normal passing tests. Every NONZERO coefficient
-    # is wrong, so those are wrapped in @test_broken with the CORRECT expected
-    # value asserted.
-    #
-    # Suspected root cause: the factorial combination in the log-space 3j /
-    # Clebsch-Gordan formula (lines ~584-590) is incorrect. Evidence: the
-    # m=0 trivial case P_0·P_n = P_n must give coefficient exactly 1.0, but
-    # _legendre_linearization_coeff(0,2,2) returns ≈ 2.778 instead of 1.0.
-    # =======================================================================
-    @testset "_legendre_linearization_coeff (selection-rule zeros — PASS)" begin
-        # |m-n| <= k <= m+n and m+n+k even, else zero.
-        @test Tarang._legendre_linearization_coeff(1, 1, 1) == 0.0  # parity odd
-        @test Tarang._legendre_linearization_coeff(2, 3, 0) == 0.0  # k < |m-n|
-        @test Tarang._legendre_linearization_coeff(1, 1, 4) == 0.0  # k > m+n
-        @test Tarang._legendre_linearization_coeff(2, 2, 1) == 0.0  # parity odd
-    end
-
-    @testset "_legendre_linearization_coeff (nonzero magnitudes — BROKEN)" begin
-        # Correct values (exact rationals / projection oracle):
-        #   P_0·P_2 -> P_2 : 1            (multiplication by 1)
-        #   P_1·P_1 -> P_0 : 1/3 ;  -> P_2 : 2/3
-        #   P_2·P_2 -> P_0 : 1/5 ;  -> P_4 : 18/35
-        f = Tarang._legendre_linearization_coeff
-        @test_broken isapprox(f(0, 2, 2), 1.0;     atol=1e-10)
-        @test_broken isapprox(f(1, 1, 0), 1/3;     atol=1e-10)
-        @test_broken isapprox(f(1, 1, 2), 2/3;     atol=1e-10)
-        @test_broken isapprox(f(2, 2, 0), 1/5;     atol=1e-10)
-        @test_broken isapprox(f(2, 2, 4), 18/35;   atol=1e-10)
-        @test_broken isapprox(f(2, 3, 1), legendre_lin_oracle(2, 3, 1); atol=1e-10)
     end
 end

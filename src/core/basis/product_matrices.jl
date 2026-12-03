@@ -564,32 +564,20 @@ function _jacobi_norm_squared(n::Int, a::Float64, b::Float64)
     return exp(log_h)
 end
 
-"""Compute Legendre linearization coefficient using Clebsch-Gordan formula."""
+"""Coefficient of `P_k` in `P_m * P_n` from the zero-order Wigner 3j symbol."""
 function _legendre_linearization_coeff(m::Int, n::Int, k::Int)
-    # P_m * P_n = sum_k c_{m,n,k} P_k
-    # c_{m,n,k} = (2k+1) * C(m,n,k)^2 where C is Clebsch-Gordan
-
-    # Selection rules: |m-n| <= k <= m+n, and m+n+k is even
-    if k < abs(m - n) || k > m + n || (m + n + k) % 2 != 0
+    if k < abs(m - n) || k > m + n || isodd(m + n + k)
         return 0.0
     end
+    (m == 0 || n == 0) && return 1.0
 
-    # Use 3j symbol formula (Wigner 3j symbols via Clebsch-Gordan coefficients)
-    # Reference: Varshalovich et al., "Quantum Theory of Angular Momentum"
+    # The squared 3j symbol is (s! / (a! b! c!))² (2a)! (2b)! (2c)! / (2s+1)!.
+    # https://dlmf.nist.gov/34.3.E5
     s = (m + n + k) ÷ 2
-
-    # Compute in log space using lgamma for numerical stability at all indices.
-    # c_{m,n,k} = (2k+1) * [s-m)!(s-n)!(s-k)! / (s+1)!]^2 * (2s)! / [(2s-2m)!(2s-2n)!(2s-2k)!]
-    # Note: (2s+1)!/(2s)! = 2s+1, so the original formula with (2s+1)! simplifies.
-    log_num = lgamma(s - m + 1) + lgamma(s - n + 1) + lgamma(s - k + 1)
-    log_den = lgamma(s + 2)  # (s+1)!
-
-    log_f1 = lgamma(2*s - 2*m + 1) + lgamma(2*s - 2*n + 1) + lgamma(2*s - 2*k + 1)
-    log_f2 = lgamma(2*s + 2)  # (2s+1)!
-
-    log_coeff = log(2*k + 1) + 2*(log_num - log_den) + (log_f2 - log_f1)
-
-    return exp(log_coeff)
+    a, b, c = s - m, s - n, s - k
+    log_multinomial = lgamma(s + 1) - (lgamma(a + 1) + lgamma(b + 1) + lgamma(c + 1))
+    log_ratio = lgamma(2a + 1) + lgamma(2b + 1) + lgamma(2c + 1) - lgamma(2s + 2)
+    return exp(log(2k + 1) + 2 * log_multinomial + log_ratio)
 end
 
 # ============================================================================

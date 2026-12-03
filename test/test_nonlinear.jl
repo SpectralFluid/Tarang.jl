@@ -125,6 +125,31 @@ using Test
     end
 
     @testset "Dealiasing Functions" begin
+        @testset "Two-thirds cutoff on real and complex Fourier fields" begin
+            # On the 12-point axis |k|=4 folds back onto itself after a quadratic
+            # product. On the 11-point axis |k|=3 is still safe.
+            coords = CartesianCoordinates("x", "y")
+            for (basis, T) in ((RealFourier, Float64), (ComplexFourier, ComplexF64))
+                dist = Distributor(coords; dtype=T)
+                try
+                    bases = (basis(coords["x"]; size=12, dealias=1.5),
+                             basis(coords["y"]; size=11, dealias=1.5))
+                    field = ScalarField(dist, "modes", bases, T)
+                    x = (0:11) .* (2π / 12)
+                    y = transpose((0:10) .* (2π / 11))
+                    # A signed mode on each axis also checks full-FFT storage on y.
+                    wave = T === Float64 ? cos : cis
+                    kept = 2 .+ wave.(3 .* x .- 3 .* y)
+                    get_grid_data(field) .= kept .+ wave.(-4 .* x .+ y) .+
+                                            wave.(x .+ 4 .* y) .+ wave.(6 .* x)
+                    Tarang.apply_basic_dealiasing!(field, 1.5)
+                    @test get_grid_data(field) ≈ kept atol=1e-12
+                finally
+                    close(dist)
+                end
+            end
+        end
+
         @testset "tiny Fourier axis does not disable other cutoffs" begin
             coords_tiny = CartesianCoordinates("x", "y")
             dist_tiny = Distributor(coords_tiny; mesh=(1,), dtype=ComplexF64,

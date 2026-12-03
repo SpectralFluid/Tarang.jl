@@ -33,7 +33,7 @@ The optional and GPU groups are switched on with environment variables read by
 |---|---|
 | `TARANG_RUN_OPTIONAL_TESTS=true` | also run `OPTIONAL_TEST_FILES` |
 | `TARANG_ONLY_OPTIONAL_TESTS=true` | run only `OPTIONAL_TEST_FILES` |
-| `TARANG_RUN_GPU_TESTS=true` | also run `GPU_TEST_FILES` (they skip without CUDA) |
+| `TARANG_RUN_GPU_TESTS=true` | run `GPU_TEST_FILES` in isolated processes on a functional CUDA device |
 
 ### With MPI
 
@@ -43,6 +43,7 @@ The multi-rank MPI tests each run in their own MPI world, via a driver
 ```bash
 julia --project=. test/run_mpi_ci.jl 4      # all MPI tests at 4 ranks
 ./test/run_mpi_tests.sh 4                    # convenience wrapper
+./test/run_mpi_tests.sh 2 --list             # show the files eligible at two ranks
 ```
 
 ### GPU
@@ -92,12 +93,14 @@ is the single registry, and every driver reads it:
 | `TEST_FILES` | `Pkg.test()` on every CPU CI job |
 | `OPTIONAL_TEST_FILES` | `Pkg.test()` with `TARANG_RUN_OPTIONAL_TESTS=true` |
 | `GPU_TEST_FILES` | `test/run_gpu_ci.jl` on a CUDA host (Buildkite) |
-| `MPI_TEST_FILES` | `test/run_mpi_ci.jl [nprocs]`, one MPI world per file |
+| `MPI_TEST_FILES` | `test/run_mpi_ci.jl [nprocs]`, one MPI world per file eligible at that rank count |
 | `DISTRIBUTED_GPU_TEST_FILES` | `TARANG_MPI_FILESET=distributed_gpu julia --project=. test/run_mpi_ci.jl 2` (CUDA + NCCL) |
 
-`test_test_inventory.jl` rejects missing, unregistered, or untracked test files.
-Register each new file in its execution groups; CPU/CUDA and serial/MPI groups
-may overlap.
+`test_test_inventory.jl` checks that each test file is tracked, registered once
+per group and reachable in the CI rank matrix. CPU/CUDA and serial/MPI groups
+may overlap. Optional CI runs `Pkg.test(coverage=true)` with the test extras.
+The package, CUDA and MPI runners verify that Julia loaded Tarang from the
+checkout containing the tests.
 
 | Feature | Coverage |
 |---|---|
@@ -175,8 +178,8 @@ end
   spatial or timestep refinement; see `test_rksmr_convergence.jl`.
 - Compare CPU and device results with independent references, including nonzero
   inputs and limiting cases; see `test_les_models.jl`.
-- Put collective MPI setup and teardown in each MPI test file and register it
-  in `MPI_TEST_FILES`; the driver runs each file in a separate MPI world.
+- Register an MPI test in `MPI_TEST_GROUPS` under the rank counts it exercises.
+  The driver gives each file its own MPI world.
 
 ## Test Coverage
 

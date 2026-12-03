@@ -151,6 +151,19 @@ end
 
         reference = serial_coeffs_3d(Nx, Ny, Nz)
         tf = TransposableField(field)
+        if tf.topology.col_size > 1
+            # Each receive count must match what that peer actually plans to send.
+            counts = tf.counts
+            from_peers = similar(counts.yx_recv_counts)
+            MPI.Alltoall!(MPI.UBuffer(counts.yx_send_counts, 1),
+                          MPI.UBuffer(from_peers, 1), tf.topology.col_comm)
+            @test counts.yx_recv_counts == from_peers
+            for (offsets, sizes, layout) in ((counts.yx_send_displs, counts.yx_send_counts, YLocal),
+                                             (counts.yx_recv_displs, counts.yx_recv_counts, XLocal))
+                @test first(offsets) == 0
+                @test diff([offsets; prod(tf.local_shapes[layout])]) == sizes
+            end
+        end
         distributed_forward_transform!(tf)
 
         c = Tarang.get_coeff_data(field)

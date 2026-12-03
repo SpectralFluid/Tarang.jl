@@ -1,6 +1,7 @@
 using Test
 using MPI
 using NetCDF
+using Statistics: mean, var
 using Tarang
 
 MPI.Initialized() || MPI.Init()
@@ -63,6 +64,47 @@ end
 
 if get(ENV, "TARANG_TEST_NETCDF_OUTPUT", "1") != "0"
 @testset "NetCDF output integration regressions" begin
+    @testset "analysis tasks write the requested spatial reductions" begin
+        coords = CartesianCoordinates("y", "x", "z")
+        dist = Distributor(coords; comm=MPI.COMM_SELF, mesh=(1,), dtype=Float64)
+        bases = Tuple(RealFourier(coords[axis]; size=n) for (axis, n) in
+                      zip(("y", "x", "z"), (3, 4, 5)))
+        u = ScalarField(dist, "u", bases, Float64)
+        values = [100i + 10j + k - 220.0 for i in 1:3, j in 1:4, k in 1:5]
+        get_grid_data(u) .= values
+        try
+            mktempdir() do dir
+                h = NetCDFFileHandler(joinpath(dir, "analysis"), dist, Dict("u" => u))
+                try
+                    add_mean_task!(h, u)
+                    add_mean_task!(h, "u"; dims=(:y, :z), name="mean_yz")
+                    add_profile_task!(h, u; dim=:y)
+                    add_slice_task!(h, u; slices=(x=2, z=0.5), name="line")
+                    add_variance_task!(h, u; dims=2, name="variance_x")
+                    add_rms_task!(h, "u"; name="rms")
+                    add_extrema_task!(h, u)
+                    @test_throws ArgumentError add_slice_task!(h, u; dim=:t, idx=1)
+                    @test_throws ArgumentError add_profile_task!(h, u)
+                    @test Tarang.process!(h)
+                    file = Tarang.current_file(h)
+                    read_values(name) = Tarang.group_ncread(file, "vars", name)
+                    @test only(read_values("u_mean")) ≈ mean(values)
+                    @test dropdims(read_values("mean_yz"); dims=1) ≈ vec(mean(values; dims=(1, 3)))
+                    @test dropdims(read_values("u_profile_y"); dims=1) ≈ vec(mean(values; dims=(2, 3)))
+                    @test dropdims(read_values("line"); dims=1) == values[:, 2, 3]
+                    @test dropdims(read_values("variance_x"); dims=1) ≈ dropdims(var(values; dims=2); dims=2)
+                    @test only(read_values("rms")) ≈ sqrt(mean(abs2, values))
+                    @test only(read_values("u_min")) == minimum(values)
+                    @test only(read_values("u_max")) == maximum(values)
+                finally
+                    close(h)
+                end
+            end
+        finally
+            close(dist)
+        end
+    end
+
     @testset "field output protects unrelated files beside rank slabs" begin
         _, field = _serial_output_field()
         mktempdir() do dir

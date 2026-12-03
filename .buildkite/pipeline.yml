@@ -10,10 +10,8 @@
 #
 # Test-file lists live in test/file_lists.jl.
 #
-# CUDA is a *weak* dependency of Tarang, so it is not in the package test target.
-# The GPU job therefore `Pkg.add`s it into the checkout before running, instead of
-# using the JuliaCI/julia-test plugin (which would test the CUDA-less target).
-# This keeps the CPU GitHub Actions CI lean (no CUDA artifacts there).
+# CUDA is a weak dependency and a test extra. This standalone driver runs in
+# the checkout environment, so the GPU job adds CUDA there before launch.
 #
 #
 # WHICH AGENTS RUN THIS

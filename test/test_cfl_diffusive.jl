@@ -4,7 +4,6 @@ Diffusive (parabolic) stability limit of the adaptive CFL controller.
 `compute_timestep` is advective-only until a diffusivity is registered with
 `add_diffusivity!`. These tests pin down
 
-  * the advection-only path is byte-for-byte the behaviour of `test_cfl.jl`,
   * a Fourier diffusivity reproduces `dt = 2 safety / (ν Σᵢ k_max,i²)`,
   * an array / `ScalarField` diffusivity uses its GLOBAL maximum,
   * the tighter of the advective and diffusive limits wins,
@@ -83,23 +82,6 @@ end
 # ---------------------------------------------------------------------------
 # 1. The advection-only path must not move.
 # ---------------------------------------------------------------------------
-
-@testset "CFL diffusive: advection-only path unchanged" begin
-    # Mirrors the assertion in test_cfl.jl exactly: with nothing registered via
-    # add_diffusivity!, dt is still safety * Δx / |u|.
-    for N in (16, 32), L in (1.0, 2.0), safety in (0.2, 0.4), velocity_mag in (0.5, 3.0)
-        u, solver, _, _ = _cfl_diffusive_setup((N,), ((0.0, L),), (velocity_mag,))
-
-        cfl = CFL(solver; initial_dt=1.0, safety=safety, cadence=1)
-        add_velocity!(cfl, u)
-
-        dt = compute_timestep(cfl)
-
-        spacing = Tarang.grid_spacing(u.domain)[1]
-        @test isapprox(dt, safety * spacing / abs(velocity_mag); rtol=1e-6)
-        @test isempty(cfl.diffusivities)
-    end
-end
 
 @testset "CFL diffusive: opt-in only" begin
     u, solver, _, _ = _cfl_diffusive_setup((16,), ((0.0, 1.0),), (1.0,))

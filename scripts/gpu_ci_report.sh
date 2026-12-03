@@ -16,13 +16,8 @@
 # Requires: julia, git, and gh authenticated with a token carrying `repo:status`
 # (the plain `repo` scope includes it). --gist additionally needs `gist`.
 #
-# WHY THE CUDA GATE EXISTS
-# Every file in GPU_TEST_FILES self-guards with CUDA.functional() and exits 0
-# when no GPU is present. That is correct for CI, but it means running this suite
-# on a CUDA-less machine produces a *vacuous pass* — every test skipped, exit
-# code 0, and a green status posted for a GPU suite that never touched a GPU.
-# This script therefore refuses to run at all unless CUDA is genuinely functional.
-# A missing GPU is reported as an `error` status, never as `success`.
+# Check CUDA before posting a running status so a missing device is reported
+# as an environment error. The CI driver also verifies CUDA before running tests.
 
 set -uo pipefail
 

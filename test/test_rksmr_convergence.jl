@@ -8,14 +8,9 @@ term L implicitly (Crank–Nicolson, 2nd order, stable for stiff diffusion), sto
 as a 4-stage ESDIRK additive-Runge–Kutta (ARK) tableau and run through the shared
 `step_rk_imex!` driver.
 
-Tests:
-1. ARK tableau structure + consistency (row sums = c, b sums = 1, stiffly accurate).
-2. Tableau-level order (no Tarang): explicit part 3rd order, implicit part 2nd,
-   and the documented finite stiff-limit amplification.
-3. End-to-end heat equation in Tarang: 2nd-order accuracy AND stability on a stiff
-   mode whose dt·λ is well outside the explicit SSP-RK3 stability region (the old
-   explicit RKSMR blew up here).
-4. Type instantiation.
+The tableau checks its stage coefficients and stiff limit. The field solves
+check explicit order under time-dependent forcing and implicit order and
+stability on Fourier heat modes.
 """
 
 using Test
@@ -53,61 +48,38 @@ using Tarang
         @test isapprox([ts.A_implicit[s, s] for s in 2:4], [37/160, 5/24, 1/6]; atol=1e-13)
     end
 
-    @testset "tableau order: explicit 3rd, implicit 2nd, stiff stable" begin
-        # Reference ARK integrator for  dX/dt = F(t,X) - L*X  (M = 1).
-        ts = RKSMR()
-        AE, AI = ts.A_explicit, ts.A_implicit
-        bE, bI, c = ts.b_explicit, ts.b_implicit, ts.c_explicit
-        function ark_step(Xn, t, dt, L, F)
-            T = promote_type(typeof(Xn), typeof(t), typeof(dt), typeof(L))
-            X = zeros(T, 4); Fx = zeros(T, 4)
-            for s in 1:4
-                rhs = Xn
-                for j in 1:s-1
-                    rhs += dt*AE[s,j]*Fx[j] - dt*AI[s,j]*L*X[j]
+    @testset "RKSMR integrates a time-dependent forcing at third order" begin
+        domain = PeriodicDomain(8)
+        try
+            x = (0:7) .* (2π / 8)
+            exact = sin(1.0) .* cos.(x)
+            errors = map((10, 20, 40)) do steps
+                u = ScalarField(domain, "u")
+                set!(u, 0.0)
+                problem = InitialValueProblem([u])
+                add_equation!(problem, "dt(u) = 0")
+                force = DeterministicForcing((x, t, p) -> cos(t) .* cos.(x), (8,))
+                add_stochastic_forcing!(problem, :u, force)
+                solver = InitialValueSolver(problem, RKSMR(); dt=1.0 / steps)
+                for _ in 1:steps
+                    step!(solver)
                 end
-                X[s] = rhs / (1 + dt*AI[s,s]*L)
-                Fx[s] = F(t + c[s]*dt, X[s])
+                maximum(abs, grid_data!(u) .- exact)
             end
-            Xnp1 = Xn
-            for s in 1:4
-                Xnp1 += dt*bE[s]*Fx[s] - dt*bI[s]*L*X[s]
+            for i in 2:length(errors)
+                @test log2(errors[i-1] / errors[i]) > 2.7
             end
-            return Xnp1
+        finally
+            close(domain.dist)
         end
-        solve(dt; L, F, X0, T=1.0) = begin
-            X = X0; t = 0.0
-            for _ in 1:round(Int, T/dt); X = ark_step(X, t, dt, L, F); t += dt; end
-            X
-        end
-        rate(e1, e2) = log2(e1/e2)
+    end
 
-        # Explicit only: dX/dt = cos(t), X0=0 -> sin(t). Expect 3rd order.
-        e1 = abs(solve(0.05;  L=0.0, F=(t,x)->cos(t), X0=0.0) - sin(1.0))
-        e2 = abs(solve(0.025; L=0.0, F=(t,x)->cos(t), X0=0.0) - sin(1.0))
-        @test rate(e1, e2) > 2.7
-
-        # Implicit only: dX/dt = -X (L=1), X0=1 -> exp(-1). Expect ~2nd order (CN).
-        e1 = abs(solve(0.05;  L=1.0, F=(t,x)->0.0, X0=1.0) - exp(-1.0))
-        e2 = abs(solve(0.025; L=1.0, F=(t,x)->0.0, X0=1.0) - exp(-1.0))
-        @test 1.7 < rate(e1, e2) < 2.5
-
-        # Stiff: dX/dt = -100X with dt=0.05 (dt·λ = -5, outside explicit SSP-RK3
-        # stability). Implicit treatment must keep it bounded and decaying.
-        xs = solve(0.05; L=100.0, F=(t,x)->0.0, X0=1.0)
-        @test isfinite(xs) && abs(xs) < 1e-3
-
-        # SMR is stiffly stable but not L-stable. For the three implicit
-        # substeps, R(q)=Πₖ(1-αₖq)/(1+βₖq), hence
-        # R(∞)=(-145/111)*(9/25)*(-1)=87/185. Guard the contract explicitly so
-        # a favorable finite test point is never mistaken for L-stability.
-        setprecision(BigFloat, 256) do
-            # Float64 recurrence arithmetic suffers cancellation for q≫1;
-            # evaluate the implemented tableau at high precision instead.
-            stiff_limit = ark_step(big"1", big"0", big"1", big"1e40",
-                                   (t, x) -> zero(x))
-            @test isapprox(stiff_limit, BigFloat(87) / BigFloat(185); rtol=big"1e-14")
-        end
+    @testset "RKSMR stiff-limit amplification" begin
+        # At infinite stiffness the first stage is 1 and the remaining stages
+        # satisfy A[2:end, :] * stages = 0. The last stage is the step result.
+        A = RKSMR().A_implicit
+        remaining = -(A[2:end, 2:end] \ A[2:end, 1])
+        @test last(remaining) ≈ 87 / 185 rtol=1e-13
     end
 
     @testset "Tarang heat equation: 2nd-order accuracy + stiff stability" begin

@@ -12,6 +12,33 @@
 using Test
 using Tarang
 
+@testset "ETD-RK2 converges at second order for a nonlinear reaction" begin
+    # The spatially uniform solution obeys u' = -4u + u² with u(0) = 1.
+    final_time = 0.5
+    exact = inv(0.25 + 0.75 * exp(4 * final_time))
+    domain = PeriodicDomain(8)
+    try
+        errors = map((8, 16, 32)) do steps
+            u = ScalarField(domain, "u")
+            set!(u, 1.0)
+            problem = InitialValueProblem([u])
+            add_equation!(problem, "dt(u) + 4*u = u*u")
+            solver = InitialValueSolver(problem, ETD_RK222(); dt=final_time / steps)
+            for _ in 1:steps
+                step!(solver)
+            end
+            @test solver.sim_time ≈ final_time
+            @test haskey(solver.timestepper_state.timestepper_data, :etd_phi)
+            maximum(abs, grid_data!(u) .- exact)
+        end
+        for i in 2:length(errors)
+            @test 1.8 < log2(errors[i-1] / errors[i]) < 2.2
+        end
+    finally
+        close(domain.dist)
+    end
+end
+
 function _run_etd_stepper(ts; nsteps=12, dt=0.005, return_solver=false)
     coords = CartesianCoordinates("x")
     dist = Distributor(coords; mesh=(1,), dtype=Float64)
