@@ -1,13 +1,12 @@
 """
 2D decaying turbulence on a GPU (doubly-periodic, vorticity–streamfunction form).
 
-This is the GPU's strongest path: a pure Fourier×Fourier domain → all transforms
-are CUFFT (no DCT, no MPI). Set `USE_GPU = true` to run on the GPU; the ONLY
-difference from the CPU version is `device = GPU()`.
+The default uses CUDA and cuFFT on a periodic square of side 2π. Pass `--cpu`
+to run the same problem on the CPU.
 
 Incompressible 2D Navier–Stokes in vorticity (q = ∇²ψ) / streamfunction (ψ) form:
 
-    ∂t(q) - ν Δq = -u·∇q          (vorticity transport; viscous term implicit)
+    ∂t(q) + ν₈(-Δ)⁴q = -u·∇q      (eighth-order hyperviscosity, treated implicitly)
     Δψ + τ_ψ - q = 0              (streamfunction Poisson; τ_ψ fixes the gauge)
     u - skew(∇ψ) = 0              (velocity u = ∇⊥ψ, divergence-free by construction)
     ∫ψ = 0                        (gauge: zero-mean streamfunction)
@@ -25,15 +24,18 @@ using Tarang
 using Random
 using Statistics: mean
 
-const USE_GPU = true          # ← false to run the identical problem on CPU
+const USE_GPU = !("--cpu" in ARGS)
 const N       = 256           # grid points per side (use 64–128 on CPU)
-const ν       = 1.0e-4        # kinematic viscosity (small → long-lived turbulence)
+const ν₈      = 1.0e-14       # 256² coefficient in Boffetta et al. (1997), Table I
 const dt      = 2.0e-3
 const NSTEPS  = 4000
 const REPORT  = 200
 
 # ── Architecture ────────────────────────────────────────────────────────────
-device = USE_GPU ? GPU() : CPU()      # GPU() needs CUDA.jl loaded + a device
+if USE_GPU
+    import CUDA
+end
+device = USE_GPU ? GPU(backend=:cuda) : CPU()
 coords = CartesianCoordinates("x", "y")
 dist   = Distributor(coords; dtype=Float64, device=device)
 
@@ -50,8 +52,8 @@ tau_psi = ScalarField(dist, "tau_psi", (), Float64)   # gauge multiplier
 
 # ── Problem ─────────────────────────────────────────────────────────────────
 problem = InitialValueProblem([q, psi, u, tau_psi])
-add_parameters!(problem; nu=ν)
-add_equation!(problem, "∂t(q) - nu*Δ(q) = -u⋅∇(q)")   # viscous implicit, advection explicit
+add_parameters!(problem; nu8=ν₈)
+add_equation!(problem, "∂t(q) + nu8*Δ⁴(q) = -u⋅∇(q)")
 add_equation!(problem, "Δ(psi) + tau_psi - q = 0")    # Δψ = q
 add_equation!(problem, "u - skew(grad(psi)) = 0")     # u = ∇⊥ψ
 add_bc!(problem, "integ(psi) = 0")                    # zero-mean gauge
@@ -89,7 +91,7 @@ end
 # Populate u/ψ from the initial q (one RHS eval refreshes the algebraic state).
 Tarang.evaluate_rhs(solver, solver.state, 0.0)
 E0, Z0 = energy_enstrophy(q, u)
-@info "2D decaying turbulence" device=typeof(device) N ν dt NSTEPS E0 Z0
+@info "2D decaying turbulence" device=typeof(device) N ν₈ dt NSTEPS E0 Z0
 
 # ── Time integration ─────────────────────────────────────────────────────────
 # run! drives the loop with the solver's fixed dt (no CFL controller here). The

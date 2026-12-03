@@ -22,7 +22,7 @@ global_logger(ConsoleLogger(stderr, Logging.Warn))
 # ─── Parameters ───────────────────────────────────────────────
 Nx, Ny        = 512, 512
 Lx, Ly        = 2π, 2π         # Doubly-periodic domain
-nu            = 1e-20          # Hyperviscosity coefficient
+nu8           = 1e-16          # 512² coefficient in Boffetta et al. (1997), Table I
 stop_time     = 50.0
 max_dt        = 0.001
 
@@ -42,11 +42,11 @@ tau_ψ = ScalarField(dist, "tau_ψ", (), Float64)
 
 # ─── Problem ─────────────────────────────────────────────────
 problem = InitialValueProblem([q, ψ, u, tau_ψ])
-add_parameters!(problem, nu=nu)
+add_parameters!(problem; nu8)
 
 add_equation!(problem, "Δ(ψ) + tau_ψ - q  = 0")           # Poisson equation
 add_equation!(problem, "u - skew(grad(ψ)) = 0")           # Velocity from ψ
-add_equation!(problem, "∂t(q) + nu*Δ⁴(q)  = -u⋅∇(q)")     # PV evolution
+add_equation!(problem, "∂t(q) + nu8*Δ⁴(q) = -u⋅∇(q)")     # PV evolution
 
 add_bc!(problem, "integ(ψ) = 0")
 

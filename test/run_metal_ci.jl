@@ -1,6 +1,7 @@
 # julia --project=<environment with Tarang and Metal> test/run_metal_ci.jl --require-device
 using Test, Metal, Tarang, LinearAlgebra
 using Random: MersenneTwister, rand!
+using Serialization: deserialize
 using Tarang: MPI, FFTW, RKGFY, MCNAB2, CNLF2
 
 include("gpu_boundary_cases.jl")
@@ -9,6 +10,7 @@ include("stochastic_forcing_layout_cases.jl")
 include("gpu_distributed_fft_cases.jl")
 include("gpu_float32_cases.jl")
 include("timestepper_fourier_cases.jl")
+include("../examples/ivp/common/barotropic_qg_metal.jl")
 
 @testset "Apple Metal" begin
     ext = Base.get_extension(Tarang, :TarangMetalExt)
@@ -31,6 +33,28 @@ include("timestepper_fourier_cases.jl")
         check_device_rolling_pickup(arch)
         check_device_constraint_cases(arch)
         check_float32_device_paths(arch)
+        @testset "QG movie example damps Fourier modes at ν₈|k|⁸" begin
+            # Collinear wavevectors make u⋅∇q vanish, including the cross terms.
+            n = 256
+            phase = [2π * (24i + 32j) / n for i in 0:n-1, j in 0:n-1]
+            slow, fast = cos.(phase), cos.(2 .* phase)
+            initial = Float32.(slow .+ 0.5 .* fast)
+            mktempdir() do dir
+                path = joinpath(dir, "decaying.jls")
+                run_barotropic_qg(path; forced=false, n, steps=20, save_every=20,
+                    initialize! = q -> copyto!(grid_data!(q), initial))
+                run = deserialize(path)
+                @test run.hyperviscosity_order == 8
+                @test run.nu8 == 1f-14
+                @test run.q[:, :, 1] ≈ initial rtol=3e-6
+                @test last(run.time) ≈ 0.05
+                final = Float64.(run.q[:, :, end])
+                for (mode, k, amplitude) in ((slow, 40, 1.0), (fast, 80, 0.5))
+                    measured = dot(final, mode) / sum(abs2, mode)
+                    @test measured ≈ amplitude * exp(-1e-14 * k^8 * last(run.time)) rtol=4e-4
+                end
+            end
+        end
         @testset "Complex LU on the device" begin
             A = ComplexF32[0 2+im; 3-im 1]
             b = ComplexF32[4+im, 1-im]

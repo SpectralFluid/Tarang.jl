@@ -590,7 +590,8 @@ Internal gravity waves in stratified fluid.
 
 Two 256 × 256 Apple Metal simulations start from the same Gaussian white
 noise in potential vorticity.
-Viscosity dissipates kinetic energy in the decaying run. In the forced run,
+Both use eighth-order hyperviscosity on a periodic square of side ``2\pi``.
+In the forced run,
 a random source injects energy into a narrow band of Fourier modes. Watch the
 vortices evolve alongside each run’s measured energy history.
 [Decaying and forced QG turbulence](../tutorials/qg_turbulence.md)
