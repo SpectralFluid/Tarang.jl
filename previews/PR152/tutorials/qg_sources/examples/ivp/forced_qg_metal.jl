@@ -1,4 +1,5 @@
-# Barotropic QG from Gaussian white noise, with stochastic forcing on a spectral ring.
+# Barotropic QG on a 2π square, with eighth-order hyperviscosity.
+# Gaussian white noise seeds the flow and a stochastic source forces a ring at k = 8.
 # julia --project=@qg-metal examples/ivp/forced_qg_metal.jl [qg_forced.jls]
 include("common/barotropic_qg_metal.jl")
 if abspath(PROGRAM_FILE) == @__FILE__

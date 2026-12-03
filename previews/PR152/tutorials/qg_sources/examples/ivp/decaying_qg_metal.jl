@@ -1,4 +1,5 @@
-# Decaying barotropic QG from Gaussian white noise in potential vorticity.
+# Decaying barotropic QG on a 2π square, with eighth-order hyperviscosity.
+# Gaussian white noise in potential vorticity sets the initial condition.
 # julia --project=@qg-metal examples/ivp/decaying_qg_metal.jl [qg_decaying.jls]
 include("common/barotropic_qg_metal.jl")
 if abspath(PROGRAM_FILE) == @__FILE__

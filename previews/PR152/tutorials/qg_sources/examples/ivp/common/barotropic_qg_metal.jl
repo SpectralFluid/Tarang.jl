@@ -21,7 +21,12 @@ function initialize_qg_noise!(q)
     return q
 end
 
-function run_barotropic_qg(output; forced::Bool, n=256, dt=0.0025, steps=3200, save_every=40)
+# ν₈ = 10⁻¹⁴ at 256² on a 2π square (Boffetta et al. 1997, Table I).
+# Each Fourier amplitude decays at rate ν₈ (kx² + ky²)⁴ under this term.
+function run_barotropic_qg(output; forced::Bool, n=256, dt=0.0025, steps=3200, save_every=40,
+                          nu8=1f-14, initialize! = initialize_qg_noise!)
+    nu8 = Float32(nu8)
+    isfinite(nu8) && nu8 > 0 || throw(ArgumentError("nu8 must be finite and positive"))
     forced && n < 24 && throw(ArgumentError("the grid must resolve the forcing ring around k=8"))
     dt > 0 && steps > 0 && save_every > 0 || throw(ArgumentError("dt, steps and save_every must be positive"))
     Metal.functional() || error("This example requires a functional Apple Metal GPU.")
@@ -38,8 +43,8 @@ function run_barotropic_qg(output; forced::Bool, n=256, dt=0.0025, steps=3200, s
         tau = ScalarField(dist, "tau", (), Float32)
 
         prob = InitialValueProblem([q, psi, u, tau])
-        add_parameters!(prob; nu=0.0015f0)
-        add_equation!(prob, "dt(q) - nu*Δ(q) = -u⋅∇(q)")
+        add_parameters!(prob; nu8)
+        add_equation!(prob, "dt(q) + nu8*Δ⁴(q) = -u⋅∇(q)")
         add_equation!(prob, "Δ(psi) + tau - q = 0")
         add_equation!(prob, "u - skew(grad(psi)) = 0")
         add_bc!(prob, "integ(psi) = 0")
@@ -55,7 +60,7 @@ function run_barotropic_qg(output; forced::Bool, n=256, dt=0.0025, steps=3200, s
 
         x = Float32.(range(0; step=L/n, length=n))
         y = copy(x)
-        initialize_qg_noise!(q)
+        initialize!(q)
         solver = InitialValueSolver(prob, RK222(); dt=dt)
 
         frame_steps = collect(0:save_every:steps)
@@ -80,7 +85,7 @@ function run_barotropic_qg(output; forced::Bool, n=256, dt=0.0025, steps=3200, s
             end
         end
         mkpath(dirname(abspath(output)))
-        serialize(output, (; x, y, time, energy, q=q_frames))
+        serialize(output, (; x, y, time, energy, q=q_frames, forced, hyperviscosity_order=8, nu8))
         @info "Wrote QG trajectory" output device=Metal.device().name frames=length(time) final_time=last(time) initial_energy=first(energy) final_energy=last(energy)
         return output
     finally

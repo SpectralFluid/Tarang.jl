@@ -3,8 +3,13 @@ using CairoMakie
 using Printf
 using Serialization: deserialize
 
-function read_qg_run(path)
+function read_qg_run(path; forced)
     run = deserialize(path)
+    all(p -> hasproperty(run, p), (:hyperviscosity_order, :nu8, :forced)) ||
+        error("Regenerate $path with the eighth-order QG example before rendering")
+    run.hyperviscosity_order == 8 && isfinite(run.nu8) && run.nu8 > 0 ||
+        error("Expected positive eighth-order hyperviscosity in $path")
+    run.forced == forced || error("The forcing in $path does not match the requested movie")
     (; x, y, time, energy, q) = run
     length(time) == length(energy) > 1 && size(q) == (length(x), length(y), length(time)) ||
         error("Mismatched frame, energy or grid dimensions in $path")
@@ -67,7 +72,8 @@ function main(args)
         error("Usage: julia --project=docs/figures docs/figures/qg_turbulence.jl SNAPSHOT_DIR [OUTPUT_DIR]")
     output = length(args) == 2 ? args[2] : joinpath(@__DIR__, "../src/assets/figures/qg")
     cases = ("decaying", "forced")
-    runs = [read_qg_run(joinpath(args[1], "qg_$case.jls")) for case in cases]
+    runs = [read_qg_run(joinpath(args[1], "qg_$case.jls"); forced=(case == "forced")) for case in cases]
+    runs[1].nu8 == runs[2].nu8 || error("Use the same hyperviscosity coefficient in both QG runs")
     # A fixed limit keeps the late vortices visible despite the initial noise spikes.
     # The triangular colorbar ends mark saturation outside this interval.
     pv_limit = maximum(runs) do run
@@ -85,8 +91,8 @@ function main(args)
                         ygridvisible=false, topspinevisible=false, rightspinevisible=false))
     with_theme(theme) do
         for (case, run) in zip(cases, runs)
-            render_qg_movie(run, joinpath(output, case), uppercasefirst(case) * " QG turbulence",
-                            pv_limit, energy_limit, time_limit)
+            title = uppercasefirst(case) * " QG turbulence · eighth-order hyperviscosity"
+            render_qg_movie(run, joinpath(output, case), title, pv_limit, energy_limit, time_limit)
         end
     end
 end
