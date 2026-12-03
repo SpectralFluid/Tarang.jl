@@ -486,7 +486,7 @@ function apply_bc_override!(rhs::AbstractVector, alg_f::AbstractVector,
         checkbounds(axes(rhs, 1), sp.constraint_rows)
         checkbounds(axes(alg_f, 1), sp.constraint_rows)
         bc_rows = _bc_rows_device(sp, rhs)
-        launch!(rhs, _batched_bc_override_kernel!, rhs, alg_f, bc_rows, c;
+        _enqueue_kernel!(rhs, _batched_bc_override_kernel!, rhs, alg_f, bc_rows, c;
                 ndrange=(length(bc_rows), 1))
     else
         # CPU path — scalar loop, zero allocation. For small bc_rows counts

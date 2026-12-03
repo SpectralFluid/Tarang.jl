@@ -312,7 +312,7 @@ end
 Element-wise addition on GPU: c = a + b
 """
 function gpu_add!(c::CuArray, a::CuArray, b::CuArray)
-    launch!(architecture(c), add_kernel!, c, a, b; ndrange=length(c))
+    Tarang._enqueue_kernel!(architecture(c), add_kernel!, c, a, b; ndrange=length(c))
     return c
 end
 
@@ -322,7 +322,7 @@ end
 Element-wise subtraction on GPU: c = a - b
 """
 function gpu_sub!(c::CuArray, a::CuArray, b::CuArray)
-    launch!(architecture(c), sub_kernel!, c, a, b; ndrange=length(c))
+    Tarang._enqueue_kernel!(architecture(c), sub_kernel!, c, a, b; ndrange=length(c))
     return c
 end
 
@@ -332,7 +332,7 @@ end
 Element-wise multiplication on GPU: c = a * b
 """
 function gpu_mul!(c::CuArray, a::CuArray, b::CuArray)
-    launch!(architecture(c), mul_kernel!, c, a, b; ndrange=length(c))
+    Tarang._enqueue_kernel!(architecture(c), mul_kernel!, c, a, b; ndrange=length(c))
     return c
 end
 
@@ -342,7 +342,7 @@ end
 Scalar multiplication on GPU: c = α * a
 """
 function gpu_scale!(c::CuArray, a::CuArray, α::Number)
-    launch!(architecture(c), scale_kernel!, c, a, α; ndrange=length(c))
+    Tarang._enqueue_kernel!(architecture(c), scale_kernel!, c, a, α; ndrange=length(c))
     return c
 end
 
@@ -352,7 +352,7 @@ end
 AXPY operation on GPU: y = α * x + y
 """
 function gpu_axpy!(y::CuArray, α::Number, x::CuArray)
-    launch!(architecture(y), axpy_kernel!, y, α, x; ndrange=length(y))
+    Tarang._enqueue_kernel!(architecture(y), axpy_kernel!, y, α, x; ndrange=length(y))
     return y
 end
 
@@ -362,7 +362,7 @@ end
 Linear combination on GPU: c = α * a + β * b
 """
 function gpu_linear_combination!(c::CuArray, α::Number, a::CuArray, β::Number, b::CuArray)
-    launch!(architecture(c), linear_combination_kernel!, c, α, a, β, b; ndrange=length(c))
+    Tarang._enqueue_kernel!(architecture(c), linear_combination_kernel!, c, α, a, β, b; ndrange=length(c))
     return c
 end
 
@@ -376,7 +376,7 @@ end
 Fused RK stage: u_new = α * u_old + β * dt * rhs
 """
 function gpu_rk_stage!(u_new::CuArray, u_old::CuArray, rhs::CuArray, dt::Number, α::Number, β::Number)
-    launch!(architecture(u_new), rk_stage_kernel!, u_new, u_old, rhs, dt, α, β; ndrange=length(u_new))
+    Tarang._enqueue_kernel!(architecture(u_new), rk_stage_kernel!, u_new, u_old, rhs, dt, α, β; ndrange=length(u_new))
     return u_new
 end
 
@@ -386,7 +386,7 @@ end
 In-place AXPBY: y = α * y + β * x
 """
 function gpu_axpby!(y::CuArray, x::CuArray, α::Number, β::Number)
-    launch!(architecture(y), axpby_inplace_kernel!, y, x, α, β; ndrange=length(y))
+    Tarang._enqueue_kernel!(architecture(y), axpby_inplace_kernel!, y, x, α, β; ndrange=length(y))
     return y
 end
 
@@ -396,7 +396,7 @@ end
 Fused multiply-add: c = a * b + d
 """
 function gpu_fma!(c::CuArray, a::CuArray, b::CuArray, d::CuArray)
-    launch!(architecture(c), fma_kernel!, c, a, b, d; ndrange=length(c))
+    Tarang._enqueue_kernel!(architecture(c), fma_kernel!, c, a, b, d; ndrange=length(c))
     return c
 end
 
@@ -406,7 +406,7 @@ end
 Scaled multiply: c = α * a * b
 """
 function gpu_scale_multiply!(c::CuArray, a::CuArray, b::CuArray, α::Number)
-    launch!(architecture(c), scale_multiply_kernel!, c, a, b, α; ndrange=length(c))
+    Tarang._enqueue_kernel!(architecture(c), scale_multiply_kernel!, c, a, b, α; ndrange=length(c))
     return c
 end
 
@@ -416,7 +416,7 @@ end
 Dealiased multiply: c = mask * a * b
 """
 function gpu_dealias_multiply!(c::CuArray, a::CuArray, b::CuArray, mask::CuArray)
-    launch!(architecture(c), dealias_multiply_kernel!, c, a, b, mask; ndrange=length(c))
+    Tarang._enqueue_kernel!(architecture(c), dealias_multiply_kernel!, c, a, b, mask; ndrange=length(c))
     return c
 end
 
@@ -426,7 +426,7 @@ end
 Triple product: d = a * b * c
 """
 function gpu_triple_product!(d::CuArray, a::CuArray, b::CuArray, c::CuArray)
-    launch!(architecture(d), triple_product_kernel!, d, a, b, c; ndrange=length(d))
+    Tarang._enqueue_kernel!(architecture(d), triple_product_kernel!, d, a, b, c; ndrange=length(d))
     return d
 end
 
@@ -436,7 +436,7 @@ end
 Conjugate multiply: c = conj(a) * b
 """
 function gpu_conj_multiply!(c::CuArray, a::CuArray, b::CuArray)
-    launch!(architecture(c), conj_multiply_kernel!, c, a, b; ndrange=length(c))
+    Tarang._enqueue_kernel!(architecture(c), conj_multiply_kernel!, c, a, b; ndrange=length(c))
     return c
 end
 
@@ -446,7 +446,7 @@ end
 Squared magnitude: c = |a|²
 """
 function gpu_squared_magnitude!(c::CuArray, a::CuArray)
-    launch!(architecture(c), squared_magnitude_kernel!, c, a; ndrange=length(c))
+    Tarang._enqueue_kernel!(architecture(c), squared_magnitude_kernel!, c, a; ndrange=length(c))
     return c
 end
 
@@ -457,7 +457,7 @@ end
 `kinetic_energy(..., density)` factor (default 1); scaled in place only when ≠ 1.
 """
 function gpu_kinetic_energy_2d!(e::CuArray, u::CuArray, v::CuArray; density::Real=1)
-    launch!(architecture(e), kinetic_energy_2d_kernel!, e, u, v; ndrange=length(e))
+    Tarang._enqueue_kernel!(architecture(e), kinetic_energy_2d_kernel!, e, u, v; ndrange=length(e))
     density == 1 || (e .*= eltype(e)(density))
     return e
 end
@@ -469,7 +469,7 @@ end
 CPU `kinetic_energy(..., density)` factor (default 1); scaled in place only when ≠ 1.
 """
 function gpu_kinetic_energy_3d!(e::CuArray, u::CuArray, v::CuArray, w::CuArray; density::Real=1)
-    launch!(architecture(e), kinetic_energy_3d_kernel!, e, u, v, w; ndrange=length(e))
+    Tarang._enqueue_kernel!(architecture(e), kinetic_energy_3d_kernel!, e, u, v, w; ndrange=length(e))
     density == 1 || (e .*= eltype(e)(density))
     return e
 end
@@ -480,7 +480,7 @@ end
 2D gradient magnitude squared: |∇f|² = |∂f/∂x|² + |∂f/∂y|²
 """
 function gpu_grad_mag_sq_2d!(result::CuArray, dfdx::CuArray, dfdy::CuArray)
-    launch!(architecture(result), grad_mag_sq_2d_kernel!, result, dfdx, dfdy; ndrange=length(result))
+    Tarang._enqueue_kernel!(architecture(result), grad_mag_sq_2d_kernel!, result, dfdx, dfdy; ndrange=length(result))
     return result
 end
 
@@ -490,6 +490,6 @@ end
 Apply viscous damping: f = f * exp(-ν * k² * dt)
 """
 function gpu_viscous_damping!(f::CuArray, k_sq::CuArray, ν::Number, dt::Number)
-    launch!(architecture(f), viscous_damping_kernel!, f, k_sq, ν, dt; ndrange=length(f))
+    Tarang._enqueue_kernel!(architecture(f), viscous_damping_kernel!, f, k_sq, ν, dt; ndrange=length(f))
     return f
 end

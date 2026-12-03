@@ -27,7 +27,7 @@ if NP < 2
 end
 
 const KAPPA = 0.02
-const NX = 16
+const NX = 16  # nine RFFT coefficients split unevenly across two ranks
 const NY = 16
 
 # dt(u) = kappa*lap(u) with the Laplacian on the RIGHT-hand side: explicit, so
@@ -113,7 +113,8 @@ end
     # implementation rather than to a convergence rate — on this single-eigenmode
     # problem SBDF3/SBDF4 hit roundoff before their asymptotic rate is visible.
     for (stepper, dt) in ((CNAB1(), 0.01), (CNAB2(), 0.01),
-                          (SBDF1(), 0.01), (SBDF3(), 0.01), (SBDF4(), 0.01))
+                          (SBDF1(), 0.01), (SBDF3(), 0.01), (SBDF4(), 0.01),
+                          (Tarang.MCNAB2(), 0.01), (Tarang.CNLF2(), 0.01))
         name = string(nameof(typeof(stepper)))
         diff = _distributed_vs_serial(stepper, dt)
         RANK == 0 && @info "distributed vs serial" name diff
@@ -159,10 +160,10 @@ end
 @testset "An implicit operator is still refused, never dropped (rank=$RANK)" begin
     # Same equation with the Laplacian on the LEFT: implicit. The field path must
     # decline so the existing loud refusal / diagonal-IMEX path keeps precedence.
-    solver, _ = _build(CNAB2(), 0.01; equation="dt(u) - kappa*lap(u) = 0")
-    Tarang._ensure_timestepper_state!(solver, 0.01)
-    @test Tarang._problem_has_implicit_linear_term(solver)
-    @test !Tarang._explicit_multistep_field_eligible(solver)
+    for scheme in (CNAB2(), SBDF3(), SBDF4(), Tarang.MCNAB2(), Tarang.CNLF2())
+        solver, _ = _build(scheme, 0.01; equation="dt(u) - kappa*lap(u) = 0")
+        @test_throws ArgumentError step!(solver, 0.01)
+    end
 end
 
 MPI.Barrier(COMM)

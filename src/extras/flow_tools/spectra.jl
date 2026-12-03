@@ -404,11 +404,11 @@ end
 
 # Store the coefficient indices contiguously by shell. A negative index marks
 # an RFFT mode whose conjugate partner must also contribute to its power.
-function _make_shell_plan(magnitudes::AbstractArray{T,N}, edges, perm, rfft_n, offset, arch, data) where {T,N}
+function _make_shell_plan(magnitudes::AbstractArray{T,N}, edges, max_wavenumber, perm, rfft_n, offset, arch, data) where {T,N}
     sorted_edges = issorted(edges)
     counts = zeros(Int, length(edges) - 1)
     for idx in CartesianIndices(magnitudes)
-        shell = _find_bin(magnitudes[idx], edges, sorted_edges)
+        shell = _find_bin(magnitudes[idx], edges, sorted_edges, max_wavenumber)
         shell > 0 && (counts[shell] += 1)
     end
     Index = length(magnitudes) < typemax(Int32) ? Int32 : Int
@@ -421,7 +421,7 @@ function _make_shell_plan(magnitudes::AbstractArray{T,N}, edges, perm, rfft_n, o
     linear = LinearIndices(ntuple(d -> size(magnitudes, perm[d]), Val(N)))
     last_interior = (rfft_n - 1) ÷ 2
     for idx in CartesianIndices(magnitudes)
-        shell = _find_bin(magnitudes[idx], edges, sorted_edges)
+        shell = _find_bin(magnitudes[idx], edges, sorted_edges, max_wavenumber)
         shell == 0 && continue
         i = linear[ntuple(d -> idx[perm[d]], Val(N))...]
         k = idx[1] - 1 + offset
@@ -480,9 +480,9 @@ function _sum_spectrum_shells(arch::GPU, plan, components, factor)
     partial, out = plan.buffers.partial, plan.buffers.out
     isempty(out) && return Float64[]
     lock(plan.buffers.lock) do
-        launch!(arch, _spectrum_shell_partials!, partial, components, plan.starts, plan.indices;
+        _enqueue_kernel!(arch, _spectrum_shell_partials!, partial, components, plan.starts, plan.indices;
                 ndrange=size(partial))
-        launch!(arch, _spectrum_shell_totals!, out, partial, eltype(out)(factor); ndrange=length(out))
+        _enqueue_kernel!(arch, _spectrum_shell_totals!, out, partial, eltype(out)(factor); ndrange=length(out))
         return convert(Vector{Float64}, on_architecture(CPU(), out))
     end
 end
@@ -511,9 +511,9 @@ function _radial_spectrum(fields::Tuple, info::WavenumberInfo, max_wavenumber, b
     # Keep only the latest shell layout. Copy edges because callers own their
     # custom binning and the vectors returned with each spectrum.
     data = first(components)
-    make_plan() = _make_shell_plan(info.k_magnitudes, bin_edges, perm, rfft_n, offset, arch, data)
+    make_plan() = _make_shell_plan(info.k_magnitudes, bin_edges, max_wavenumber, perm, rfft_n, offset, arch, data)
     plan = if info.k_magnitudes isa _WavenumberMagnitudes
-        key = (objectid(info.k_magnitudes), perm, rfft_n, offset, copy(bin_edges), arch,
+        key = (objectid(info.k_magnitudes), perm, rfft_n, offset, max_wavenumber, copy(bin_edges), arch,
                _device_cache_token(data), _widest_real_type(data))
         slot = length(fields) == 1 ? :scalar_shell_plan : :vector_shell_plan
         _cached_spectrum_value(make_plan, field.domain, slot, key)
@@ -964,6 +964,9 @@ function _build_bin_edges(binning::SpectrumBinning, max_wavenumber::Real)
 
     elseif binning.mode == :log
         # Logarithmic bins
+        if max_wavenumber <= 1
+            return [0.0, 0.5, 1.0]
+        end
         if binning.num_bins < 0
             # Negative means bins_per_decade was specified
             bins_per_decade = -binning.num_bins
@@ -974,14 +977,9 @@ function _build_bin_edges(binning::SpectrumBinning, max_wavenumber::Real)
         end
 
         # Log-spaced edges from 1 to max_wavenumber (k=0 handled separately)
-        if max_wavenumber > 1
-            log_edges = 10.0 .^ range(0, log10(max_wavenumber), length=num_bins+1)
-            # Prepend 0 for the DC mode bin
-            edges = vcat([0.0, 0.5], log_edges[2:end])
-        else
-            edges = [0.0, 0.5, 1.0]
-        end
-        return edges
+        log_edges = 10.0 .^ range(0, log10(max_wavenumber), length=num_bins+1)
+        log_edges[end] = max_wavenumber
+        return vcat([0.0, 0.5], log_edges[2:end])
 
     elseif binning.mode == :custom
         return binning.bin_edges
@@ -997,16 +995,18 @@ end
 Find which bin index a wavenumber k belongs to.
 Returns 0 if k is outside all bins.
 """
-function _find_bin(k::Real, bin_edges::Vector{Float64}, sorted_edges::Bool=issorted(bin_edges))
+function _find_bin(k::Real, bin_edges::Vector{Float64}, sorted_edges::Bool=issorted(bin_edges),
+                   max_wavenumber::Real=Inf)
     n = length(bin_edges)
     if n < 2
         return 0
     end
 
-    if !(bin_edges[1] <= k < bin_edges[end])
+    if k > max_wavenumber || !(bin_edges[1] <= k <= bin_edges[end])
         return 0
     end
 
+    k == bin_edges[end] && return n - 1
     sorted_edges && return searchsortedlast(bin_edges, k)
     # Retain first-matching-interval behavior for irregular custom edges.
     for i in 1:(n-1)

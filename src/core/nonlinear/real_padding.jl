@@ -151,7 +151,7 @@ end
 
 function _real_pad!(ws, src)
     fourier = ntuple(d -> d in ws.fourier_dims, length(ws.original_shape))
-    launch!(ws.arch, _pad_real_spectrum_kernel!, ws.padded_spectrum, src,
+    _enqueue_kernel!(ws.arch, _pad_real_spectrum_kernel!, ws.padded_spectrum, src,
             ws.original_shape, ws.padded_shape, fourier, first(ws.fourier_dims);
             ndrange=size(ws.padded_spectrum))
     return ws.padded_spectrum
@@ -159,7 +159,7 @@ end
 
 function _real_truncate!(ws, dst)
     fourier = ntuple(d -> d in ws.fourier_dims, length(ws.original_shape))
-    launch!(ws.arch, _truncate_real_spectrum_kernel!, dst, ws.padded_spectrum,
+    _enqueue_kernel!(ws.arch, _truncate_real_spectrum_kernel!, dst, ws.padded_spectrum,
             ws.original_shape, ws.padded_shape, fourier, first(ws.fourier_dims);
             ndrange=size(dst))
     return dst
@@ -177,7 +177,7 @@ end
 function _real_operand_spectrum!(ws, field)
     if field.current_layout === :c && _padded_coefficient_compatible(field, size(ws.spectrum)) &&
        architecture(get_local_data(get_coeff_data(field))) == ws.arch
-        launch!(ws.arch, _project_real_spectrum_kernel!, ws.spectrum,
+        _enqueue_kernel!(ws.arch, _project_real_spectrum_kernel!, ws.spectrum,
                 get_local_data(get_coeff_data(field)), ws.original_shape, first(ws.fourier_dims);
                 ndrange=size(ws.spectrum))
     else

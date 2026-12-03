@@ -1,5 +1,5 @@
 # julia --project=<environment with Tarang and Metal> test/run_metal_ci.jl --require-device
-using Test, Tarang, Metal, LinearAlgebra
+using Test, Metal, Tarang, LinearAlgebra
 using Random: MersenneTwister, rand!
 using Tarang: MPI, FFTW, RKGFY, MCNAB2, CNLF2
 

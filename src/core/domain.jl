@@ -638,11 +638,12 @@ end
 
 # Gauss grids cluster near the walls. Cache their minimum native spacing so CFL
 # evaluations can reuse the quadrature geometry at the current resolution.
-function _minimum_jacobi_spacing(basis::JacobiBasis)
+function _minimum_jacobi_spacing(basis::JacobiBasis, scale=1)
     L = basis.meta.bounds[2] - basis.meta.bounds[1]
-    basis.meta.size <= 1 && return L
-    dx = _get_basis_cache!(basis, (:minimum_node_spacing, basis.meta.size)) do
-        minimum(diff(_native_grid(basis, 1)))
+    n = ceil(Int, basis.meta.size * scale)
+    n <= 1 && return L
+    dx = _get_basis_cache!(basis, (:minimum_node_spacing, n)) do
+        minimum(diff(_native_grid(basis, scale)))
     end
     return dx * (L / 2)
 end

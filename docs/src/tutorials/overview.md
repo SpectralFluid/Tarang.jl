@@ -234,9 +234,8 @@ end
 
 Three things that trip people up here:
 
-- `add_task!` accepts fields, operators, field names such as `"T"`, and
-  supported scalar derivative expressions. Pass a field or operator for
-  products. A string such as `"u*u"` can write zeros.
+- `add_task!` accepts fields, operators, field names such as `"T"`,
+  scalar derivative expressions, and arithmetic expressions such as `"T*T"`.
 - The last component of the base path is the handler **name**, and each write set gets its own
   directory: `add_file_handler("outputs", …)` writes
   `outputs/outputs_s1/outputs_s1.nc`, and a new `_sN` set is started every `max_writes` writes

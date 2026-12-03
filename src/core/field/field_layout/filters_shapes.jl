@@ -44,33 +44,11 @@ function apply_spectral_cutoff!(field::ScalarField, cutoff_scales::Union{Float64
     nb = length(bases)
     scales = isa(cutoff_scales, Float64) ? ntuple(_ -> Float64(cutoff_scales), nb) : cutoff_scales
 
-    if cd isa PencilArrays.PencilArray
-        # MPI: preserve each requested axis scale while using GLOBAL wavenumbers.
-        cutoffs = ntuple(nb) do i
-            b = bases[i]
-            if isa(b, Union{RealFourier, ComplexFourier})
-                max(0, floor(Int, scales[i] * b.meta.size / 2))
-            else
-                nothing
-            end
-        end
-        _apply_spectral_cutoffs_distributed!(cd, bases, cutoffs, field.dtype;
-                                             rfft_dims=_field_rfft_dims(field))
-    else
-        local_cd = get_local_data(cd)
-        cutoffs = ntuple(nb) do i
-            b = bases[i]
-            if isa(b, RealFourier) || isa(b, ComplexFourier)
-                max(0, floor(Int, scales[i] * b.meta.size / 2))
-            else
-                size(local_cd, i)        # non-Fourier (Chebyshev) axis: keep all modes
-            end
-        end
-        bundle = _field_transform_bundle(field)
-        rfft_dims = ntuple(i -> isa(bases[i], RealFourier) &&
-                                _axis_uses_rfft(bundle, i), nb)
-        apply_spectral_cutoff!(local_cd, cutoffs, rfft_dims)   # array method (dealiasing.jl)
+    cutoffs = ntuple(nb) do i
+        b = bases[i]
+        b isa FourierBasis ? max(0, floor(Int, scales[i] * b.meta.size / 2)) : nothing
     end
+    _apply_field_cutoffs!(field, cd, cutoffs)
 
     require_grid_space!(field)   # preserve the previous output layout (:g)
     return field

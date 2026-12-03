@@ -44,7 +44,7 @@ function _extend_lobatto_grid!(arch, out, grid)
         m == n || m == 2 * (n - 1) || throw(DimensionMismatch(
             "Cannot extend $(size(grid)) to the Lobatto FFT grid $(size(out))"))
     end
-    launch!(arch, _extend_lobatto_grid_kernel!, out, grid; ndrange=size(out))
+    _enqueue_kernel!(arch, _extend_lobatto_grid_kernel!, out, grid; ndrange=size(out))
     return out
 end
 
@@ -465,20 +465,8 @@ function _dealias_truncate_field!(field::ScalarField, dealiasing_factor::Float64
     forward_transform!(field)
     coeff_data = get_coeff_data(field)
 
-    if isa(coeff_data, PencilArrays.PencilArray)
-        _apply_spectral_cutoff_distributed!(
-            coeff_data, field.bases, dealiasing_factor, field.dtype)
-    else
-        nb = length(field.bases)
-        cutoffs = ntuple(nb) do i
-            c = _axis_dealias_cutoff(field.bases[i], dealiasing_factor)
-            c === nothing ? size(coeff_data, i) : c
-        end
-        bundle = _field_transform_bundle(field)
-        rfft_dims = ntuple(i -> isa(field.bases[i], RealFourier) &&
-                                _axis_uses_rfft(bundle, i), nb)
-        apply_spectral_cutoff!(coeff_data, cutoffs, rfft_dims)
-    end
+    _apply_dealias_cutoffs!(field, coeff_data, dealiasing_factor;
+                            skip_zero=coeff_data isa PencilArrays.PencilArray)
 
     # Leave in coeff when the caller will consume/sum in coeff (saves a backward
     # transpose — e.g. dot-product terms summed in coeff with one final backward).
@@ -630,20 +618,8 @@ function _truncate_coeff_only!(dst::ScalarField, src::ScalarField, dealiasing_fa
     end
     dst.current_layout = :c
 
-    if isa(dc, PencilArrays.PencilArray)
-        _apply_spectral_cutoff_distributed!(
-            dc, dst.bases, dealiasing_factor, dst.dtype)
-    else
-        nb = length(dst.bases)
-        cutoffs = ntuple(nb) do i
-            c = _axis_dealias_cutoff(dst.bases[i], dealiasing_factor)
-            c === nothing ? size(dc, i) : c
-        end
-        bundle = _field_transform_bundle(dst)
-        rfft_dims = ntuple(i -> isa(dst.bases[i], RealFourier) &&
-                                _axis_uses_rfft(bundle, i), nb)
-        apply_spectral_cutoff!(dc, cutoffs, rfft_dims)
-    end
+    _apply_dealias_cutoffs!(dst, dc, dealiasing_factor;
+                            skip_zero=dc isa PencilArrays.PencilArray)
     return dst
 end
 

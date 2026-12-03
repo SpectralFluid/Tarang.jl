@@ -10,6 +10,7 @@ Distributed FFT using GPU computation and MPI communication.
 For a domain decomposed along dimension `decomp_dim`:
 - FFTs along other dimensions use the active GPU backend
 - FFT along decomp_dim requires distributed transpose
+- A distributed vector is gathered on rank zero's device for its FFT and scattered back
 """
 mutable struct DistributedGPUFFT
     config::DistributedGPUConfig
@@ -203,17 +204,7 @@ Steps:
 3. Transpose back to original layout (all-to-all)
 """
 function distributed_fft_dim!(data, dim::Int, dfft::DistributedGPUFFT, direction::Symbol)
-    config = dfft.config
-
-    # This requires MPI all-to-all communication
-    # For CUDA-aware MPI: direct GPU buffer transfer
-    # Non-CUDA-aware MPI is unsupported in strict GPU mode.
-
-    if config.cuda_aware_mpi
-        return distributed_fft_cuda_aware!(data, dim, dfft, direction)
-    else
-        error("Distributed GPU FFT requires GPU-aware MPI; CPU staging fallback is disabled.")
-    end
+    return distributed_fft_cuda_aware!(data, dim, dfft, direction)
 end
 
 """
@@ -226,6 +217,7 @@ function distributed_fft_staged!(data, dim::Int, dfft::DistributedGPUFFT, direct
         "Distributed FFTs on device arrays require GPU-aware MPI.")
     config = dfft.config
     arch = architecture(data)
+    ndims(data) == 1 && config.size > 1 && return _distributed_vector_fft!(complex.(data), dfft, direction)
 
     # Step 1: Copy data to CPU
     cpu_data = on_architecture(CPU(), data)
@@ -251,6 +243,37 @@ function distributed_fft_staged!(data, dim::Int, dfft::DistributedGPUFFT, direct
 
     # Step 7: Copy back to GPU
     return arch isa CPU ? final_cpu : on_architecture(arch, final_cpu)
+end
+
+# A vector has no second axis on which to redistribute its slabs. Assemble one
+# complete line on rank zero's device, transform it there, then scatter the
+# original block lengths. Only the root needs a global-size workspace.
+function _distributed_vector_fft!(data, dfft, direction)
+    config = dfft.config
+    arch = architecture(data)
+    gather_buffer = _collectively(config, "distributed vector FFT preparation") do
+        size(data) == config.local_shape || throw(DimensionMismatch(
+            "expected a local vector of size $(config.local_shape), got $(size(data))"))
+        synchronize_device!(arch)
+        config.rank == 0 || return nothing
+        n = only(config.global_shape)
+        work = dfft.transpose_work
+        if !_matches_fft_work(work, data, eltype(data), (n,))
+            work = dfft.transpose_work = similar(data, n)
+        end
+        counts = [divide_evenly(n, config.size, rank) for rank in 0:config.size-1]
+        return MPI.VBuffer(work, counts)
+    end
+    MPI.Gatherv!(data, gather_buffer, config.comm)
+    scatter_buffer = _collectively(config, "distributed vector FFT") do
+        config.rank == 0 || return nothing
+        work = gather_buffer.data
+        result = direction === :forward ? local_fft_dim!(work, 1, dfft) : local_ifft_dim!(work, 1, dfft)
+        synchronize_device!(arch)
+        return MPI.VBuffer(result, gather_buffer.counts, gather_buffer.displs)
+    end
+    MPI.Scatterv!(scatter_buffer, data, config.comm)
+    return data
 end
 
 function _ensure_transpose_buffers!(dfft::DistributedGPUFFT, data, buf_size)
@@ -279,16 +302,12 @@ avoiding costly CPU staging. The algorithm:
 function distributed_fft_cuda_aware!(data, dim::Int, dfft::DistributedGPUFFT, direction::Symbol)
     config = dfft.config
     arch = architecture(data)
+    _require_device_aware_mpi(arch, config.comm; enabled=config.cuda_aware_mpi, probe=_verify_device_aware_mpi)
+    ndims(data) == 1 && return _distributed_vector_fft!(data, dfft, direction)
 
     if !is_gpu_array(data)
         @warn "CUDA-aware MPI called with non-GPU data, falling back to staged" maxlog=1
         return distributed_fft_staged!(data, dim, dfft, direction)
-    end
-
-    # Verify CUDA-aware MPI is actually available
-    if !_verify_device_aware_mpi(arch)
-        config.cuda_aware_mpi = false
-        error("Distributed GPU FFT requires verified GPU-aware MPI; CPU staging fallback is disabled.")
     end
 
     comm = config.comm

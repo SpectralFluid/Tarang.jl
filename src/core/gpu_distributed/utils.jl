@@ -74,6 +74,16 @@ end
 
 _device_aware_mpi(::AbstractArchitecture) = check_cuda_aware_mpi()
 
+# Both configuration and backend probes can differ (or throw) on one node.
+# Settle the verdict before any participant posts a device-buffer collective.
+function _require_device_aware_mpi(arch, comm; enabled=true, probe=_device_aware_mpi)
+    _collectively((; size=MPI.Comm_size(comm), comm), "GPU-aware MPI capability check") do
+        enabled && (!is_gpu(arch) || probe(arch)) ||
+            error("Distributed GPU communication requires GPU-aware MPI on every rank.")
+    end
+    return nothing
+end
+
 # MPI has its own execution context. Finish pending writes before handing it
 # a buffer, including when the operation itself is nonblocking.
 function _prepare_mpi_device_buffers!(buffers)

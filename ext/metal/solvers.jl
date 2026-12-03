@@ -44,7 +44,7 @@ Metal.@autoreleasepool function MetalDenseLU{D}(matrix::AbstractMatrix; kwargs..
     if n > 0
         A = matrix isa WrappedDeviceArray ? Tarang.on_architecture(arch, matrix) :
                                            Metal.MtlArray(convert(Matrix{ComplexF32}, matrix))
-        launch!(arch, _pack_mps_matrix!, block, A; ndrange=(n,n))
+        Tarang._enqueue_kernel!(arch, _pack_mps_matrix!, block, A; ndrange=(n,n))
         status = Metal.MPS.status_buffer()
         m = Metal.MPS.MPSMatrix(block)
         cmd = Metal.MTL.MTLCommandBuffer(Metal.global_queue(dev))

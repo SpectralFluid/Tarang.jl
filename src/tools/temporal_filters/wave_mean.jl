@@ -48,14 +48,14 @@ mutable struct HorizontalMean{T<:AbstractFloat, N, M, A<:AbstractArray{T, N}}
 end
 
 """
-    HorizontalMean(field_size::NTuple{N, Int}; horizontal_dims, dtype=Float64, array_like=nothing)
+    HorizontalMean(field_size::NTuple{N, Int}; horizontal_dims, array_like=nothing, dtype)
 
 Create a HorizontalMean extractor for fields of the given size.
 
 # Arguments
 - `field_size`: Size of the input field, e.g., `(Nx, Ny, Nz)`
 - `horizontal_dims`: Tuple of dimensions to average over, e.g., `(1, 2)` for x,y
-- `dtype`: Element type (default: Float64)
+- `dtype`: Real element type, inferred from a floating-point prototype (default Float64 without one).
 - `array_like`: Optional array to match type (for GPU compatibility). If provided,
   the broadcast buffer will be allocated on the same device.
 
@@ -77,8 +77,8 @@ hmean_gpu = HorizontalMean((64, 64, 32); horizontal_dims=(1, 2), array_like=cu_f
 function HorizontalMean(
     field_size::NTuple{N, Int};
     horizontal_dims::NTuple{M, Int},
-    dtype::Type{T} = Float64,
-    array_like::Union{AbstractArray, Nothing} = nothing
+    array_like::Union{AbstractArray, Nothing} = nothing,
+    dtype::Type{T} = _filter_dtype(array_like)
 ) where {T<:AbstractFloat, N, M}
 
     # Validate dimensions
@@ -115,20 +115,20 @@ end
 
 # Convenience constructors for common cases
 """
-    HorizontalMean(Nx, Ny, Nz; dtype=Float64, array_like=nothing)
+    HorizontalMean(Nx, Ny, Nz; array_like=nothing, dtype)
 
 Create a HorizontalMean for 3D fields, averaging over x,y (dims 1,2).
 """
-function HorizontalMean(Nx::Int, Ny::Int, Nz::Int; dtype::Type{T}=Float64, array_like=nothing) where T
+function HorizontalMean(Nx::Int, Ny::Int, Nz::Int; array_like=nothing, dtype::Type{T}=_filter_dtype(array_like)) where T
     HorizontalMean((Nx, Ny, Nz); horizontal_dims=(1, 2), dtype=dtype, array_like=array_like)
 end
 
 """
-    HorizontalMean(Nx, Ny; dtype=Float64, array_like=nothing)
+    HorizontalMean(Nx, Ny; array_like=nothing, dtype)
 
 Create a HorizontalMean for 2D fields, averaging over x (dim 1).
 """
-function HorizontalMean(Nx::Int, Ny::Int; dtype::Type{T}=Float64, array_like=nothing) where T
+function HorizontalMean(Nx::Int, Ny::Int; array_like=nothing, dtype::Type{T}=_filter_dtype(array_like)) where T
     HorizontalMean((Nx, Ny); horizontal_dims=(1,), dtype=dtype, array_like=array_like)
 end
 
@@ -287,13 +287,13 @@ mutable struct WaveMeanDecomposition{T<:AbstractFloat, N, M, AField<:AbstractArr
     field_size::NTuple{N, Int}
     profile_size::Int
 
-    # Work arrays (fluctuation matches input device, flux_profile is 1D on CPU)
-    fluctuation::AField
+    # Returned wave fields are reused per name across timesteps.
+    fluctuations::Dict{Symbol, AField}
     flux_profile::Vector{T}
 end
 
 """
-    WaveMeanDecomposition(field_size; α, horizontal_dims=(1,2), dtype=Float64, array_like=nothing)
+    WaveMeanDecomposition(field_size; α, horizontal_dims=(1,2), array_like=nothing, dtype)
 
 Create a wave-mean decomposition system.
 
@@ -308,8 +308,8 @@ function WaveMeanDecomposition(
     field_size::NTuple{N, Int};
     α::Real,
     horizontal_dims::NTuple{M, Int} = N == 3 ? (1, 2) : (1,),
-    dtype::Type{T} = Float64,
-    array_like::Union{AbstractArray, Nothing} = nothing
+    array_like::Union{AbstractArray, Nothing} = nothing,
+    dtype::Type{T} = _filter_dtype(array_like)
 ) where {T<:AbstractFloat, N, M}
 
     # Create horizontal mean extractor (GPU-compatible)
@@ -320,15 +320,10 @@ function WaveMeanDecomposition(
     mean_filters = Dict{Symbol, ButterworthFilter{T, 1, Array{T, 1}}}()
     flux_filters = Dict{Symbol, ButterworthFilter{T, 1, Array{T, 1}}}()
 
-    # Work arrays (fluctuation on device, flux_profile on CPU)
-    if array_like === nothing
-        fluctuation = zeros(T, field_size...)
-    else
-        fluctuation = similar_zeros(array_like, T, field_size...)
-    end
+    AField = typeof(hmean.broadcast_buffer)
     flux_profile = zeros(T, profile_size)
 
-    WaveMeanDecomposition{T, N, M, typeof(fluctuation)}(
+    WaveMeanDecomposition{T, N, M, AField}(
         hmean,
         mean_filters,
         flux_filters,
@@ -336,7 +331,7 @@ function WaveMeanDecomposition(
         T(α),
         field_size,
         profile_size,
-        fluctuation,
+        Dict{Symbol, AField}(),
         flux_profile
     )
 end
@@ -398,7 +393,8 @@ Decompose field into temporally-filtered horizontal mean and fluctuation.
 
 Returns:
 - `mean_profile`: 1D profile of ⟨field⟩ (temporally + horizontally averaged)
-- `fluctuation`: Full field minus the k=0 temporal mean
+- `fluctuation`: Full field minus the k=0 temporal mean. Each name owns its buffer,
+  which is updated on the next call for that name.
 """
 function decompose!(
     decomp::WaveMeanDecomposition{T, N, M, AField},
@@ -407,7 +403,17 @@ function decompose!(
     dt::Real
 ) where {T, N, M, AField}
 
-    # Ensure field is registered
+    mean_profile = _update_mean_profile!(decomp, name, field, dt)
+    decomp.hmean.mean_profile .= mean_profile
+    k0_field = broadcast_profile(decomp.hmean)
+    fluctuation = get!(decomp.fluctuations, name) do
+        similar(k0_field)
+    end
+    @. fluctuation = field - k0_field
+    return mean_profile, fluctuation
+end
+
+function _update_mean_profile!(decomp::WaveMeanDecomposition, name, field, dt)
     add_mean_field!(decomp, name)
 
     coeffs = _ensure_wave_mean_etd!(decomp, dt)
@@ -418,15 +424,7 @@ function decompose!(
     # Step 2: Temporally filter the profile
     filter = decomp.mean_filters[name]
     update_etd!(filter, profile, coeffs)
-    mean_profile = get_mean(filter)
-
-    # Step 3: Compute fluctuation = field - broadcast(mean_profile)
-    # Note: we use the FILTERED mean for the fluctuation
-    decomp.hmean.mean_profile .= mean_profile
-    k0_field = broadcast_profile(decomp.hmean)
-    @. decomp.fluctuation = field - k0_field
-
-    return mean_profile, decomp.fluctuation
+    return get_mean(filter)
 end
 
 """
@@ -551,7 +549,7 @@ mutable struct WaveInducedForcing{T<:AbstractFloat, N, M, AField<:AbstractArray{
 end
 
 """
-    WaveInducedForcing(field_size; α, horizontal_dims=(1,2), dtype=Float64)
+    WaveInducedForcing(field_size; α, horizontal_dims=(1,2), array_like=nothing, dtype)
 
 Create a wave-induced forcing calculator.
 
@@ -570,21 +568,21 @@ function WaveInducedForcing(
     field_size::NTuple{N, Int};
     α::Real,
     horizontal_dims::NTuple{M, Int} = N == 3 ? (1, 2) : (1,),
-    dtype::Type{T} = Float64,
-    array_like::Union{AbstractArray, Nothing} = nothing
+    array_like::Union{AbstractArray, Nothing} = nothing,
+    dtype::Type{T} = _filter_dtype(array_like)
 ) where {T<:AbstractFloat, N, M}
 
     decomp = WaveMeanDecomposition(field_size; α=α, horizontal_dims=horizontal_dims, dtype=dtype, array_like=array_like)
     profile_size = decomp.profile_size
 
     # Determine array type for wave_fields
-    AFieldType = typeof(decomp.fluctuation)
+    AFieldType = typeof(decomp.hmean.broadcast_buffer)
 
     WaveInducedForcing{T, N, M, AFieldType}(
         decomp,
         Symbol[],
         Dict{Symbol, Tuple{Symbol, Symbol}}(),
-        Dict{Symbol, AFieldType}(),
+        decomp.fluctuations,
         field_size,
         profile_size
     )
@@ -599,7 +597,7 @@ function add_field!(forcing::WaveInducedForcing{T, N, M, AField}, name::Symbol) 
     if !(name in forcing.field_names)
         push!(forcing.field_names, name)
         # Create wave_field matching the device of existing arrays
-        forcing.wave_fields[name] = similar_zeros(forcing.decomp.fluctuation, T, forcing.field_size...)
+        forcing.wave_fields[name] = similar_zeros(forcing.decomp.hmean.broadcast_buffer, T, forcing.field_size...)
         add_mean_field!(forcing.decomp, name)
     end
     return forcing
@@ -678,8 +676,7 @@ function update!(
     # Step 1: Decompose all registered fields into mean + wave
     for name in forcing.field_names
         if haskey(fields, name)
-            _, wave = decompose!(forcing.decomp, name, fields[name], dt)
-            forcing.wave_fields[name] .= wave
+            decompose!(forcing.decomp, name, fields[name], dt)
         end
     end
 

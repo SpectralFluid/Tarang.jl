@@ -11,7 +11,7 @@ function __init__()
 
     _init_fftw_threads!()
     init_config!()
-    init_logging!()
+    _init_startup_logging!()
     _init_gpu_solvers!()
 end
 

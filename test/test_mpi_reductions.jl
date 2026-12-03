@@ -58,9 +58,7 @@ end
 
 @testset "MPI partial output reductions (profile / dims=) (np=$nprocs)" begin
     # PARTIAL reductions (mean/var/rms over specific dims, add_profile_task!) must reduce
-    # the WHOLE field, but a postprocess sees only the local slab. `_global_grid_or_local`
-    # allgathers to a replicated global array so the reduction is correct on every rank
-    # (previously each rank reduced its slab → e.g. mean-over-x gave 4.5/12.5 not 8.5).
+    # the whole field, including when the requested axis is distributed.
     N = 16
     coords = CartesianCoordinates("x", "y")
     dist = Distributor(coords)
@@ -69,16 +67,89 @@ end
     u = ScalarField(dist, "u", (xb, yb), Float64)
     mpired_fill!(u, (gi, gj) -> Float64(gi), N)        # value = gi (1..N), same for all y
 
-    local_slab = Array(get_grid_data(u))
-    garr = Tarang._global_grid_or_local(u, local_slab)
-    @test size(garr) == (N, N)                         # full GLOBAL array, replicated on every rank
+    root = MPI.bcast(rank == 0 ? mktempdir() : "", 0, comm)
+    h = NetCDFFileHandler(joinpath(root, "pencil"), dist, Dict("u" => u))
+    add_mean_task!(h, u; dims=:x, name="mean_x")
+    add_profile_task!(h, u; dim=:x, name="profile_x")
+    @test Tarang.process!(h)
+    file = Tarang.current_file(h)
+    @test vec(Tarang.group_ncread(file, "vars", "mean_x")) ≈ fill((N+1)/2, N)
+    @test vec(Tarang.group_ncread(file, "vars", "profile_x")) ≈ collect(1.0:N)
+    close(h)
+end
 
-    # mean over x (the distributed axis) → y-profile = (N+1)/2 everywhere (mean of gi=1..N)
-    prof_x = dropdims(Tarang.netcdf_mean(garr, dims=1), dims=1)
-    @test all(isapprox.(prof_x, (N + 1) / 2; rtol=1e-12))
-    # mean over y → x-profile = gi (constant in y)
-    prof_y = dropdims(Tarang.netcdf_mean(garr, dims=2), dims=2)
-    @test all(isapprox.(prof_y, collect(1.0:N); rtol=1e-12))
+@testset "Transposable storage snapshots and profile output (np=$nprocs)" begin
+    coords = CartesianCoordinates("x", "y", "z")
+    mesh = nprocs == 4 ? (2, 2) : (nprocs, 1)
+    dist = Distributor(coords; comm, mesh, dtype=Float64, use_pencil_arrays=false)
+    sizes = (7, 5, 3)
+    bases = (RealFourier(coords["x"]; size=sizes[1]), ChebyshevT(coords["y"]; size=sizes[2]),
+             ChebyshevT(coords["z"]; size=sizes[3]))
+    raw = ScalarField(dist, "u", bases)
+    # Exercise the device field storage with host arrays on MPI-only workers.
+    u = ScalarField(raw, Tarang.TransposableFieldStorage(CPU(), get_grid_data(raw), get_coeff_data(raw)))
+    v = VectorField(dist, coords, "v", bases)
+    t = TensorField(dist, coords, "t", bases)
+    global_values = [Float64(i + 10j + 100k) for i in 1:sizes[1], j in 1:sizes[2], k in 1:sizes[3]]
+    ranges = ntuple(d -> Tarang.local_indices(dist, d, sizes[d]), 3)
+    slab = global_values[ranges...]
+    grid_data!(u) .= slab
+    for i in 1:3
+        grid_data!(v[i]) .= i .* slab
+        for j in 1:3
+            grid_data!(t.components[i,j]) .= (10i + j) .* slab
+        end
+    end
+    p = InitialValueProblem([u])
+    add_equation!(p, "dt(u)=0")
+    solver = InitialValueSolver(p, RK111())
+    root = MPI.bcast(rank == 0 ? mktempdir() : "", 0, comm)
+    dict = DictionaryHandler()
+    for field in (u, v, t)
+        add_task!(dict, field; name=field.name)
+    end
+    Tarang.process!(dict, solver, 0.0, 0.0, 0)
+    @test dict.fields["u"] == global_values
+    @test dict.fields["v"] == stack([i .* global_values for i in 1:3]; dims=1)
+    @test dict.fields["t"][2,3,:,:,:] == 23 .* global_values
+
+    simple = Tarang.FileHandler(joinpath(root, "snapshot.nc"))
+    add_task!(simple, u; name="u")
+    cbases = Tuple(ComplexFourier(coords[name]; size=n) for (name,n) in zip(("x","y","z"), sizes))
+    complex_field = ScalarField(dist, "uc", cbases, ComplexF64)
+    grid_data!(complex_field) .= complex.(slab, -slab)
+    add_task!(simple, complex_field; name="uc")
+    Tarang.write_handler!(simple, solver, 0.0, 0.0, 0)
+    if rank == 0
+        path = joinpath(root, "snapshot_0.nc")
+        @test Tarang.ncread(path, "u") == global_values
+        parts = Tarang.ncread(path, "uc")
+        @test parts[1,:,:,:] == global_values
+        @test parts[2,:,:,:] == -global_values
+    end
+
+    h = NetCDFFileHandler(joinpath(root, "analysis"), dist, Dict("v" => v))
+    add_profile_task!(h, "v"; dim=:y, name="profile")
+    add_mean_task!(h, u; dims=:x, name="mean")
+    add_variance_task!(h, u; dims=:x, name="variance")
+    add_rms_task!(h, u; dims=:x, name="rms")
+    coeff = ScalarField(dist, "coeff", bases)
+    coeff.current_layout = :c
+    spectrum = ComplexF64[i + 10j + k*im for i in 1:4, j in 1:5, k in 1:3]
+    coeff_ranges = Tarang.coefficient_local_ranges(coeff.domain, coeff.dtype)
+    get_coeff_data(coeff) .= spectrum[coeff_ranges...]
+    add_mean_task!(h, coeff; layout=:c, dims=:x, name="coeff_mean")
+    @test Tarang.process!(h)
+    read_task(name) = dropdims(Tarang.group_ncread(Tarang.current_file(h), "vars", name); dims=1)
+    mean_x = dropdims(sum(global_values; dims=1); dims=1) ./ sizes[1]
+    mean_xz = vec(sum(mean_x; dims=2)) ./ sizes[3]
+    @test read_task("profile") ≈ stack([i .* mean_xz for i in 1:3]; dims=1)
+    @test read_task("mean") ≈ mean_x
+    @test read_task("variance") ≈ fill(14 / 3, sizes[2:end])
+    @test read_task("rms") ≈ sqrt.(dropdims(sum(abs2, global_values; dims=1); dims=1) ./ sizes[1])
+    coeff_result = read_task("coeff_mean")
+    @test complex.(coeff_result[1,:,:], coeff_result[2,:,:]) ≈ dropdims(sum(spectrum; dims=1); dims=1) ./ 4
+    close(h)
 end
 
 @testset "MPI output slices use global positions (np=$nprocs)" begin

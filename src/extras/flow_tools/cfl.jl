@@ -71,7 +71,7 @@ mutable struct CFL
         comm = solver.base !== nothing ? solver_comm(solver.problem) : MPI.COMM_WORLD
         reducer = GlobalArrayReducer(comm)
         cfl = new(solver, initial_dt, safety, threshold, max_change, min_change, max_dt,
-                 cadence, VectorField[], CFLDiffusivity[], initial_dt, 0, reducer,
+                 cadence, VectorField[], CFLDiffusivity[], min(initial_dt, max_dt), 0, reducer,
                  IdDict{VectorField,Any}(), Float64[])
         return cfl
     end
@@ -80,7 +80,7 @@ end
 # run! evaluates its CFL controller once per iteration. Restore its cadence
 # and sticky timestep before computing the first resumed step.
 function _resume_cfl_clock!(cfl::CFL, solver::InitialValueSolver)
-    cfl.current_dt = solver.dt
+    cfl.current_dt = min(solver.dt, cfl.max_dt)
     cfl.iteration_count = solver.iteration
     return nothing
 end
@@ -166,14 +166,13 @@ ranks — the caller folds this into the one batched `Allreduce(MAX)`.
 _cfl_local_max_diffusivity(ν::Float64) = ν
 
 function _cfl_local_max_diffusivity(ν::AbstractArray)
-    # `parent` keeps this LOCAL: maximum(::PencilArray) is itself collective.
-    p = parent(ν)
+    p = _local_reduction_data(ν)
     return isempty(p) ? 0.0 : Float64(maximum(p))
 end
 
 function _cfl_local_max_diffusivity(ν::ScalarField)
     ensure_layout!(ν, :g)
-    p = parent(get_grid_data(ν))
+    p = _local_reduction_data(get_grid_data(ν))
     return isempty(p) ? 0.0 : Float64(maximum(p))
 end
 
@@ -271,6 +270,7 @@ because it exceeds the threshold.
 function compute_timestep(cfl::CFL)
 
     cfl.iteration_count += 1
+    cfl.current_dt = min(cfl.current_dt, cfl.max_dt)
 
     # Only compute every cadence iterations
     if cfl.iteration_count % cfl.cadence != 0
@@ -358,15 +358,14 @@ function compute_timestep(cfl::CFL)
         proposed_dt = cfl.safety * min_dt
     end
 
-    # Apply max_dt constraint
-    proposed_dt = min(proposed_dt, cfl.max_dt)
-
     # Limit change rate (only after first real CFL computation)
-    if cfl.iteration_count > 1 && cfl.current_dt > 0 && cfl.current_dt != cfl.initial_dt
+    if cfl.iteration_count > 1 && cfl.current_dt > 0 && cfl.current_dt != min(cfl.initial_dt, cfl.max_dt)
         max_allowed = cfl.current_dt * cfl.max_change
         min_allowed = cfl.current_dt * cfl.min_change
         proposed_dt = clamp(proposed_dt, min_allowed, max_allowed)
     end
+
+    proposed_dt = min(proposed_dt, cfl.max_dt)
 
     # Sticky-dt hysteresis: only commit changes larger than `threshold`
     # (relative) to avoid invalidating the cached LU factorization on every

@@ -54,6 +54,32 @@ end
         u = ScalarField(Domain(dist, (xb, yb)), "u")
         @test _check_layout(u, "g", 42) == 0.0
         @test _check_layout(u, "c", 42) == 0.0
+
+        fill_random!(u; seed=42, reproducible=false)
+        slab = copy(parent(grid_data!(u)))
+        first_values = MPI.Allgather(first(slab), comm)
+        @test allunique(first_values)
+        fill_random!(u; seed=42, reproducible=false)
+        @test slab == parent(grid_data!(u))
+    end
+
+    @testset "non-pencil distributed half-spectrum" begin
+        coords = CartesianCoordinates("x", "y", "z")
+        bases = (RealFourier(coords["x"]; size=12), ChebyshevT(coords["y"]; size=5),
+                 ChebyshevT(coords["z"]; size=4))
+        d = Distributor(coords; comm, mesh=(nprocs, 1), use_pencil_arrays=false)
+        serial = Distributor(coords; comm=MPI.COMM_SELF, mesh=(1, 1), use_pencil_arrays=false)
+        try
+            f, ref = ScalarField(d, "u", bases), ScalarField(serial, "u", bases)
+            f.current_layout = ref.current_layout = :c
+            fill_random!(f, "c"; seed=42)
+            fill_random!(ref, "c"; seed=42)
+            ranges = Tarang.coefficient_local_ranges(f.domain, f.dtype)
+            @test get_coeff_data(f) == get_coeff_data(ref)[ranges...]
+        finally
+            close(d)
+            close(serial)
+        end
     end
 
     @testset "mixed Cheb×Fourier 2D (coeff pencil decomposes the other axis)" begin

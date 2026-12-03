@@ -463,3 +463,19 @@ end
     @test contains(repr(cfl), "1 diffusivities")
     @test contains(repr("text/plain", cfl), "Diffusivities:")
 end
+
+@testset "CFL cap applies during cadence and hysteresis" begin
+    u, solver, _, _ = _cfl_diffusive_setup((8,), ((0.0, 2π),), (0.0,))
+    cfl = CFL(solver; initial_dt=1.0, max_dt=0.95, cadence=2)
+    @test compute_timestep(cfl) == 0.95
+    add_diffusivity!(cfl, 0.0)
+    @test compute_timestep(cfl) == 0.95
+    cfl.max_dt = 0.9
+    @test compute_timestep(cfl) == 0.9
+    @test compute_timestep(cfl) == 0.9
+
+    ν = [ones(8); 1e6]
+    cfl = CFL(solver; safety=0.5, threshold=0.0)
+    add_diffusivity!(cfl, view(ν, 1:8))
+    @test compute_timestep(cfl) ≈ 1 / 16
+end

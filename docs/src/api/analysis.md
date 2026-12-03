@@ -322,9 +322,8 @@ Exported builders: `grad`/`Gradient`, `divergence`/`Divergence`, `curl`/`Curl`,
 `lap`/`Laplacian` (and the Unicode `∇`, `Δ`), plus `Differentiate(field, coord, order)`
 for a single-axis derivative.
 
-Field names and scalar derivatives such as `"∂x(T)"` also work as string tasks.
-Pass products as operator objects, as shown above. Unresolved string expressions
-can produce a zero-filled variable.
+Field names, scalar derivatives such as `"∂x(T)"`, and arithmetic expressions
+such as `"T*T"` also work as string tasks.
 
 ### Reduction tasks
 

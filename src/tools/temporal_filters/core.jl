@@ -14,6 +14,10 @@ Abstract base type for temporal filters used in Lagrangian averaging.
 """
 abstract type TemporalFilter end
 
+_filter_dtype(::Nothing) = Float64
+_filter_dtype(a::AbstractArray) = _default_field_dtype(architecture(a))
+_filter_dtype(::AbstractArray{T}) where {T<:Union{AbstractFloat,Complex{<:AbstractFloat}}} = real(T)
+
 _filter_input(buffer, data) = _logical_local_grid(data)
 _filter_input(buffer::PencilArrays.PencilArray, data::PencilArrays.PencilArray) = data
 
@@ -57,7 +61,7 @@ mutable struct ExponentialMean{T<:AbstractFloat, N, A<:AbstractArray{T,N}} <: Te
 end
 
 """
-    ExponentialMean(field_size::NTuple{N,Int}; α::Real=0.5, dtype::Type{T}=Float64, array_like=nothing)
+    ExponentialMean(field_size::NTuple{N,Int}; α::Real=0.5, array_like=nothing, dtype)
 
 Construct a first-order exponential mean filter.
 
@@ -68,7 +72,7 @@ Construct a first-order exponential mean filter.
 - `α`: Inverse averaging timescale (default: 0.5). Larger α means shorter
        averaging window and less filtering. Typically choose α such that
        α << ω_fast where ω_fast is the frequency of fast oscillations to remove.
-- `dtype`: Floating point type (default: Float64)
+- `dtype`: Floating point type. Defaults to the prototype’s real floating-point type, or Float64 without a prototype.
 - `array_like`: Optional array to match type (for GPU support). If provided,
                 allocations will use the same array type (e.g., CuArray).
 
@@ -94,8 +98,8 @@ mean_field = get_mean(filter)
 function ExponentialMean(
     field_size::NTuple{N, Int};
     α::Real = 0.5,
-    dtype::Type{T} = Float64,
-    array_like::Union{AbstractArray, Nothing} = nothing) where {T<:AbstractFloat, N}
+    array_like::Union{AbstractArray, Nothing} = nothing,
+    dtype::Type{T} = _filter_dtype(array_like)) where {T<:AbstractFloat, N}
 
     if array_like === nothing
         # CPU arrays
@@ -266,7 +270,7 @@ mutable struct ButterworthFilter{T<:AbstractFloat, N, Arr<:AbstractArray{T,N}} <
 end
 
 """
-    ButterworthFilter(field_size::NTuple{N,Int}; α::Real=0.5, dtype::Type{T}=Float64, array_like=nothing)
+    ButterworthFilter(field_size::NTuple{N,Int}; α::Real=0.5, array_like=nothing, dtype)
 
 Construct a second-order Butterworth filter.
 
@@ -276,7 +280,7 @@ Construct a second-order Butterworth filter.
 # Keyword Arguments
 - `α`: Inverse averaging timescale (default: 0.5). This is the cutoff frequency.
        Frequencies ω >> α are strongly attenuated (as (α/ω)²).
-- `dtype`: Floating point type (default: Float64)
+- `dtype`: Floating point type. Defaults to the prototype’s real floating-point type, or Float64 without a prototype.
 - `array_like`: Optional array to match type (for GPU support). If provided,
                 allocations will use the same array type (e.g., CuArray).
 
@@ -307,8 +311,8 @@ mean_field = get_mean(filter)
 function ButterworthFilter(
     field_size::NTuple{N, Int};
     α::Real = 0.5,
-    dtype::Type{T} = Float64,
-    array_like::Union{AbstractArray, Nothing} = nothing) where {T<:AbstractFloat, N}
+    array_like::Union{AbstractArray, Nothing} = nothing,
+    dtype::Type{T} = _filter_dtype(array_like)) where {T<:AbstractFloat, N}
 
     # Allocate arrays
     if array_like === nothing
@@ -521,7 +525,7 @@ mutable struct LagrangianFilter{T<:AbstractFloat, N, F<:TemporalFilter, Arr<:Abs
 end
 
 """
-    LagrangianFilter(field_size::NTuple{N,Int}; α::Real=0.5, filter_type::Symbol=:butterworth, dtype::Type{T}=Float64, array_like=nothing)
+    LagrangianFilter(field_size::NTuple{N,Int}; α::Real=0.5, filter_type::Symbol=:butterworth, array_like=nothing, dtype)
 
 Construct a Lagrangian filter for wave-mean flow decomposition.
 
@@ -531,7 +535,7 @@ Construct a Lagrangian filter for wave-mean flow decomposition.
 # Keyword Arguments
 - `α`: Inverse averaging timescale (default: 0.5)
 - `filter_type`: `:exponential` or `:butterworth` (default: `:butterworth`)
-- `dtype`: Floating point type (default: Float64)
+- `dtype`: Floating point type. Defaults to the prototype’s real floating-point type, or Float64 without a prototype.
 - `array_like`: Optional array to match type (for GPU support)
 
 # Example
@@ -560,8 +564,8 @@ function LagrangianFilter(
     field_size::NTuple{N, Int};
     α::Real = 0.5,
     filter_type::Symbol = :butterworth,
-    dtype::Type{T} = Float64,
-    array_like::Union{AbstractArray, Nothing} = nothing) where {T<:AbstractFloat, N}
+    array_like::Union{AbstractArray, Nothing} = nothing,
+    dtype::Type{T} = _filter_dtype(array_like)) where {T<:AbstractFloat, N}
 
     ndim = N
 
@@ -636,6 +640,7 @@ function update_displacement!(
     interpolate_fn = nothing) where {T, N, F<:ExponentialMean, Arr}
 
     α = filter.α
+    dt_T = T(dt)
 
     # For exponential mean: ū = α·ξ (Eq. 12)
     # Uses broadcasting for GPU compatibility
@@ -647,11 +652,11 @@ function update_displacement!(
 
     if interpolate_fn === nothing
         # Without interpolation, approximate u∘(id+ξ) ≈ u
-        @. filter.ξ = filter.ξ + dt * (u - filter.ū)
+        @. filter.ξ = filter.ξ + dt_T * (u - filter.ū)
     else
         # With interpolation
         u_displaced = interpolate_fn(u, filter.ξ)
-        @. filter.ξ = filter.ξ + dt * (u_displaced - filter.ū)
+        @. filter.ξ = filter.ξ + dt_T * (u_displaced - filter.ū)
     end
 
     # Update mean velocity

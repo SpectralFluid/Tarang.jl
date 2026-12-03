@@ -489,30 +489,28 @@ end
 """
     is_contiguous(arr::AbstractArray)
 
-Check if array has contiguous memory layout.
-
-GPU-aware: Returns true for both CPU Arrays and GPU CuArrays,
-as both have contiguous memory layouts by default.
+Return whether consecutive elements in column-major order occupy consecutive
+memory locations, including for views of device arrays.
 """
+is_contiguous(arr::DenseArray) = true
+is_contiguous(arr::Base.ReshapedArray) = is_contiguous(parent(arr))
+
 function is_contiguous(arr::AbstractArray)
-    # Julia Arrays are column-major contiguous by default
-    if arr isa Array
-        return true
+    isempty(arr) && return true
+    # Indexed views and wrappers over irregular storage can lack affine strides.
+    actual = try
+        strides(arr)
+    catch err
+        err isa Union{ArgumentError,MethodError} || rethrow()
+        return false
     end
-    # GPU arrays (CuArray) are also contiguous in device memory
-    if is_gpu_array(arr)
-        return true
+    expected = 1
+    for dim in eachindex(actual)
+        n = size(arr, dim)
+        n > 1 && actual[dim] != expected && return false
+        expected *= n
     end
-    # SubArrays: use Julia's built-in stride check rather than recursing to parent,
-    # since a strided view of a contiguous array is NOT contiguous.
-    if arr isa SubArray
-        return Base.iscontiguous(arr)
-    end
-    # ReshapedArrays of contiguous parents are contiguous
-    if arr isa Base.ReshapedArray
-        return is_contiguous(parent(arr))
-    end
-    return false
+    return true
 end
 
 """

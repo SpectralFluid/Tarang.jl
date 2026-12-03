@@ -213,16 +213,8 @@ _dispatch_step!(::CNAB1, state, solver) = step_cnab1!(state, solver)
 _dispatch_step!(::CNAB2, state, solver) = step_cnab2!(state, solver)
 _dispatch_step!(::SBDF1, state, solver) = step_sbdf1!(state, solver)
 _dispatch_step!(::SBDF2, state, solver) = step_sbdf2!(state, solver)
-
-function _dispatch_step!(::SBDF3, state, solver)
-    _check_mpi_implicit_compat!(solver, "SBDF3")
-    step_sbdf3!(state, solver)
-end
-
-function _dispatch_step!(::SBDF4, state, solver)
-    _check_mpi_implicit_compat!(solver, "SBDF4")
-    step_sbdf4!(state, solver)
-end
+_dispatch_step!(::SBDF3, state, solver) = step_sbdf3!(state, solver)
+_dispatch_step!(::SBDF4, state, solver) = step_sbdf4!(state, solver)
 
 # --- Exponential Time Differencing (ETD) methods ---
 _dispatch_step!(::ETD_RK222, state, solver) = step_etd_rk222!(state, solver)
@@ -230,15 +222,8 @@ _dispatch_step!(::ETD_CNAB2, state, solver) = step_etd_cnab2!(state, solver)
 _dispatch_step!(::ETD_SBDF2, state, solver) = step_etd_sbdf2!(state, solver)
 
 # --- Additional timesteppers ---
-function _dispatch_step!(::MCNAB2, state, solver)
-    _check_mpi_implicit_compat!(solver, "MCNAB2")
-    step_mcnab2!(state, solver)
-end
-
-function _dispatch_step!(::CNLF2, state, solver)
-    _check_mpi_implicit_compat!(solver, "CNLF2")
-    step_cnlf2!(state, solver)
-end
+_dispatch_step!(::MCNAB2, state, solver) = step_mcnab2!(state, solver)
+_dispatch_step!(::CNLF2, state, solver) = step_cnlf2!(state, solver)
 _dispatch_step!(::RKSMR, state, solver) = step_rksmr!(state, solver)   # IMEX ARK → step_rk_imex!
 _dispatch_step!(::RKGFY, state, solver) = step_rkgfy!(state, solver)
 

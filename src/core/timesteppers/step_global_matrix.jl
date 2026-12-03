@@ -68,6 +68,7 @@ function step_mcnab2!(state::TimestepperState, solver::InitialValueSolver)
     # so `length(state.history) < 2` stayed true forever and every device step
     # silently ran as first-order CNAB1.
     _try_step_explicit_multistep_field!(state, solver, :cnab2) && return
+    _global_multistep_distributed_fallback!(state, solver, current_state, "MCNAB2") && return
 
     # Initialize history arrays if needed
     if !haskey(state.timestepper_data, :MX_history)
@@ -168,6 +169,7 @@ function step_cnlf2!(state::TimestepperState, solver::InitialValueSolver)
     end
 
     _try_step_explicit_multistep_field!(state, solver, :cnlf2) && return
+    _global_multistep_distributed_fallback!(state, solver, last(state.history), "CNLF2") && return
     _init_global_multistep_history!(state, :iteration)
     if isempty(state.timestepper_data[:F_history])
         step_cnab1!(state, solver)

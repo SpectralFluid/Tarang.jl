@@ -61,7 +61,7 @@ mutable struct GQLDecomposition{T<:AbstractFloat, N, AMask<:AbstractArray{Bool, 
 end
 
 """
-    GQLDecomposition(field_size, domain_size; Λ, dtype=Float64, array_like=nothing)
+    GQLDecomposition(field_size, domain_size; Λ, array_like=nothing, dtype)
 
 Create a GQL decomposition with wavenumber cutoff Λ.
 
@@ -69,7 +69,7 @@ Create a GQL decomposition with wavenumber cutoff Λ.
 - `field_size`: Size of physical space field, e.g., `(Nx, Ny)` or `(Nx, Ny, Nz)`
 - `domain_size`: Physical domain size, e.g., `(Lx, Ly)` for horizontal directions
 - `Λ`: Cutoff wavenumber. Modes with |k| ≤ Λ are "large scale"
-- `dtype`: Element type
+- `dtype`: Real element type, inferred from a floating-point prototype (default Float64 without one).
 - `array_like`: Optional array to match type (for GPU compatibility). If provided,
   work arrays will be allocated on the same device.
 
@@ -94,8 +94,8 @@ function GQLDecomposition(
     field_size::NTuple{N, Int},
     domain_size::NTuple{M, Real};
     Λ::Real,
-    dtype::Type{T} = Float64,
-    array_like::Union{AbstractArray, Nothing} = nothing
+    array_like::Union{AbstractArray, Nothing} = nothing,
+    dtype::Type{T} = _filter_dtype(array_like)
 ) where {T<:AbstractFloat, N, M}
 
     # Validate domain_size dimensions
@@ -376,7 +376,7 @@ mutable struct GQLWaveMeanSystem{T<:AbstractFloat, N, M, AField<:AbstractArray{T
 end
 
 """
-    GQLWaveMeanSystem(field_size, domain_size; Λ, α, horizontal_dims=(1,2), dtype=Float64)
+    GQLWaveMeanSystem(field_size, domain_size; Λ, α, horizontal_dims=(1,2), array_like=nothing, dtype)
 
 Create a combined GQL + temporal filtering system.
 
@@ -386,7 +386,7 @@ Create a combined GQL + temporal filtering system.
 - `Λ`: GQL wavenumber cutoff
 - `α`: Temporal filter parameter (inverse averaging time)
 - `horizontal_dims`: Dimensions for horizontal averaging
-- `dtype`: Element type
+- `dtype`: Real element type, inferred from a floating-point prototype (default Float64 without one).
 """
 function GQLWaveMeanSystem(
     field_size::NTuple{N, Int},
@@ -394,15 +394,15 @@ function GQLWaveMeanSystem(
     Λ::Real,
     α::Real,
     horizontal_dims::NTuple{P, Int} = N == 3 ? (1, 2) : (1,),
-    dtype::Type{T} = Float64,
-    array_like::Union{AbstractArray, Nothing} = nothing
+    array_like::Union{AbstractArray, Nothing} = nothing,
+    dtype::Type{T} = _filter_dtype(array_like)
 ) where {T<:AbstractFloat, N, M, P}
 
     gql = GQLDecomposition(field_size, domain_size; Λ=Λ, dtype=dtype, array_like=array_like)
     decomp = WaveMeanDecomposition(field_size; α=α, horizontal_dims=horizontal_dims, dtype=dtype, array_like=array_like)
 
     # Determine array types
-    AFieldType = typeof(decomp.fluctuation)
+    AFieldType = typeof(decomp.hmean.broadcast_buffer)
     AComplexType = typeof(gql.f_large)
 
     GQLWaveMeanSystem{T, N, P, AFieldType, AComplexType}(
@@ -412,7 +412,7 @@ function GQLWaveMeanSystem(
         Dict{Symbol, Tuple{Symbol, Symbol}}(),
         Dict{Symbol, AComplexType}(),
         Dict{Symbol, AComplexType}(),
-        Dict{Symbol, AFieldType}(),
+        decomp.fluctuations,
         field_size,
         gql.spectral_size
     )
@@ -429,7 +429,7 @@ function add_field!(sys::GQLWaveMeanSystem{T, N, M, AField, AComplex}, name::Sym
         # Create arrays matching the device of existing arrays
         sys.large_fields[name] = similar_zeros(sys.gql.f_large, Complex{T}, sys.spectral_size...)
         sys.small_fields[name] = similar_zeros(sys.gql.f_large, Complex{T}, sys.spectral_size...)
-        sys.wave_fields_phys[name] = similar_zeros(sys.decomp.fluctuation, T, sys.field_size...)
+        sys.wave_fields_phys[name] = similar_zeros(sys.decomp.hmean.broadcast_buffer, T, sys.field_size...)
         add_mean_field!(sys.decomp, name)
     end
     return sys
@@ -505,7 +505,7 @@ function update!(
     # Step 2: Temporal filtering for mean profiles
     for name in sys.field_names
         if haskey(fields_phys, name)
-            decompose!(sys.decomp, name, fields_phys[name], dt)
+            _update_mean_profile!(sys.decomp, name, fields_phys[name], dt)
         end
     end
 
@@ -535,8 +535,7 @@ function update!(
     # Only temporal filtering (no spectral decomposition)
     for name in sys.field_names
         if haskey(fields_phys, name)
-            _, wave = decompose!(sys.decomp, name, fields_phys[name], dt)
-            sys.wave_fields_phys[name] .= wave
+            decompose!(sys.decomp, name, fields_phys[name], dt)
         end
     end
 

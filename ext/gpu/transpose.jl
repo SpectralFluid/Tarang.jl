@@ -302,6 +302,14 @@ function _gpu_transpose_chunk_plan(shape::Tuple, counts::Vector{Int},
     return device
 end
 
+# Flatten the axes on either side of the split axis into two contiguous
+# groups. The 3D kernels can then partition the middle axis at any array rank.
+function _transpose_3d_view(data, dim)
+    1 <= dim <= ndims(data) || throw(ArgumentError("invalid transpose dimension $dim"))
+    leading = prod(size(data)[1:dim-1]; init=1)
+    return reshape(data, leading, size(data, dim), :)
+end
+
 """
     gpu_pack_for_transpose!(buffer, data, counts, displs, dim, nranks)
 
@@ -312,7 +320,10 @@ function gpu_pack_for_transpose!(buffer::DeviceArray, data::DeviceArray,
                                  dim::Int, nranks::Int;
                                  synchronize::Bool=true, metadata_cache=nothing)
     isempty(data) && return buffer
-    ndims_data = ndims(data)
+    if ndims(data) ∉ (2, 3)
+        data = _transpose_3d_view(data, dim)
+        dim = 2
+    end
     # Standalone asynchronous launches keep the original temporary ownership.
     # Workspace calls synchronize packing before posting their MPI request.
     synchronize || (metadata_cache = nothing)
@@ -323,32 +334,19 @@ function gpu_pack_for_transpose!(buffer::DeviceArray, data::DeviceArray,
     try
         DeviceRuntime.device!(data_device)
 
-        if ndims_data == 3
-        Nx, Ny, Nz = size(data)
-        n_elements = Nx * Ny * Nz
-
         chunk_sizes_gpu, displs_gpu, prefix_sums_gpu =
             _gpu_transpose_chunk_plan(size(data), counts, displs, dim, nranks,
                                       :pack, metadata_cache)
-
-        kernel = pack_for_transpose_kernel_3d!(KernelAbstractions.get_backend(data))
-        kernel(buffer, data, Nx, Ny, Nz, nranks, dim, chunk_sizes_gpu, displs_gpu, prefix_sums_gpu;
-               ndrange=n_elements)
-
-        elseif ndims_data == 2
-        Nx, Ny = size(data)
-        n_elements = Nx * Ny
-
-        chunk_sizes_gpu, displs_gpu, prefix_sums_gpu =
-            _gpu_transpose_chunk_plan(size(data), counts, displs, dim, nranks,
-                                      :pack, metadata_cache)
-
-        kernel = pack_for_transpose_kernel_2d!(KernelAbstractions.get_backend(data))
-        kernel(buffer, data, Nx, Ny, nranks, dim, chunk_sizes_gpu, displs_gpu, prefix_sums_gpu;
-               ndrange=n_elements)
+        if ndims(data) == 3
+            Nx, Ny, Nz = size(data)
+            kernel = pack_for_transpose_kernel_3d!(KernelAbstractions.get_backend(data))
+            kernel(buffer, data, Nx, Ny, Nz, nranks, dim, chunk_sizes_gpu, displs_gpu, prefix_sums_gpu;
+                   ndrange=length(data))
         else
-            # Fallback: simple copy
-            copyto!(view(buffer, 1:length(data)), vec(data))
+            Nx, Ny = size(data)
+            kernel = pack_for_transpose_kernel_2d!(KernelAbstractions.get_backend(data))
+            kernel(buffer, data, Nx, Ny, nranks, dim, chunk_sizes_gpu, displs_gpu, prefix_sums_gpu;
+                   ndrange=length(data))
         end
 
         synchronize && DeviceRuntime.synchronize()
@@ -368,7 +366,11 @@ function gpu_unpack_from_transpose!(data::DeviceArray, buffer::DeviceArray,
                                     dim::Int, nranks::Int;
                                     synchronize::Bool=true, metadata_cache=nothing)
     isempty(data) && return data
-    ndims_data = ndims(data)
+    output = data
+    if ndims(data) ∉ (2, 3)
+        data = _transpose_3d_view(data, dim)
+        dim = 2
+    end
     # Standalone asynchronous launches keep the original temporary ownership.
     # Workspace calls synchronize packing before posting their MPI request.
     synchronize || (metadata_cache = nothing)
@@ -379,38 +381,26 @@ function gpu_unpack_from_transpose!(data::DeviceArray, buffer::DeviceArray,
     try
         DeviceRuntime.device!(data_device)
 
-        if ndims_data == 3
-        Nx, Ny, Nz = size(data)
-        n_elements = Nx * Ny * Nz
-
         chunk_sizes_gpu, displs_gpu, prefix_sums_gpu =
             _gpu_transpose_chunk_plan(size(data), counts, displs, dim, nranks,
                                       :unpack, metadata_cache)
-
-        kernel = unpack_from_transpose_kernel_3d!(KernelAbstractions.get_backend(data))
-        kernel(data, buffer, Nx, Ny, Nz, nranks, dim, chunk_sizes_gpu, displs_gpu, prefix_sums_gpu;
-               ndrange=n_elements)
-
-        elseif ndims_data == 2
-        Nx, Ny = size(data)
-        n_elements = Nx * Ny
-
-        chunk_sizes_gpu, displs_gpu, prefix_sums_gpu =
-            _gpu_transpose_chunk_plan(size(data), counts, displs, dim, nranks,
-                                      :unpack, metadata_cache)
-
-        kernel = unpack_from_transpose_kernel_2d!(KernelAbstractions.get_backend(data))
-        kernel(data, buffer, Nx, Ny, nranks, dim, chunk_sizes_gpu, displs_gpu, prefix_sums_gpu;
-               ndrange=n_elements)
+        if ndims(data) == 3
+            Nx, Ny, Nz = size(data)
+            kernel = unpack_from_transpose_kernel_3d!(KernelAbstractions.get_backend(data))
+            kernel(data, buffer, Nx, Ny, Nz, nranks, dim, chunk_sizes_gpu, displs_gpu, prefix_sums_gpu;
+                   ndrange=length(data))
         else
-            copyto!(vec(data), view(buffer, 1:length(data)))
+            Nx, Ny = size(data)
+            kernel = unpack_from_transpose_kernel_2d!(KernelAbstractions.get_backend(data))
+            kernel(data, buffer, Nx, Ny, nranks, dim, chunk_sizes_gpu, displs_gpu, prefix_sums_gpu;
+                   ndrange=length(data))
         end
 
         synchronize && DeviceRuntime.synchronize()
     finally
         DeviceRuntime.device!(prev_device)
     end
-    return data
+    return output
 end
 
 # ============================================================================

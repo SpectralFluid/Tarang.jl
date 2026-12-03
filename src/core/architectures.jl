@@ -533,6 +533,7 @@ end
 
 Wait for pending operations on the selected GPU. CPU execution returns immediately.
 """
+synchronize(arch::AbstractArchitecture) = KernelAbstractions.synchronize(device(arch))
 synchronize(::CPU) = nothing
 synchronize(arch::GPU) = error("No synchronization backend is loaded for $arch")
 
@@ -621,20 +622,6 @@ function workgroup_size(arch::AbstractArchitecture, ndrange)
 end
 
 """
-    launch!(arch_or_data, kernel, args...; ndrange, dependencies=nothing, wait=true, kwargs...)
-
-Oceananigans-style helper to launch KernelAbstractions kernels on CPU or GPU.
-- `arch_or_data`: Architecture (`CPU()`, `GPU()`) or an array (architecture inferred)
-- `kernel`: KernelAbstractions `@kernel` function
-- `ndrange`: Number of elements/work items (integer or tuple)
-- `dependencies`: Optional kernel dependencies
-- `wait`: If true (default), wait for the returned event before returning
-
-Returns the KernelAbstractions event, even when `wait=true`, so callers can
-chain launches using `dependencies` similar to Oceananigans.
-"""
-
-"""
     ensure_device!(::AbstractArchitecture)
 
 Activate the selected GPU before kernel launches and allocations. CPU execution
@@ -642,24 +629,58 @@ returns immediately.
 """
 ensure_device!(::AbstractArchitecture) = nothing
 
-function launch!(arch::AbstractArchitecture, kernel, args...;
-                 ndrange,
-                 dependencies=nothing,
-                 wait::Bool=true,
-                 kwargs...)
+# The solver orders dependent kernels on its own queue. It only synchronizes at
+# host/communication boundaries and does not need a completion event per launch.
+function _enqueue_kernel!(arch::AbstractArchitecture, kernel, args...; ndrange, kwargs...)
     ensure_device!(arch)
-    backend = device(arch)
-    workgroup = workgroup_size(arch, ndrange)
-    ka_kernel = kernel(backend, workgroup)
-    if dependencies === nothing
-        event = ka_kernel(args...; ndrange=ndrange, kwargs...)
-    else
-        event = ka_kernel(args...; ndrange=ndrange, dependencies=dependencies, kwargs...)
+    ka_kernel = kernel(device(arch), workgroup_size(arch, ndrange))
+    return ka_kernel(args...; ndrange, kwargs...)
+end
+
+_enqueue_kernel!(data::AbstractArray, kernel, args...; kwargs...) =
+    _enqueue_kernel!(architecture(data), kernel, args...; kwargs...)
+
+struct _KernelCompletion{F,E}
+    synchronize::F
+    event::E
+end
+Base.wait(done::_KernelCompletion) = done.synchronize(done.event)
+const _COMPLETED_KERNEL = _KernelCompletion(identity, nothing)
+_record_kernel_completion(::CPU) = _COMPLETED_KERNEL
+# Architectures without a native event can still return a completed handle.
+function _record_kernel_completion(arch::AbstractArchitecture)
+    synchronize(arch)
+    return _COMPLETED_KERNEL
+end
+
+_wait_kernel_dependencies(::Nothing) = nothing
+_wait_kernel_dependencies(deps::Union{Tuple,AbstractVector}) = foreach(Base.wait, deps)
+_wait_kernel_dependencies(dep) = Base.wait(dep)
+
+"""
+    launch!(arch_or_data, kernel, args...; ndrange, dependencies=nothing, wait=true, kwargs...)
+
+Launch a KernelAbstractions kernel on the selected architecture or the device
+that owns the supplied array. Wait for `dependencies` before submitting the kernel.
+Pass a single waitable handle or a collection of handles.
+
+The default waits for completion before returning. With `wait=false`, GPU work
+can continue on the submitting queue. Both modes return a handle accepted by
+`Base.wait` and by the `dependencies` keyword of a subsequent launch.
+"""
+function launch!(arch::AbstractArchitecture, kernel, args...;
+                 ndrange, dependencies=nothing, wait::Bool=true, kwargs...)
+    _wait_kernel_dependencies(dependencies)
+    event = _enqueue_kernel!(arch, kernel, args...; ndrange, kwargs...)
+    if event !== nothing
+        wait && Base.wait(event)
+        return event
     end
-    if wait && event !== nothing
-        Base.wait(event)
+    if wait
+        synchronize(arch)
+        return _COMPLETED_KERNEL
     end
-    return event
+    return _record_kernel_completion(arch)
 end
 
 function launch!(data::AbstractArray, kernel, args...; kwargs...)

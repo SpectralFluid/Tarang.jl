@@ -36,6 +36,23 @@ MPI.Barrier(comm)
 
 @testset "Distributed TransposableField (rank=$rank)" begin
 
+    @testset "Distributed slab FFTs and collective capability errors" begin
+        check_distributed_fft_shapes(CPU(), comm)
+        if nprocs > 1
+            config = DistributedGPUConfig(comm, (8,); cuda_aware_mpi=(rank != 0))
+            plan = DistributedGPUFFT(config)
+            data = zeros(ComplexF32, config.local_shape)
+            @test_throws ErrorException distributed_fft_forward!(similar(data), data, plan)
+            config.cuda_aware_mpi = true
+            @test distributed_fft_forward!(data, data, plan) === data
+
+            device = GPU{Nothing}(nothing)
+            @test_throws ErrorException Tarang._require_device_aware_mpi(device, comm; probe=_ -> rank != 0)
+            @test_throws ErrorException Tarang._require_device_aware_mpi(device, comm;
+                probe=_ -> rank == 0 ? error("local capability query failed") : true)
+        end
+    end
+
     @testset "MPI Communicator Setup" begin
         coords = CartesianCoordinates("x", "y", "z")
 

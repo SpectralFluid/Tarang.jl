@@ -109,3 +109,31 @@ using Printf
         @test all(isfinite, get_grid_data(comp))
     end
 end
+
+@testset "Mixed-domain heat equation with leading boundary tau fields" begin
+    coords = CartesianCoordinates("x", "z")
+    dist = Distributor(coords; dtype=Float64)
+    xb = RealFourier(coords["x"]; size=8, bounds=(0.0, 2π))
+    zb = ChebyshevT(coords["z"]; size=12, bounds=(0.0, 1.0))
+    domain = Domain(dist, (xb, zb))
+    for tau_first in (true, false)
+        u = ScalarField(domain, "u")
+        t1 = ScalarField(dist, "t1", (xb,), Float64)
+        t2 = ScalarField(dist, "t2", (xb,), Float64)
+        problem = InitialValueProblem(tau_first ? [t1, t2, u] : [u, t1, t2])
+        lb = derivative_basis(zb, 2)
+        add_parameters!(problem; l1=lift(t1, lb, -1), l2=lift(t2, lb, -2))
+        add_equation!(problem, "dt(u) - lap(u) + l1 + l2 = 0")
+        add_bc!(problem, "u(z=0) = 0")
+        add_bc!(problem, "u(z=1) = 0")
+        set!(u, (x,z) -> cos(x) * sinpi(z))
+        initial = copy(grid_data!(u))
+        dt = 0.001
+        solver = InitialValueSolver(problem, RK222(); dt)
+        @test problem.domain.bases == (xb, zb)
+        @test problem.domain.dist === dist
+        @test solver.execution_plan.assembled_subproblems
+        step!(solver)
+        @test maximum(abs, grid_data!(u) .- exp(-(1 + π^2) * dt) .* initial) < 1e-7
+    end
+end

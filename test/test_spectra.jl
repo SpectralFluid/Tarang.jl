@@ -244,3 +244,19 @@ end
         close(dom.dist)
     end
 end
+
+@testset "Radial spectra enforce the inclusive physical cutoff" begin
+    field = _mode_field((x,y) -> cos(2x + 2y))
+    for binning in (LinearBinning(), CustomBinning([0., 2., 5.]))
+        included = power_spectrum(field; max_wavenumber=2.9, binning)
+        excluded = power_spectrum(field; max_wavenumber=2.0, binning)
+        @test maximum(included.power) > 1
+        @test sum(excluded.power) < 1e-20
+    end
+    endpoint = _mode_field((x,y) -> cos(4x))
+    for binning in (LinearBinning(), LogBinning(), CustomBinning([0., 2., 4.]))
+        spectrum = power_spectrum(endpoint; max_wavenumber=4, binning)
+        @test argmax(spectrum.power) == length(spectrum.power)
+        @test maximum(spectrum.power) > 1
+    end
+end
