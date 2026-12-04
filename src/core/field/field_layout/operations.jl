@@ -57,13 +57,13 @@ function _fill_random!(field::ScalarField, layout::String, seed, distribution::S
         # as np>1, else the serial result diverges from the distributed one).
         _fill_random_reproducible!(data, field, layout, seed, distribution, scale, stream)
     else
-        # Standard mode: rank-local seeding (original behavior)
+        # Each rank and vector component has its own repeatable local stream.
         if seed !== nothing
-            component_seed = seed + stream[1] * 1000003
-            Random.seed!(component_seed)
+            local_seed = seed + _field_random_counter(field.dist.rank, stream) * 1000003
+            Random.seed!(local_seed)
             # `Random.seed!` reaches only the host RNG; a device array draws from
             # the backend's own generator.
-            _seed_device_rng!(field.dist.architecture, component_seed)
+            _seed_device_rng!(field.dist.architecture, local_seed)
         end
         _fill_random_local!(data, distribution, scale)
     end
@@ -81,7 +81,8 @@ function _fill_random_local!(data::AbstractArray, distribution::String, scale::R
         _randn_device!(data)
     elseif distribution == "uniform"
         rand!(data)
-        data .= (data .- W(0.5)) .* W(2)   # centre on zero, scale to [-1, 1]
+        center = eltype(data) <: Complex ? complex(W(0.5), W(0.5)) : W(0.5)
+        data .= (data .- center) .* W(2)
     else
         throw(ArgumentError("Unknown distribution: $distribution. Use 'normal' or 'uniform'."))
     end
@@ -97,16 +98,20 @@ end
 """
 _randn_device!(data::AbstractArray) = randn!(data)
 
-@inline function _field_random_splitmix64(x::UInt64)
+@inline function _splitmix64(x::UInt64)
     z = x + UInt64(0x9e3779b97f4a7c15)
     z = xor(z, z >> 30) * UInt64(0xbf58476d1ce4e5b9)
     z = xor(z, z >> 27) * UInt64(0x94d049bb133111eb)
     return xor(z, z >> 31)
 end
 
+# Retain the seeded Float32/Float64 sequences. Float16 can represent the
+# leading eleven random bits and their scale exactly, including zero.
+@inline _uniform_from_bits(bits::UInt64, ::Type{Float16}) = Float16(bits >> 53) * Float16(0x1p-11)
+@inline _uniform_from_bits(bits::UInt64, ::Type{T}) where T = T(bits >> 11) * T(0x1p-53)
+
 @inline function _field_random_uniform(seed::UInt64, counter::UInt64, ::Type{T}) where T
-    bits = _field_random_splitmix64(xor(seed, counter))
-    return T(bits >> 11) * T(1.1102230246251565e-16)
+    return _uniform_from_bits(_splitmix64(xor(seed, counter)), T)
 end
 
 # Interleave vector counters to keep them disjoint, even for grids of different sizes.
@@ -170,7 +175,7 @@ function _fill_random_reproducible_device!(arch::AbstractArchitecture,
     (normal || distribution == "uniform") || throw(ArgumentError(
         "Unknown distribution: $distribution. Use 'normal' or 'uniform'."))
     seed_bits = reinterpret(UInt64, Int64(seed))
-    launch!(arch, _fill_reproducible_random_kernel!, data, seed_bits,
+    _enqueue_kernel!(arch, _fill_reproducible_random_kernel!, data, seed_bits,
             offsets, global_sizes, normal, eltype(data)(scale), stream;
             ndrange=length(data))
     return data
@@ -215,18 +220,13 @@ function _fill_random_reproducible!(data::AbstractArray, field::ScalarField,
         global_offsets = ntuple(_ -> 0, ndims_data)
         global_sizes = local_size
     else
-        # Distributed non-PencilArray storage (GPU+MPI / TransposableField):
-        # grid-pencil convention, as before. Coeff-layout fills on this path
-        # keep the legacy (grid-shaped) enumeration.
-        gshape = global_shape(field.domain)
-        offs = zeros(Int, ndims_data)
-        for dim in 1:min(ndims_data, length(gshape))
-            start_idx, _ = get_local_range(dist, gshape[dim], dim)
-            offs[dim] = start_idx - 1  # Convert to 0-based offset
+        if layout == "c"
+            global_sizes, ranges, _ = _coefficient_geometry(field, data)
+        else
+            global_sizes = get_scaled_shape(field)
+            ranges = ntuple(d -> local_indices(dist, d, global_sizes[d]), ndims_data)
         end
-        global_offsets = Tuple(offs)
-        global_sizes = ntuple(dim -> dim <= length(gshape) ? gshape[dim] : local_size[dim],
-                              ndims_data)
+        global_offsets = map(r -> first(r) - 1, ranges)
     end
 
     # Host vs device is resolved by dispatch on the architecture, not by an

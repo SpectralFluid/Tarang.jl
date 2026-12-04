@@ -17,13 +17,11 @@ using SparseArrays
     @test isdefined(Tarang, :_distributed_field_path_required)
     @test isdefined(Tarang, :_timestepper_subproblems)
     @test isdefined(Tarang, :_imex_rk_explicit_fallback_reason)
-    @test isdefined(Tarang, :_global_matrix_implicit_total_dofs)
 
     @test Tarang._distributed_field_path_required(current_state) == false
     @test Tarang._timestepper_subproblems(solver) === nothing
     @test Tarang._imex_rk_explicit_fallback_reason(ts_state, solver, current_state, nothing) === :missing_linear_operator
     @test Tarang._imex_rk_explicit_fallback_reason(ts_state, solver, current_state, spzeros(ComplexF64, n, n)) === :zero_linear_operator
-    @test Tarang._global_matrix_implicit_total_dofs(solver) == n
 end
 
 @testset "Solver Step Orchestration Helpers" begin

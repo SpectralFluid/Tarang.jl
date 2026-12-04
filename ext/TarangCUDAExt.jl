@@ -57,6 +57,11 @@ using CUDA: CuArray as DeviceArray, CuMatrix as DeviceMatrix, CuDevice as Native
 const DeviceRuntime = CUDA
 const DeviceFFT = CUFFT
 Tarang._gpu_workspace_queue(::GPU{CuDevice}) = CUDA.stream()
+function Tarang._record_kernel_completion(::GPU{CuDevice})
+    event = CUDA.CuEvent(CUDA.EVENT_DISABLE_TIMING)
+    CUDA.record(event)
+    return Tarang._KernelCompletion(CUDA.synchronize, event)
+end
 _transform_cache(cache) = Tarang._gpu_workspace_cache(cache; task_local=false)
 
 # Include sub-modules in dependency order

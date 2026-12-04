@@ -1,38 +1,22 @@
 # Domain setup
-"""Setup domain for problem based on variables"""
+function _full_variable_domain(variables)
+    # Boundary tau fields may occur first and span fewer axes than the bulk field.
+    # Select the full spatial domain for plan construction and mode ownership.
+    domain = nothing
+    for var in variables
+        var isa Union{ScalarField, VectorField, TensorField} ||
+            throw(ArgumentError("Unknown variable type: $(typeof(var))"))
+        if var.domain !== nothing && (domain === nothing || length(var.domain.bases) > length(domain.bases))
+            domain = var.domain
+        end
+    end
+    return domain
+end
+
+"""Set the problem domain from its spatial variables."""
 function setup_domain!(problem::Problem)
-    
-    if length(problem.variables) == 0
-        throw(ArgumentError("No variables specified"))
-    end
-    
-    # Get distributor and bases from first variable
-    first_var = problem.variables[1]
-    if isa(first_var, ScalarField)
-        problem.domain = first_var.domain
-    elseif isa(first_var, VectorField)
-        problem.domain = first_var.domain
-    elseif isa(first_var, TensorField)
-        problem.domain = first_var.domain
-    else
-        throw(ArgumentError("Unknown variable type: $(typeof(first_var))"))
-    end
-    
-    # Verify all variables have compatible domains
-    for var in problem.variables
-        var_domain = nothing
-        if isa(var, ScalarField)
-            var_domain = var.domain
-        elseif isa(var, VectorField)
-            var_domain = var.domain
-        elseif isa(var, TensorField)
-            var_domain = var.domain
-        end
-        
-        if var_domain !== nothing && var_domain != problem.domain
-            @debug "Variable $(var.name) has incompatible domain"
-        end
-    end
+    isempty(problem.variables) && throw(ArgumentError("No variables specified"))
+    problem.domain = _full_variable_domain(problem.variables)
 end
 
 # Problem validation

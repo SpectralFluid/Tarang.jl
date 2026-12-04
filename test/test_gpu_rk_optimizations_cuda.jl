@@ -16,7 +16,7 @@ if !_RK_OPT_HAS_CUDA
     end
 else
     CUDA.allowscalar(false)
-    isdefined(@__MODULE__, :_check_3d_mode_batch_parity) || include("test_mode_batch_3d.jl")
+    isdefined(@__MODULE__, :_check_3d_mode_batch_parity) || include("mode_batch_cases.jl")
     @testset "CUDA 3D coupled RK defaults to batching" begin
         _check_3d_mode_batch_parity(; device=GPU())
     end

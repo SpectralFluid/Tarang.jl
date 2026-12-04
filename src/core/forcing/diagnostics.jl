@@ -305,25 +305,17 @@ scalar seed, then a counter-based kernel expands it on `arch`. Seeded CPU and
 GPU runs therefore agree without moving a field-sized phase array through CPU
 memory.
 """
-@inline function _phase_splitmix64(x::UInt64)
-    z = x + UInt64(0x9e3779b97f4a7c15)
-    z = xor(z, z >> 30) * UInt64(0xbf58476d1ce4e5b9)
-    z = xor(z, z >> 27) * UInt64(0x94d049bb133111eb)
-    return xor(z, z >> 31)
-end
-
 @kernel function _fill_random_phase_kernel!(phases, seed::UInt64, two_pi)
     i = @index(Global, Linear)
     if i <= length(phases)
-        bits = _phase_splitmix64(xor(seed, UInt64(i)))
-        u = eltype(phases)(bits >> 11) * eltype(phases)(1.1102230246251565e-16)
+        u = _field_random_uniform(seed, UInt64(i), eltype(phases))
         @inbounds phases[i] = u * two_pi
     end
 end
 
 function _fill_random_phases!(arch::AbstractArchitecture, phases::AbstractArray{T}, rng::AbstractRNG) where {T}
     seed = rand(rng, UInt64)
-    launch!(arch, _fill_random_phase_kernel!, phases, seed, T(2π);
+    _enqueue_kernel!(arch, _fill_random_phase_kernel!, phases, seed, T(2π);
             ndrange=length(phases))
     return phases
 end

@@ -68,6 +68,19 @@ using KernelAbstractions
         @test c == [5.0, 7.0, 9.0]
     end
 
+    @testset "Launch completion and dependencies" begin
+        x = ones(Int, 3)
+        submitted = launch!(CPU(), test_scale_kernel!, x, x, 2; ndrange=3, wait=false)
+        @test wait(submitted) === nothing
+        prepared = @async fill!(x, 3)
+        op = KernelOperation(test_scale_kernel!)
+        complete = op(x, x, x, 2; dependencies=(submitted, prepared))
+        @test wait(complete) === nothing
+        @test x == fill(6, 3)
+        @test_throws TaskFailedException op(x, x, x, 2; dependencies=@async(error("producer failed")))
+        @test x == fill(6, 3)
+    end
+
     @testset "KernelOperation callable on CPU" begin
         op = KernelOperation(test_add_kernel!) do c, a, b
             length(c)

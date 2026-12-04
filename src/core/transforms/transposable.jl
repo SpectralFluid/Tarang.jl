@@ -28,15 +28,9 @@ end
 """
     plan_transposable_transforms!(tf)
 
-Create FFT plans for each layout in a TransposableField.
-
-This function sets up FFTW/CUFFT plans for the dimension that is local
-in each layout:
-- ZLocal: plan FFT for z-dimension
-- YLocal: plan FFT for y-dimension
-- XLocal: plan FFT for x-dimension
-
-The plans are cached in tf.fft_plans for efficient reuse.
+Create and cache the per-axis FFT plans in `tf.fft_plans`. The keys
+`XLocal`, `YLocal`, and `ZLocal` identify transforms in x, y, and z.
+Each plan uses the buffer shape at the stage where that axis is local.
 """
 function plan_transposable_transforms!(tf)
     # Access the TransposableField's internal shapes
@@ -51,15 +45,25 @@ function plan_transposable_transforms!(tf)
     # Plan for each layout based on which dimension is local
     ndim = length(tf.global_shape)
 
-    # Each layout leaves exactly one axis local; plan the FFT along that axis.
-    layout_axes = ndim >= 3 ? ((ZLocal, 3), (YLocal, 2), (XLocal, 1)) :
-                  ndim == 2 ? ((YLocal, 2), (XLocal, 1)) :
-                  ()
-
-    for (layout, dim) in layout_axes
-        haskey(tf.fft_plans, layout) && continue
-        tf.fft_plans[layout] =
-            _plan_local_axis_fft(arch, CT, tf.local_shapes[layout], dim)
+    # Plans are keyed by transform axis. On a 2D slab the first local FFT
+    # runs on the starting ZLocal buffer and the other uses YLocal.
+    plan_buffers = if ndim == 2 && tf.topology.Rx == 1
+        (ZLocal, YLocal)
+    elseif ndim == 2 && tf.topology.Ry == 1
+        (YLocal, ZLocal)
+    elseif ndim == 2
+        (XLocal, YLocal)
+    elseif ndim == 3
+        (XLocal, YLocal, ZLocal)
+    else
+        ()
+    end
+    keys_by_axis = (XLocal, YLocal, ZLocal)
+    for (dim, buffer) in enumerate(plan_buffers)
+        key = keys_by_axis[dim]
+        haskey(tf.fft_plans, key) && continue
+        tf.fft_plans[key] =
+            _plan_local_axis_fft(arch, CT, tf.local_shapes[buffer], dim)
     end
 
     return tf

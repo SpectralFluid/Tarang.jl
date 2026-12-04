@@ -1,8 +1,58 @@
 include("cartesian_basis_cases.jl")
 
+using Tarang.KernelAbstractions: @kernel, @index
+@kernel function _test_increment_gpu_kernel!(a)
+    i = @index(Global, Linear)
+    @inbounds a[i] += one(eltype(a))
+end
+
+function check_gpu_launch_and_views(arch, ext)
+    @testset "Device launch dependencies and strided views" begin
+        host = reshape(Float32.(1:16), 8, 2)
+        a = on_architecture(arch, host)
+        producer = fetch(@async launch!(a, _test_increment_gpu_kernel!, a;
+                                        ndrange=length(a), wait=false))
+        consumer = launch!(a, _test_increment_gpu_kernel!, a; ndrange=length(a),
+                           dependencies=(producer,))
+        @test wait(consumer) === nothing
+        @test Array(a) == host .+ 2
+        if ext === Base.get_extension(Tarang, :TarangMetalExt) && ext.Metal.use_nonblocking_synchronization
+            # A device-to-host copy would itself synchronize, concealing an early
+            # return. Hold this queue behind a shared event and inspect the gate.
+            mtl = ext.Metal.MTL
+            scratch = copy(a)
+            gate = mtl.MTLSharedEvent(arch.device)
+            blocker = mtl.MTLCommandBuffer(ext.Metal.global_queue(arch.device))
+            mtl.encode_wait!(blocker, gate, UInt(1))
+            mtl.commit!(blocker)
+            release_gate = @async begin
+                sleep(0.25)
+                gate.signaledValue = UInt64(1)
+            end
+            try
+                launch!(scratch, _test_increment_gpu_kernel!, scratch; ndrange=length(scratch), wait=true)
+                @test gate.signaledValue == 1
+            finally
+                gate.signaledValue = UInt64(1)
+                wait(release_gate)
+                Tarang.synchronize(arch)
+            end
+        end
+        @test Tarang.make_contiguous(a) === a
+        for (v, expected) in ((view(a, 1:2:8, :), host[1:2:8, :]),
+                              (PermutedDimsArray(a, (2, 1)), permutedims(host)))
+            @test !Tarang.is_contiguous(v)
+            packed = Tarang.make_contiguous(v)
+            @test architecture(packed) == arch && Tarang.is_contiguous(packed)
+            @test Array(packed) == expected .+ 2
+        end
+    end
+end
+
 # The full-complex FFTW reference covers folds on intersections of Nyquist
 # planes, including reflections on the other axes of a real half spectrum.
 function check_gpu_workspace_cases(arch, ext, alloc_bytes; reusable_real_fft=true)
+    check_gpu_launch_and_views(arch, ext)
     @testset "Cartesian basis products and operators" begin
         check_cartesian_products(arch, Float32, Tarang.MPI.COMM_SELF)
         check_mixed_cartesian_fields(arch, Float32, Tarang.MPI.COMM_SELF)

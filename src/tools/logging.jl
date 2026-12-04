@@ -216,6 +216,13 @@ function Base.close(logger::TeeLogger)
 end
 
 # Setup functions
+_tarang_log_level(level::LogLevel) = level
+function _tarang_log_level(level::String)
+    levels = (; TRACE, DEBUG=Logging.Debug, INFO=Logging.Info, NOTICE,
+              WARN=Logging.Warn, ERROR=Logging.Error)
+    return get(levels, Symbol(uppercase(level)), Logging.Info)
+end
+
 """
     setup_tarang_logging(; level, console, filename, mpi_aware, format_timestamp)
 
@@ -238,21 +245,8 @@ function setup_tarang_logging(;
     mpi_aware::Bool=true,
     format_timestamp::Bool=true)
     
-    # Parse level
-    if isa(level, String)
-        level_map = Dict(
-            "TRACE" => TRACE,
-            "DEBUG" => Logging.Debug,
-            "INFO" => Logging.Info,
-            "NOTICE" => NOTICE, 
-            "WARN" => Logging.Warn,
-            "ERROR" => Logging.Error
-        )
-        log_level = get(level_map, uppercase(level), Logging.Info)
-    else
-        log_level = level
-    end
-    
+    log_level = _tarang_log_level(level)
+
     loggers = AbstractLogger[]
     
     # Console logger
@@ -480,8 +474,7 @@ Environment variables:
 - `TARANG_LOG_LEVEL`: Log level (TRACE, DEBUG, INFO, NOTICE, WARN, ERROR). Default: INFO
 - `TARANG_LOG_FILE`: Optional file path to write logs to
 
-This function is called automatically from `Tarang.__init__()` but can also
-be called manually to reinitialize logging.
+Tarang reads these settings at startup. Call this function to reconfigure logging explicitly.
 """
 function init_logging!()
     # Check for environment variables
@@ -494,4 +487,53 @@ function init_logging!()
     end
 
     setup_tarang_logging(level=log_level, filename=log_file)
+end
+
+# ConsoleLogger writes each formatted record in one operation under its lock.
+# Mirror that record to the requested startup file with its timestamp.
+struct _ConsoleAndLogFile <: IO
+    console::IO
+    file::IOStream
+end
+Base.isopen(io::_ConsoleAndLogFile) = isopen(io.file)
+Base.displaysize(io::_ConsoleAndLogFile) = displaysize(io.console)
+function Base.unsafe_write(io::_ConsoleAndLogFile, bytes::Ptr{UInt8}, n::UInt)
+    stamp = Dates.format(now(), dateformat"yyyy-mm-dd HH:MM:SS")
+    print(io.file, '[', stamp, "] ")
+    unsafe_write(io.file, bytes, n)
+    flush(io.file)
+    return unsafe_write(io.console, bytes, n)
+end
+
+function _init_startup_logging!()
+    level = get(ENV, "TARANG_LOG_LEVEL", nothing)
+    filename = strip(get(ENV, "TARANG_LOG_FILE", ""))
+    current = global_logger()
+    ranks = MPI.Initialized() ? MPI.Comm_size(MPI.COMM_WORLD) : 1
+    if level === nothing && isempty(filename) && (ranks == 1 || !(current isa ConsoleLogger))
+        return current
+    end
+
+    # GPUCompiler's generated code reads the global logger's minimum level in
+    # the world in which it was loaded. Keep that method in the standard library
+    # even when Tarang configures MPI prefixes or mirrors records to a file.
+    min_level = level === nothing ? Logging.min_enabled_level(current) : _tarang_log_level(level)
+    console = current isa ConsoleLogger ? current : ConsoleLogger(stderr, min_level)
+    formatter = console.meta_formatter
+    if ranks > 1
+        rank = MPI.Comm_rank(MPI.COMM_WORLD)
+        prefix = "[Rank $(lpad(rank, length(string(ranks - 1)), '0'))/$ranks]"
+        formatter = function(args...)
+            color, label, suffix = console.meta_formatter(args...)
+            return color, "$label $prefix", suffix
+        end
+    end
+    stream = isopen(console.stream) ? console.stream : stderr
+    if !isempty(filename)
+        stream = _ConsoleAndLogFile(stream, open(filename, "a"))
+    end
+    logger = ConsoleLogger(stream, min_level; meta_formatter=formatter,
+                           show_limited=console.show_limited, right_justify=console.right_justify)
+    global_logger(logger)
+    return logger
 end

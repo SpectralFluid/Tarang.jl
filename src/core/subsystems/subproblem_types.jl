@@ -225,7 +225,7 @@ function Subproblem(solver, subsystems::Tuple{Vararg{Subsystem}}, group::Tuple=S
 
     # Get distributor and domain
     dist = length(subsystems) > 0 ? subsystems[1].dist : infer_problem_dist(problem)
-    domain = length(problem.variables) > 0 ? field_domain(problem.variables[1]) : nothing
+    domain = problem.domain === nothing ? _full_variable_domain(problem.variables) : problem.domain
     dtype = infer_problem_dtype(problem)
     if group === SUBSYSTEM_GROUP || (length(group) == 1 && group[1] === :global)
         group = length(subsystems) > 0 ? subsystems[1].group : ntuple(_ -> nothing, dist.dim)

@@ -138,3 +138,13 @@ end
         end
     end
 end
+
+@testset "Wave flux uses independent fluctuations for each field" begin
+    u = [1.0 1; -1 -1]
+    decomp = WaveMeanDecomposition(size(u); α=1.0)
+    _, u_wave = decompose!(decomp, :u, u, 0.1)
+    _, w_wave = decompose!(decomp, :w, -u, 0.1)
+    @test u_wave .* w_wave == -ones(size(u))
+    @test last(decompose!(decomp, :u, 2u, 0.1)) === u_wave
+    @test w_wave == -u
+end

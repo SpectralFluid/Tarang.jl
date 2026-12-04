@@ -61,7 +61,8 @@ end
 
 @testset "TransposableField coefficient parity (np=$NP)" begin
 
-    @testset "2D mesh=$mesh" for mesh in (NP == 4 ? ((4, 1), (1, 4), (2, 2)) : ((NP, 1),))
+    meshes = NP == 4 ? ((4, 1), (1, 4), (2, 2)) : unique(((NP, 1), (1, NP)))
+    @testset "2D mesh=$mesh" for mesh in meshes
         Nx, Ny = 8, 6
         coords = CartesianCoordinates("x", "y")
         dist = Distributor(coords; comm=COMM, mesh=mesh, dtype=ComplexF64,
@@ -79,6 +80,7 @@ end
 
         reference = serial_coeffs_2d(Nx, Ny)
         tf = TransposableField(field)
+        Tarang.plan_transposable_transforms!(tf)
         distributed_forward_transform!(tf)
 
         c = Tarang.get_coeff_data(field)
@@ -115,6 +117,17 @@ end
                 @test product.dtype === ComplexF64
                 @test maximum(abs, grid_data!(product) .- expected_product) < 1e-11
             end
+
+            # Keep the negative x mode and remove the positive x and negative
+            # y modes, irrespective of which rank owns their coefficients.
+            low = cis.(-2 .* x .+ transpose(y))
+            high = cis.(3 .* x) .+ transpose(cis.(-2 .* y))
+            for filter! in (f -> Tarang.low_pass_filter!(f; scales=(0.5, 0.5)),
+                            f -> Tarang.apply_basic_dealiasing!(f, 1.5))
+                grid_data!(marked) .= low .+ high
+                filter!(marked)
+                @test grid_data!(marked) ≈ low atol=2e-12
+            end
         end
         close(dist)
     end
@@ -138,6 +151,19 @@ end
 
         reference = serial_coeffs_3d(Nx, Ny, Nz)
         tf = TransposableField(field)
+        if tf.topology.col_size > 1
+            # Each receive count must match what that peer actually plans to send.
+            counts = tf.counts
+            from_peers = similar(counts.yx_recv_counts)
+            MPI.Alltoall!(MPI.UBuffer(counts.yx_send_counts, 1),
+                          MPI.UBuffer(from_peers, 1), tf.topology.col_comm)
+            @test counts.yx_recv_counts == from_peers
+            for (offsets, sizes, layout) in ((counts.yx_send_displs, counts.yx_send_counts, YLocal),
+                                             (counts.yx_recv_displs, counts.yx_recv_counts, XLocal))
+                @test first(offsets) == 0
+                @test diff([offsets; prod(tf.local_shapes[layout])]) == sizes
+            end
+        end
         distributed_forward_transform!(tf)
 
         c = Tarang.get_coeff_data(field)

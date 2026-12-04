@@ -246,7 +246,7 @@ function _cheb_deriv_pipeline!(inp_mat::AbstractMatrix{T}, out_mat::AbstractMatr
     sc_T    = T(scale)
 
     # Step 1: fused reverse (ascending → descending CGL grid) + symmetric extension
-    launch!(arch, _dct1_reverse_ext_kernel!, workspace.work_ext, inp_mat, n, batch;
+    Tarang._enqueue_kernel!(arch, _dct1_reverse_ext_kernel!, workspace.work_ext, inp_mat, n, batch;
             ndrange=(M, batch))
 
     # Step 2: batched rfft along dim 1 → DCT-I output
@@ -254,11 +254,11 @@ function _cheb_deriv_pipeline!(inp_mat::AbstractMatrix{T}, out_mat::AbstractMatr
 
     # Step 3: extract real part → Chebyshev coefficients (raw)
     work_real, work_deriv = workspace.work_real, workspace.work_deriv
-    launch!(arch, _extract_real_kernel!, work_real, workspace.work_cx, n, batch;
+    Tarang._enqueue_kernel!(arch, _extract_real_kernel!, work_real, workspace.work_cx, n, batch;
             ndrange=(n, batch))
 
     # Step 4: recurrence → derivative coefficients in work_deriv
-    launch!(arch, _cheb_coeff_to_deriv_kernel!, work_deriv, work_real,
+    Tarang._enqueue_kernel!(arch, _cheb_coeff_to_deriv_kernel!, work_deriv, work_real,
             n, batch, inv_nm1, sc_T; ndrange=batch)
 
     # The first recurrence produces inverse-DCT input: normalized derivative
@@ -268,20 +268,20 @@ function _cheb_deriv_pipeline!(inp_mat::AbstractMatrix{T}, out_mat::AbstractMatr
     # each recurrence reads the coefficient immediately above the row it writes.
     coeffs, spare = work_deriv, work_real
     for _ in 2:order
-        launch!(arch, _cheb_coeff_to_deriv_kernel!, spare, coeffs,
+        Tarang._enqueue_kernel!(arch, _cheb_coeff_to_deriv_kernel!, spare, coeffs,
                 n, batch, one(T), sc_T; ndrange=batch)
         coeffs, spare = spare, coeffs
     end
 
     # Step 5: symmetric extension of derivative coefficients (no reversal)
-    launch!(arch, _dct1_ext_kernel!, workspace.work_ext, coeffs, n, batch;
+    Tarang._enqueue_kernel!(arch, _dct1_ext_kernel!, workspace.work_ext, coeffs, n, batch;
             ndrange=(M, batch))
 
     # Step 6: batched rfft again → DCT-I of derivative coefficients
     mul!(workspace.work_cx, workspace.rfft_plan, workspace.work_ext)
 
     # Step 7: fused extract real + reverse back + scale by 1/2
-    launch!(arch, _dct1_extract_finalize_kernel!, out_mat, workspace.work_cx, n, batch;
+    Tarang._enqueue_kernel!(arch, _dct1_extract_finalize_kernel!, out_mat, workspace.work_cx, n, batch;
             ndrange=(n, batch))
 
     return out_mat
@@ -334,10 +334,10 @@ function _packed_reim_apply!(core!::F, out_mat, in_mat,
                              plan2::GPUChebyshevDerivPlan{T},
                              n::Int, batch::Int, arch) where {F, T}
     packed = reshape(_plan_work!(plan2, Val(:work_perm)), n, 2 * batch)
-    launch!(arch, _cheb_pack_reim_kernel!, packed, in_mat, n, batch;
+    Tarang._enqueue_kernel!(arch, _cheb_pack_reim_kernel!, packed, in_mat, n, batch;
             ndrange=(n, 2 * batch))
     core!(packed)
-    launch!(arch, _cheb_unpack_reim_kernel!, out_mat, packed, n, batch;
+    Tarang._enqueue_kernel!(arch, _cheb_unpack_reim_kernel!, out_mat, packed, n, batch;
             ndrange=(n, batch))
     return out_mat
 end
@@ -356,10 +356,10 @@ function _permuted_axis_apply_complex!(core!::F, dest::DeviceArray{Complex{T},N}
     batch = prod(size(src)) ÷ n
     leading = stride(src, axis)
     packed = reshape(_plan_work!(plan2, Val(:work_perm)), n, 2 * batch)
-    launch!(arch, _cheb_pack_permuted_reim_kernel!, packed, src, n, batch, leading;
+    Tarang._enqueue_kernel!(arch, _cheb_pack_permuted_reim_kernel!, packed, src, n, batch, leading;
             ndrange=(n, batch))
     core!(packed)
-    launch!(arch, _cheb_unpack_permuted_reim_kernel!, dest, packed, n, batch, leading;
+    Tarang._enqueue_kernel!(arch, _cheb_unpack_permuted_reim_kernel!, dest, packed, n, batch, leading;
             ndrange=(n, batch))
     return dest
 end
@@ -507,16 +507,16 @@ function _dct1_batch_mat!(out_mat::DeviceMatrix{T}, in_mat::DeviceMatrix{T}, dir
     inv_nm1 = T(1.0 / (n - 1))
 
     if direction === :forward
-        launch!(arch, _dct1_reverse_ext_kernel!, plan.work_ext, in_mat, n, batch;
+        Tarang._enqueue_kernel!(arch, _dct1_reverse_ext_kernel!, plan.work_ext, in_mat, n, batch;
                 ndrange=(M, batch))
         mul!(plan.work_cx, plan.rfft_plan, plan.work_ext)
-        launch!(arch, _dct1_extract_normalize_kernel!, out_mat, plan.work_cx, n, batch,
+        Tarang._enqueue_kernel!(arch, _dct1_extract_normalize_kernel!, out_mat, plan.work_cx, n, batch,
                 inv_nm1; ndrange=(n, batch))
     elseif direction === :backward
-        launch!(arch, _dct1_prescale_ext_kernel!, plan.work_ext, in_mat, n, batch;
+        Tarang._enqueue_kernel!(arch, _dct1_prescale_ext_kernel!, plan.work_ext, in_mat, n, batch;
                 ndrange=(M, batch))
         mul!(plan.work_cx, plan.rfft_plan, plan.work_ext)
-        launch!(arch, _dct1_extract_finalize_kernel!, out_mat, plan.work_cx, n, batch;
+        Tarang._enqueue_kernel!(arch, _dct1_extract_finalize_kernel!, out_mat, plan.work_cx, n, batch;
                 ndrange=(n, batch))
     else
         error("direction must be :forward or :backward, got $direction")

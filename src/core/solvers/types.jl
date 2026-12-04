@@ -379,55 +379,12 @@ Stores solver artifacts in `problem.compiled` while maintaining the legacy
 """
 function _try_build_subproblems!(solver::InitialValueSolver)
     problem = solver.problem
-    state = solver.state
+    domain = problem.domain
+    domain === nothing && return
+    any(b -> b isa JacobiBasis, domain.bases) || return
 
-    if isempty(state)
-        return
-    end
-
-    # Find a field with bases
-    field = nothing
-    for f in state
-        if !isempty(f.bases)
-            field = f
-            break
-        end
-    end
-    field === nothing && return
-
-    # Find one Fourier and one Chebyshev/Jacobi basis
-    fourier_basis = nothing
-    cheb_basis = nothing
-    for basis in field.bases
-        basis === nothing && continue
-        if isa(basis, FourierBasis) && fourier_basis === nothing
-            fourier_basis = basis
-        elseif isa(basis, JacobiBasis) && cheb_basis === nothing
-            cheb_basis = basis
-        end
-    end
-
-    # Build whenever there is a coupled (Chebyshev/Jacobi) direction — its implicit
-    # operator is NOT diagonal, so it needs a per-mode tau subproblem. This covers
-    # both mixed Fourier+Chebyshev AND pure-Chebyshev (no Fourier) problems. A
-    # pure-Fourier problem (cheb_basis === nothing) has a diagonal per-mode implicit
-    # operator handled by a separate path, so it is intentionally skipped here.
-    cheb_basis === nothing && return
-
-    # Set matrix coupling: Fourier dimensions are separable (each mode independent),
-    # Chebyshev/Jacobi dimensions are coupled (modes interact via differentiation).
-    # This determines how build_subsystems creates per-mode subproblems.
-    coupling = Bool[]
-    for basis in field.bases
-        if basis === nothing
-            push!(coupling, true)
-        elseif isa(basis, FourierBasis)
-            push!(coupling, false)  # Separable
-        else
-            push!(coupling, true)   # Coupled (Chebyshev, Jacobi, etc.)
-        end
-    end
-    solver.base.matrix_coupling = coupling
+    # A Fourier mode can be solved independently along each coupled Jacobi axis.
+    solver.base.matrix_coupling = Bool[!is_fourier_axis(b) for b in domain.bases]
 
     @info "Building subproblem matrix system"
     subsystems = build_subsystems(solver)

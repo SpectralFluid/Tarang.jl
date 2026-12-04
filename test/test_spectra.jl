@@ -244,3 +244,36 @@ end
         close(dom.dist)
     end
 end
+
+@testset "Radial spectra enforce the inclusive physical cutoff" begin
+    field = _mode_field((x,y) -> cos(2x + 2y))
+    for binning in (LinearBinning(), CustomBinning([0., 2., 5.]))
+        included = power_spectrum(field; max_wavenumber=2.9, binning)
+        excluded = power_spectrum(field; max_wavenumber=2.0, binning)
+        @test maximum(included.power) > 1
+        @test sum(excluded.power) < 1e-20
+    end
+    endpoint = _mode_field((x,y) -> cos(4x))
+    for binning in (LinearBinning(), LogBinning(), CustomBinning([0., 2., 4.]))
+        spectrum = power_spectrum(endpoint; max_wavenumber=4, binning)
+        @test argmax(spectrum.power) == length(spectrum.power)
+        @test maximum(spectrum.power) > 1
+    end
+end
+
+@testset "Radial spectra count physical Fourier modes" begin
+    coords = CartesianCoordinates("x", "y")
+    dist = Distributor(coords; dtype=Float64)
+    for n in (15, 16)
+        spectra = map(((RealFourier, Float64), (ComplexFourier, ComplexF64))) do (basis, dtype)
+            bases = Tuple(basis(coords[axis]; size=n, bounds=(0.0, 2π)) for axis in ("x", "y"))
+            field = ScalarField(dist, "u", bases, dtype)
+            set!(field, (x, y) -> 1 + cos(x) + cos((n ÷ 2)*x))
+            power_spectrum(field; binning=CustomBinning([0., 0.5, 1.1, n ÷ 2 + 0.1]))
+        end
+        real_fft, full_fft = spectra
+        @test real_fft.bin_counts[1:2] == [1, 4]
+        @test real_fft.bin_counts == full_fft.bin_counts
+        @test real_fft.power ≈ full_fft.power
+    end
+end

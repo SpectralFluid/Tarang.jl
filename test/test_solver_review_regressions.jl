@@ -15,6 +15,28 @@ end
 
 struct StopAfterExplicitFirstStage <: Tarang.LazyFuture end
 
+if review_case("matrix_rebuild")
+    @testset "fixed-step implicit solves use rebuilt matrices" begin
+        for method in (SBDF1(), RK111())
+            u = ScalarField(PeriodicDomain(8), "u")
+            set!(u, 1.0)
+            problem = InitialValueProblem([u])
+            add_parameters!(problem; a=1.0)
+            add_equation!(problem, "dt(u) + a*u = 0")
+            solver = InitialValueSolver(problem, method; dt=0.1)
+            step!(solver)
+            @test first(grid_data!(u)) ≈ 1/1.1
+
+            add_parameters!(problem; a=3.0)
+            Tarang.build_solver_matrices!(solver)
+            for step in 1:2
+                step!(solver)
+                @test first(grid_data!(u)) ≈ (1/1.1) * (1/1.3)^step
+            end
+        end
+    end
+end
+
 if review_case("jacobian_failure")
     @testset "Nonlinear Jacobian failures reach the caller" begin
         u = ScalarField(PeriodicDomain(8), "u")

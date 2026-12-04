@@ -11,74 +11,7 @@ using Test
 using Tarang
 using SparseArrays
 
-# `device` is threaded through to the Distributor so a GPU runner can drive
-# these same assertions on device. Without it the file is hard-wired to CPU: a
-# cluster runner that included it on a real GPU would run the CPU path,
-# exercise zero device code, and report a pass. Every testset below uses the
-# `CPU()` default; the parameter exists for the runner, not for them.
-# `bc_low` is the lower Dirichlet value, as a BC-expression string. It defaults
-# to the homogeneous `"0"` so the structural guard testsets below keep the exact
-# problem Task 5 pinned — but a homogeneous BC makes `maxabs(ALG_F) == 0.0`,
-# which leaves `bc_rows`, `batched_bc_override!` and `_batched_gather_alg_F!`
-# numerically INERT: deleting the override's body still reproduces the per-mode
-# answer to 4.8e-16. Every parity comparison therefore passes `bc_low="1"`
-# (measured `maxabs(ALG_F) == 16.0`) or a time-dependent expression.
-function _parity_channel_solver(; nx=16, nz=8, dt=1e-3, bc_low="0",
-                                  device=Tarang.CPU(), kwargs...)
-    coords = CartesianCoordinates("x", "z")
-    dist = Distributor(coords; dtype=Float64, device=device)
-    xbasis = RealFourier(coords["x"]; size=nx, bounds=(0.0, 2π), dealias=3 / 2)
-    zbasis = ChebyshevT(coords["z"]; size=nz, bounds=(0.0, 1.0))
-    domain = Domain(dist, (xbasis, zbasis))
-
-    b = ScalarField(domain, "b")
-    tau1 = ScalarField(dist, "tau1", (xbasis,), Float64)
-    tau2 = ScalarField(dist, "tau2", (xbasis,), Float64)
-    _, ez = unit_vector_fields(coords, dist)
-    lift_basis = derivative_basis(zbasis, 1)
-    tau_lift(A) = lift(A, lift_basis, -1)
-    grad_b = grad(b) + ez * tau_lift(tau1)
-
-    problem = InitialValueProblem([b, tau1, tau2])
-    add_parameters!(problem; kappa=0.1, grad_b, tau_lift)
-    add_equation!(problem,
-                  "∂t(b) - kappa*div(grad_b) + tau_lift(tau2) = -b*∂x(b)")
-    add_bc!(problem, "b(z=0) = $bc_low")
-    add_bc!(problem, "b(z=1) = 0")
-    solver = InitialValueSolver(problem, RK222(); dt, kwargs...)
-    return solver, b
-end
-
-# The smallest 3-D Fourier x Fourier x Chebyshev InitialValueProblem that still builds
-# subproblems: `nx=ny=4` gives 12 modes, and they all land in one bucket. Same
-# equation, BCs and tau structure as the 2-D channel above, so the ONLY thing
-# that differs is the number of Fourier axes — which is the point.
-function _parity_channel_solver_3d(; nx=4, ny=4, nz=8, dt=1e-3,
-                                     device=Tarang.CPU(), kwargs...)
-    coords = CartesianCoordinates("x", "y", "z")
-    dist = Distributor(coords; dtype=Float64, device=device)
-    xbasis = RealFourier(coords["x"]; size=nx, bounds=(0.0, 2π), dealias=3 / 2)
-    ybasis = RealFourier(coords["y"]; size=ny, bounds=(0.0, 2π), dealias=3 / 2)
-    zbasis = ChebyshevT(coords["z"]; size=nz, bounds=(0.0, 1.0))
-    domain = Domain(dist, (xbasis, ybasis, zbasis))
-
-    b = ScalarField(domain, "b")
-    tau1 = ScalarField(dist, "tau1", (xbasis, ybasis), Float64)
-    tau2 = ScalarField(dist, "tau2", (xbasis, ybasis), Float64)
-    _, _, ez = unit_vector_fields(coords, dist)
-    lift_basis = derivative_basis(zbasis, 1)
-    tau_lift(A) = lift(A, lift_basis, -1)
-    grad_b = grad(b) + ez * tau_lift(tau1)
-
-    problem = InitialValueProblem([b, tau1, tau2])
-    add_parameters!(problem; kappa=0.1, grad_b, tau_lift)
-    add_equation!(problem,
-                  "∂t(b) - kappa*div(grad_b) + tau_lift(tau2) = -b*∂x(b)")
-    add_bc!(problem, "b(z=0) = 0")
-    add_bc!(problem, "b(z=1) = 0")
-    solver = InitialValueSolver(problem, RK222(); dt, kwargs...)
-    return solver, b
-end
+isdefined(@__MODULE__, :_parity_channel_solver) || include("mode_batch_cases.jl")
 
 @testset "Batched RK restores earlier stage writes after a singular last stage" begin
     coords = CartesianCoordinates("x", "z")
@@ -173,7 +106,7 @@ end
     end
 
     @testset "a 3-D Fourier-Fourier-Chebyshev problem engages" begin
-        solver, _ = _parity_channel_solver_3d(; batched_modes=true)
+        solver, _ = _parity_channel_solver_3d(; nx=4, ny=4, bc_low="0", batched_modes=true)
         step!(solver)
         sps = collect(solver.problem.compiled.subproblems)
         indices = first(values(Tarang.bucket_subproblems(sps)))
@@ -319,16 +252,6 @@ end
 end
 
 # ── Task 6: the batched stage loop ───────────────────────────────────────────
-
-"""Identical, non-trivial initial condition, so parity is not a comparison of zeros."""
-function _seed_parity_ic!(b)
-    ensure_layout!(b, :g)
-    gd = get_grid_data(b)
-    for idx in CartesianIndices(gd)
-        gd[idx] = sin(0.3 * sum(Tuple(idx))) + 0.1 * prod(Tuple(idx)) % 1
-    end
-    return b
-end
 
 @testset "ModeBatch cannot express a CSC matvec pattern" begin
     # `batched_spmv!` iterates ROWS. Task 2 shipped `M_min_colptr`/

@@ -232,6 +232,10 @@ using Random
         fill_random!(complex_field, "g"; seed=41, reproducible=true)
         complex_data = Tarang.get_grid_data(complex_field)
         @test any(!iszero, imag.(complex_data))
+        fill_random!(complex_field; seed=41, reproducible=false, distribution="uniform")
+        for parts in (real.(complex_data), imag.(complex_data))
+            @test -1 <= minimum(parts) < 0 < maximum(parts) <= 1
+        end
     end
 
     # ------------------------------------------------------------------

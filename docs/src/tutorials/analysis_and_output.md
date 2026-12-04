@@ -67,8 +67,8 @@ directory part, `"snapshots"`, uses the name itself as the root, i.e.
 
 For a product, pass the operator object, for example
 `add_task!(handler, u ⋅ u; name="u2")`. The handler also resolves a field name
-such as `"T"` or a scalar derivative such as `"∂x(T)"`. Unresolved string
-expressions can produce a zero-filled variable.
+such as `"T"`, a scalar derivative such as `"∂x(T)"`, or arithmetic on scalar
+fields such as `"T*T"`. It reports unresolved names when the task is added.
 
 On CUDA, ROCm and Metal, the handler copies each requested field, layout and
 scale to host memory once per write. Tasks that use the same data share that

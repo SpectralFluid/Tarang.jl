@@ -70,6 +70,28 @@ function gather_array(dist::Distributor, local_array::AbstractArray)
     return result
 end
 
+"""Replicate host slabs in logical spatial order, retaining leading component axes."""
+function _allgather_spatial_slabs(data::AbstractArray, shape::Tuple, ranges::Tuple, dist)
+    components = ndims(data) - length(shape)
+    component_shape = size(data)[1:components]
+    placement = (ranges=(axes(data)[1:components]..., ranges...), shape=size(data))
+    slabs = MPI.Allgather(placement, dist.comm)
+    all(s -> length.(s.ranges) == s.shape, slabs) || throw(DimensionMismatch(
+        "A distributed output slab has a shape inconsistent with its owned spatial ranges"))
+    counts = [prod(s.shape) for s in slabs]
+    packed = Vector{eltype(data)}(undef, sum(counts))
+    send_data = data isa Array ? data : collect(data)
+    MPI.Allgatherv!(vec(send_data), MPI.VBuffer(packed, counts), dist.comm)
+    result = Array{eltype(data)}(undef, component_shape..., shape...)
+    offset = 0
+    for (slab, count) in zip(slabs, counts)
+        block = reshape(view(packed, offset+1:offset+count), slab.shape)
+        copyto!(view(result, slab.ranges...), block)
+        offset += count
+    end
+    return result
+end
+
 """
     _get_underlying_pencil_array(array)
 

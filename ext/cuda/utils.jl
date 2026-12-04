@@ -321,12 +321,12 @@ function create_dealiasing_mask_gpu(shape::Tuple, cutoff::Float64=2.0/3.0; eltyp
     if nd == 2
         nx, ny = shape
         arch = Tarang.architecture(mask)
-        launch!(arch, dealiasing_2d_kernel!, mask, kmaxs[1], kmaxs[2], nx, ny;
+        Tarang._enqueue_kernel!(arch, dealiasing_2d_kernel!, mask, kmaxs[1], kmaxs[2], nx, ny;
                 ndrange=nx*ny)
     elseif nd == 3
         nx, ny, nz = shape
         arch = Tarang.architecture(mask)
-        launch!(arch, dealiasing_3d_kernel!, mask, kmaxs[1], kmaxs[2], kmaxs[3],
+        Tarang._enqueue_kernel!(arch, dealiasing_3d_kernel!, mask, kmaxs[1], kmaxs[2], kmaxs[3],
                 nx, ny, nz; ndrange=nx*ny*nz)
     else
         # 1D: two-sided band |k| ≤ kmax → zero indices kmax+2 : n-kmax
@@ -359,7 +359,7 @@ function apply_dealiasing_gpu!(data::CuArray{T, 2}, cutoff::Float64=2.0/3.0) whe
     kmax_x = _dealias_kmax(nx, cutoff)
     kmax_y = _dealias_kmax(ny, cutoff)
     arch = Tarang.architecture(data)
-    launch!(arch, dealiasing_2d_kernel!, data, kmax_x, kmax_y, nx, ny;
+    Tarang._enqueue_kernel!(arch, dealiasing_2d_kernel!, data, kmax_x, kmax_y, nx, ny;
             ndrange=nx*ny)
     return data
 end
@@ -370,7 +370,7 @@ function apply_dealiasing_gpu!(data::CuArray{T, 3}, cutoff::Float64=2.0/3.0) whe
     kmax_y = _dealias_kmax(ny, cutoff)
     kmax_z = _dealias_kmax(nz, cutoff)
     arch = Tarang.architecture(data)
-    launch!(arch, dealiasing_3d_kernel!, data, kmax_x, kmax_y, kmax_z,
+    Tarang._enqueue_kernel!(arch, dealiasing_3d_kernel!, data, kmax_x, kmax_y, kmax_z,
             nx, ny, nz; ndrange=nx*ny*nz)
     return data
 end
@@ -396,7 +396,7 @@ end
 GPU-accelerated pointwise multiplication using CUDA kernels.
 """
 function Tarang.gpu_multiply_fields!(result::CuArray, a::CuArray, b::CuArray)
-    launch!(architecture(result), mul_kernel!, result, a, b; ndrange=length(result))
+    Tarang._enqueue_kernel!(architecture(result), mul_kernel!, result, a, b; ndrange=length(result))
     return result
 end
 
@@ -682,13 +682,13 @@ function Tarang._pad_spectral!(padded::CuArray{Complex{T}}, spec_data::CuArray{C
     if ndim == 2
         N1, N2 = original_shape
         M1, M2 = padded_shape
-        launch!(arch, pad_spectral_2d_kernel!, padded, spec_data, N1, N2, M1, M2,
+        Tarang._enqueue_kernel!(arch, pad_spectral_2d_kernel!, padded, spec_data, N1, N2, M1, M2,
                 1 in fourier_dims, 2 in fourier_dims;
                 ndrange=(N1, N2))
     elseif ndim == 3
         N1, N2, N3 = original_shape
         M1, M2, M3 = padded_shape
-        launch!(arch, pad_spectral_3d_kernel!, padded, spec_data, N1, N2, N3, M1, M2, M3,
+        Tarang._enqueue_kernel!(arch, pad_spectral_3d_kernel!, padded, spec_data, N1, N2, N3, M1, M2, M3,
                 1 in fourier_dims, 2 in fourier_dims, 3 in fourier_dims;
                 ndrange=(N1, N2, N3))
     else
@@ -730,13 +730,13 @@ function Tarang._truncate_spectral!(result::CuArray{Complex{T}}, padded_spec::Cu
     if ndim == 2
         N1, N2 = original_shape
         M1, M2 = padded_shape
-        launch!(arch, truncate_spectral_2d_kernel!, result, padded_spec, N1, N2, M1, M2,
+        Tarang._enqueue_kernel!(arch, truncate_spectral_2d_kernel!, result, padded_spec, N1, N2, M1, M2,
                 1 in fourier_dims, 2 in fourier_dims;
                 ndrange=(N1, N2))
     elseif ndim == 3
         N1, N2, N3 = original_shape
         M1, M2, M3 = padded_shape
-        launch!(arch, truncate_spectral_3d_kernel!, result, padded_spec, N1, N2, N3, M1, M2, M3,
+        Tarang._enqueue_kernel!(arch, truncate_spectral_3d_kernel!, result, padded_spec, N1, N2, N3, M1, M2, M3,
                 1 in fourier_dims, 2 in fourier_dims, 3 in fourier_dims;
                 ndrange=(N1, N2, N3))
     else

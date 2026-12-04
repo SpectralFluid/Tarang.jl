@@ -322,9 +322,8 @@ Exported builders: `grad`/`Gradient`, `divergence`/`Divergence`, `curl`/`Curl`,
 `lap`/`Laplacian` (and the Unicode `∇`, `Δ`), plus `Differentiate(field, coord, order)`
 for a single-axis derivative.
 
-Field names and scalar derivatives such as `"∂x(T)"` also work as string tasks.
-Pass products as operator objects, as shown above. Unresolved string expressions
-can produce a zero-filled variable.
+Field names, scalar derivatives such as `"∂x(T)"`, and arithmetic expressions
+such as `"T*T"` also work as string tasks.
 
 ### Reduction tasks
 
@@ -395,6 +394,8 @@ array dimensions.
 `power_spectrum` computes the radially-binned power spectrum of a scalar field. It puts the field in
 coefficient layout, then bins |f̂(k)|² by wavenumber magnitude, returning a NamedTuple with `k` (bin
 centres, physical wavenumber), `power`, `bin_counts` and `bin_edges`.
+Each bin counts physical Fourier modes, including the conjugate partners represented
+by a real FFT. Real and complex Fourier storage give the same shell average for the same field.
 
 **Every axis of the field must be a Fourier basis.** On a mixed Fourier×Chebyshev field it throws
 `Unsupported field dimensions: 2 with 1 Fourier bases`.

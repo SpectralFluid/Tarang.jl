@@ -50,6 +50,7 @@ function distributed_fft_staged_optimized!(data, dim::Int, dfft::DistributedGPUF
         "CPU-staged distributed FFT is disabled for GPU data; use CUDA-aware MPI.")
     config = dfft.config
     arch = architecture(data)
+    ndims(data) == 1 && config.size > 1 && return _distributed_vector_fft!(complex.(data), dfft, direction)
 
     T = eltype(data)
     dims = size(data)

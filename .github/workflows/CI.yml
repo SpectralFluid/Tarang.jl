@@ -253,7 +253,7 @@ jobs:
         uses: julia-actions/julia-buildpkg@v1
 
       - name: Run optional CPU feature tests
-        run: julia --project --code-coverage=user test/runtests.jl
+        run: julia --project -e 'using Pkg; Pkg.test(coverage=true)'
         env:
           TARANG_ONLY_OPTIONAL_TESTS: "true"
           JULIA_NUM_THREADS: 2

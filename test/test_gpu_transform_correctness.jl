@@ -10,10 +10,8 @@ It also exercises the single-GPU efficiency fixes added 2026-06-04/05:
   - reusable scratch + ping-pong in the complex / multi-dim branches
 A correct GPU-vs-CPU match here is the regression guard for those.
 
-CUDA-guarded: skips (no failure) when CUDA is unavailable, so it is harmless in
-the default CPU suite. Runs for real on a CUDA host (GPU_TEST_FILES, the JuliaGPU
-Buildkite pipeline). NOTE: authored on a GPU-less machine — parse/skip-verified
-only; the GPU assertions themselves are first exercised on a GPU node.
+The driverless CI job loads CUDA.jl and checks the extension. Numerical
+comparisons run on the CUDA hardware job.
 
 Oracle: build the SAME grid data on a CPU field and a GPU field; assert
   (1) forward:  Array(coeff_gpu) ≈ coeff_cpu
@@ -27,22 +25,15 @@ using LinearAlgebra
 using Random
 include("gpu_float32_cases.jl")
 include("gpu_boundary_cases.jl")
-try
-    using CUDA
-catch
+using CUDA
+
+@testset "CUDA extension loads completely" begin
+    cuda_ext = Base.get_extension(Tarang, :TarangCUDAExt)
+    @test cuda_ext !== nothing
+    @test isdefined(cuda_ext, :GPU_UNPACK_3D_OP)
 end
 
-const _HAS_CUDA = (@isdefined CUDA) && CUDA.functional()
-
-if @isdefined CUDA
-    @testset "CUDA extension loads completely" begin
-        cuda_ext = Base.get_extension(Tarang, :TarangCUDAExt)
-        @test cuda_ext !== nothing
-        @test isdefined(cuda_ext, :GPU_UNPACK_3D_OP)
-    end
-end
-
-if !_HAS_CUDA
+if !CUDA.functional()
     @testset "GPU transform correctness (skipped: no functional CUDA)" begin
         @test_skip "CUDA not functional on this host"
     end

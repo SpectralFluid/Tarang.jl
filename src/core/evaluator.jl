@@ -129,7 +129,7 @@ function add_file_handler(evaluator::Evaluator, filename::String; kwargs...)
 end
 
 """Add field or operator to file handler"""
-function add_task!(handler::FileHandler, field::Union{ScalarField, VectorField, TensorField, Operator}; name::String="")
+function add_task!(handler::FileHandler, field::Union{ScalarField, VectorField, TensorField, Operator, Number}; name::String="")
     if isempty(name)
         if hasfield(typeof(field), :name)
             name = field.name
@@ -268,7 +268,7 @@ end
     GPU-aware: All results are returned on CPU for file I/O compatibility.
     """
 function evaluate_task(task::ScalarField, solver::InitialValueSolver)
-    return gather_array(task.dist, grid_data!(task))
+    return _component_grid_array(task)
 end
 
 function evaluate_task(task::VectorField, solver::InitialValueSolver)
@@ -285,6 +285,8 @@ function evaluate_task(task::Operator, solver::InitialValueSolver)
     return evaluate_task(operator_result, solver)
 end
 
+evaluate_task(task::Number, ::InitialValueSolver) = task
+
 function evaluate_task(task::AbstractArray, solver::InitialValueSolver)
     return on_architecture(CPU(), task)
 end
@@ -294,7 +296,14 @@ function evaluate_task(task, solver::InitialValueSolver)
 end
 
 function _component_grid_array(component::ScalarField)
-    return gather_array(component.dist, grid_data!(component))
+    data = grid_data!(component)
+    dist = component.dist
+    if dist.size == 1 || data isa PencilArrays.PencilArray || component.domain === nothing
+        return gather_array(dist, data)
+    end
+    shape = get_scaled_shape(component)
+    ranges = ntuple(d -> local_indices(dist, d, shape[d]), length(shape))
+    return _allgather_spatial_slabs(get_cpu_data(data), shape, ranges, dist)
 end
 
 function _stack_component_arrays(component_arrays::Vector{<:AbstractArray})
@@ -325,7 +334,7 @@ function _stack_tensor_components(components::AbstractMatrix{<:ScalarField})
     index_tail = ntuple(_ -> Colon(), ndims(first_array))
 
     for i in 1:n1, j in 1:n2
-        arr = _component_grid_array(components[i, j])
+        arr = (i == 1 && j == 1) ? first_array : _component_grid_array(components[i, j])
         if size(arr) != comp_shape
             throw(ArgumentError("TensorField component shapes must match; got $(size(arr)) and $comp_shape"))
         end
@@ -359,8 +368,13 @@ function write_netcdf_simple_output(filename::String, data::Dict{String, Any}, s
 
         # Write datasets
         for (name, dataset) in data
-            if isa(dataset, AbstractArray)
-                _nc_put(filename, name, dataset)
+            if dataset isa Complex || dataset isa AbstractArray{<:Complex}
+                parts = dataset isa Number ? [real(dataset), imag(dataset)] :
+                        stack((real(dataset), imag(dataset)); dims=1)
+                _nc_put(filename, name, parts)
+                ncputatt(filename, name, Dict("complex_split" => 1))
+            else
+                _nc_put(filename, name, dataset isa Number ? [dataset] : dataset)
             end
         end
     end
@@ -782,7 +796,7 @@ function add_task!(handler::DictionaryHandler, field, name::String)
     handler.datasets[name] = field
 end
 
-function add_task!(handler::DictionaryHandler, field::Union{ScalarField, VectorField, TensorField, Operator}; name::String="")
+function add_task!(handler::DictionaryHandler, field::Union{ScalarField, VectorField, TensorField, Operator, Number}; name::String="")
     if isempty(name)
         if hasfield(typeof(field), :name)
             name = field.name
@@ -1232,7 +1246,7 @@ function add_file_handler(evaluator::UnifiedEvaluator, filename::String, format:
 
     # NetCDFFileHandler requires dist and vars arguments
     dist = get_solver_dist(evaluator.solver)
-    vars = hasfield(typeof(evaluator.solver), :namespace) ? evaluator.solver.namespace : Dict{String, Any}()
+    vars = copy(_solver_output_namespace(evaluator.solver))
     handler = NetCDFFileHandler(filename, dist, vars; kwargs...)
     push!(evaluator.netcdf_handlers, handler)
     @info "Added NetCDF file handler: $filename"
@@ -1265,24 +1279,9 @@ end
 """Evaluate NetCDF and dictionary handlers."""
 function evaluate_unified_handlers!(evaluator::UnifiedEvaluator, wall_time::Float64, sim_time::Float64, iteration::Int)
 
-    # Evaluate NetCDF handlers
+    # The handler applies its schedule and synchronizes wall-clock writes across ranks.
     for handler in evaluator.netcdf_handlers
-        # Broadcast write decision from rank 0 to prevent MPI deadlock
-        # (write_netcdf_data! may invoke collective MPI operations)
-        do_write = should_write(handler, wall_time, sim_time, iteration)
-        # Only the wall_dt cadence is rank-divergent; gate the deadlock-guard Bcast
-        # (and add the missing size>1 guard) on it (C1 efficiency fix).
-        if handler.wall_dt !== nothing && MPI.Initialized()
-            dist = get_solver_dist(evaluator.solver)
-            if dist.size > 1
-                do_write_arr = Ref(do_write)
-                MPI.Bcast!(do_write_arr, dist.comm; root=0)
-                do_write = do_write_arr[]
-            end
-        end
-        if do_write
-            write_netcdf_data!(handler, sim_time, iteration)
-        end
+        process!(handler, evaluator.solver; wall_time, sim_time, iteration)
     end
 
     # Evaluate dictionary handlers (in-memory). process! broadcasts its own
@@ -1309,7 +1308,7 @@ function add_netcdf_handler(evaluator::UnifiedEvaluator, filename::String;
 
     # NetCDFFileHandler requires dist and vars arguments
     dist = get_solver_dist(evaluator.solver)
-    vars = hasfield(typeof(evaluator.solver), :namespace) ? evaluator.solver.namespace : Dict{String, Any}()
+    vars = copy(_solver_output_namespace(evaluator.solver))
 
     handler = NetCDFFileHandler(filename, dist, vars;
                                precision=precision,
@@ -1356,12 +1355,12 @@ end
 function get_task_data_array(task_data::Any)
 
     if isa(task_data, ScalarField)
-        # Get grid-space data (gather_array handles GPU→CPU conversion)
-        return gather_array(task_data.dist, grid_data!(task_data))
+        return _component_grid_array(task_data)
     elseif isa(task_data, VectorField)
-        # _component_grid_array uses gather_array which handles GPU→CPU
         component_arrays = [_component_grid_array(comp) for comp in task_data.components]
         return _stack_component_arrays(component_arrays)
+    elseif isa(task_data, TensorField)
+        return _stack_tensor_components(task_data.components)
     elseif isa(task_data, AbstractArray)
         # Direct array data - ensure it's on CPU for file I/O
         # GPU arrays are converted to CPU; CPU arrays pass through unchanged

@@ -51,6 +51,14 @@ _execution_queue() = Metal.global_queue(Metal.device())
 _current_device_id() = (_device_token(Metal.device()), _execution_queue())
 _dct_cache_device_id(arch::MetalGPU) = (_device_token(arch.device), Metal.global_queue(arch.device))
 Tarang._gpu_workspace_queue(arch::MetalGPU) = Metal.global_queue(arch.device)
+
+function Tarang._record_kernel_completion(arch::MetalGPU)
+    # Committing a marker flushes earlier batched kernels on the producer queue.
+    # Waiting on this buffer also works from another task with a different queue.
+    marker = Metal.MTL.MTLCommandBuffer(Metal.global_queue(arch.device))
+    Metal.MTL.commit!(marker)
+    return Tarang._KernelCompletion(Metal.wait_cmdbuf!, marker)
+end
 _transform_cache(cache::Dict) = Tarang._gpu_workspace_cache(cache)
 
 # Host transfers from private Metal memory otherwise allocate a shared buffer

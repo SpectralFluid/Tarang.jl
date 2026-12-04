@@ -22,8 +22,8 @@ using Tarang
 
         dt = Tarang.compute_timestep(cfl)
 
-        spacing = Tarang.grid_spacing(u.domain)[1]
-        expected_dt = safety * spacing / abs(velocity_mag)
+        @test isempty(cfl.diffusivities)
+        expected_dt = safety * (L / N) / abs(velocity_mag)
 
         @test isapprox(dt, expected_dt; rtol=1e-6)
     end

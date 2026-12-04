@@ -177,6 +177,12 @@ function _build_transpose_workspace(field::ScalarField, gshape, topology; check_
     # A Distributor may own fields with a dtype different from its default dtype.
     T = field.dtype <: Complex ? field.dtype : Complex{field.dtype}
 
+    # Settle transport capability across the parent communicator. A check on
+    # only a row or column could leave the other subgroups in a later transpose.
+    if dist.size > 1 && is_gpu(arch)
+        _require_device_aware_mpi(arch, dist.comm)
+    end
+
     # Create 2D topology
     topo = if topology !== nothing
         Rx, Ry = topology

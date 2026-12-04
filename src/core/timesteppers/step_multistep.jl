@@ -25,11 +25,11 @@ function _global_multistep_zero_rhs!(state::TimestepperState, n::Int)
     return rhs
 end
 
-function _global_multistep_solve!(state::TimestepperState, cache_key,
+function _global_multistep_solve!(state::TimestepperState,
                                   M_matrix::AbstractMatrix, L_matrix::AbstractMatrix,
                                   a0, b0, rhs::Vector{ComplexF64})
-    if !haskey(state.timestepper_data, :lhs_cache) ||
-       get(state.timestepper_data, :lhs_cache_key, nothing) != cache_key
+    cache_key = (a0, b0, M_matrix, L_matrix)
+    if get(state.timestepper_data, :lhs_cache_key, nothing) !== cache_key
         LHS = a0 * M_matrix + b0 * L_matrix
         state.timestepper_data[:lhs_cache] = _factorize_timestep_matrix(LHS)
         state.timestepper_data[:lhs_cache_key] = cache_key
@@ -152,8 +152,7 @@ function _global_multistep_core!(state::TimestepperState, solver::InitialValueSo
     _apply_global_algebraic_rhs!(rhs, state, solver.problem, zero_rows, b[1])
 
     # Step 5: solve (a[0] M + b[0] L) X = RHS
-    cache_key = (a[1], b[1])
-    X_new = _global_multistep_solve!(state, cache_key, M_matrix, L_matrix, a[1], b[1], rhs)
+    X_new = _global_multistep_solve!(state, M_matrix, L_matrix, a[1], b[1], rhs)
 
     # Step 6: commit the new state and its accepted histories
     _push_vector_state!(state.history, X_new, current_state, state_cap)

@@ -426,6 +426,16 @@ function add_task!(handler::NetCDFFileHandler, task; layout="g", name=nothing, s
     
     # Create operator following Tarang patterns
     operator = create_operator(task, handler.vars, handler.dist)
+    if operator isa LockedField
+        normalize_layout_symbol(layout) == operator.layout ||
+            throw(ArgumentError("Output layout must match the field's locked layout $(operator.layout)"))
+        if operator.scales !== nothing
+            scales === nothing || remedy_scales(handler.dist, scales) == operator.scales ||
+                throw(ArgumentError("Output scales must match the field's locked scales $(operator.scales)"))
+            scales = operator.scales
+        end
+        operator = operator.field
+    end
     
     # Check and remedy scales following Tarang logic
     if is_locked_field(operator)
@@ -466,6 +476,9 @@ function add_task!(handler::NetCDFFileHandler, task; layout="g", name=nothing, s
     task_dict["local_size"] = prod(local_shape)
     # Create tuple of ranges for local slices (convert 0-indexed start to 1-indexed Julia ranges)
     task_dict["local_slices"] = Tuple(i:j for (i,j) in zip(local_start .+ 1, local_start .+ local_shape))
+    if handler.mode == "append" && name in handler._created_vars
+        task_dict["resumed_set"] = handler.set_num
+    end
     
     push!(handler.tasks, task_dict)
     return handler
@@ -475,327 +488,68 @@ end
 Create operator from different input types following Tarang patterns
 """
 function create_operator(task, vars::Dict, dist)
-    if isa(task, AbstractString)
-        # Parse string expression like "u*v" or "d(u,x)" using vars namespace
-        return parse_field_expression(task, vars, dist)
-    elseif isa(task, ScalarField) || isa(task, VectorField) || isa(task, TensorField)
-        # Existing field/operator
-        return task
-    elseif isa(task, Dict)
-        return task
-    else
-        # Assume it's already an operator
-        return task
-    end
+    return task isa AbstractString ? parse_field_expression(task, vars, dist) : task
 end
 
-"""
-    parse_field_expression(expr_str::String, vars::Dict, dist) -> Union{Operator, ScalarField, Dict}
-
-Parse a field expression string into an operator tree or field.
-
-Supports expressions like:
-- Variable references: "u", "velocity"
-- Arithmetic: "u + v", "2*u", "u - v"
-- Derivatives: "∂x(u)", "d(u,x)", "Δ(u)"
-- Products: "u*v", "dot(u, v)"
-
-# Arguments
-- `expr_str`: Expression string to parse
-- `vars`: Dictionary mapping variable names to fields/values
-- `dist`: Distributor for creating new fields if needed
-
-# Returns
-- Parsed operator, field, or Dict representation
-
-# Examples
-```julia
-vars = Dict("u" => u_field, "v" => v_field, "nu" => 0.01)
-op = parse_field_expression("nu * lap(u)", vars, dist)
-```
-"""
-function parse_field_expression(expr_str::String, vars::Dict, dist)
-    expr_str = strip(expr_str)
-
-    if isempty(expr_str)
-        @warn "Empty expression string"
-        return Dict("type" => "zero", "value" => 0.0)
+"""Resolve a named field or build a lazy operator tree for a NetCDF output expression."""
+function parse_field_expression(expression::AbstractString, vars::Dict, dist)
+    source = strip(expression)
+    isempty(source) && throw(ArgumentError("An output expression cannot be empty"))
+    namespace = Dict{String, Any}(string(k) => v for (k, v) in vars)
+    # Field names may contain characters that are not identifiers.
+    if haskey(namespace, source)
+        value = namespace[source]
+        value isa Union{Operand,Number,AbstractArray} ||
+            throw(ArgumentError("Output variable $(repr(source)) has unsupported type $(typeof(value))"))
+        return value
     end
-
-    # Convert vars Dict to String keys for namespace compatibility
-    namespace = Dict{String, Any}()
-    for (k, v) in vars
-        namespace[string(k)] = v
-    end
-
-    # Handle simple variable lookup first
-    if haskey(namespace, expr_str)
-        value = namespace[expr_str]
-        if isa(value, ScalarField) || isa(value, VectorField) || isa(value, TensorField)
-            return value
-        elseif isa(value, Number)
-            return ConstantOperator(Float64(value))
-        end
-    end
-
-    # Handle numeric literals
-    # `tryparse` returns nothing instead of throwing, so a non-numeric string falls
-    # through to the parsing below with no handler that could swallow a real fault.
-    let num_val = tryparse(Float64, expr_str)
-        num_val === nothing || return ConstantOperator(num_val)
-    end
-
-    # Handle zero
-    if expr_str == "0" || lowercase(expr_str) == "zero"
-        return ZeroOperator()
-    end
-
-    # Try to parse using the expression parser from problems.jl
-    try
-        # Use Meta.parse for proper Julia expression parsing
-        parsed_ast = Meta.parse(expr_str)
-
-        # Evaluate the parsed AST with the namespace
-        result = evaluate_field_ast(parsed_ast, namespace, dist)
-
-        if result !== nothing
-            return result
-        end
-    catch e
-        @debug "Expression parsing failed: $e, trying alternative methods"
-    end
-
-    # Fallback: try pattern-based parsing for common expressions
-    result = parse_field_expression_patterns(expr_str, namespace, dist)
-    if result !== nothing
-        return result
-    end
-
-    # Last resort: return a deferred evaluation Dict
-    @debug "Returning deferred expression for: $expr_str"
-    return Dict(
-        "type" => "deferred_expression",
-        "expr" => expr_str,
-        "namespace" => namespace
-    )
+    lowercase(source) == "zero" && return 0.0
+    ast = Meta.parse(source; raise=false)
+    result = evaluate_field_ast(ast, namespace, dist)
+    result === nothing && throw(ArgumentError("Unresolved output expression $(repr(expression))"))
+    return result
 end
 
-"""
-    evaluate_field_ast(ast, namespace::Dict{String,Any}, dist) -> Union{Operator, ScalarField, Nothing}
+function evaluate_field_ast(ast, namespace::Dict, dist)
+    ast isa Number && return ast
+    ast isa Symbol && return get(namespace, string(ast), nothing)
+    Meta.isexpr(ast, :call) || return nothing
+    func, args = first(ast.args), ast.args[2:end]
 
-Evaluate a parsed Julia AST in the context of field operations.
-"""
-function evaluate_field_ast(ast, namespace::Dict{String,Any}, dist)
-    # Handle symbols (variable references)
-    if isa(ast, Symbol)
-        name = string(ast)
-        if haskey(namespace, name)
-            value = namespace[name]
-            if isa(value, Number)
-                return ConstantOperator(Float64(value))
-            end
-            return value
+    # Coordinate names in derivatives refer to the field's basis and need not
+    # be registered as output variables.
+    if func === :d && length(args) in (2, 3)
+        coord = args[2] isa QuoteNode ? args[2].value : args[2]
+        coord isa Union{Symbol,AbstractString} || return nothing
+        order = length(args) == 3 ? evaluate_field_ast(args[3], namespace, dist) : 1
+        order isa Integer || return nothing
+        field = evaluate_field_ast(args[1], namespace, dist)
+        return create_differentiate_operator(field, string(coord), Int(order), namespace)
+    elseif func isa Symbol && startswith(string(func), "∂") && length(args) == 1
+        field = evaluate_field_ast(only(args), namespace, dist)
+        return create_differentiate_operator(field, chopprefix(string(func), "∂"), 1, namespace)
+    end
+
+    operands = [evaluate_field_ast(arg, namespace, dist) for arg in args]
+    any(isnothing, operands) && return nothing
+    if length(operands) == 1
+        operand = only(operands)
+        func === :- && return NegateOperator(operand)
+        func in (:lap, :laplacian, :Δ) && return lap(operand)
+        func in (:grad, :gradient) && return grad(operand, dist.coordsys)
+        func in (:div, :divergence) && return divergence(operand)
+        func === :curl && return curl(operand, dist.coordsys)
+    elseif length(operands) >= 2
+        func === :+ && return foldl(AddOperator, operands)
+        func === :* && return foldl(MultiplyOperator, operands)
+        if length(operands) == 2
+            left, right = operands
+            func === :- && return SubtractOperator(left, right)
+            func === :/ && return DivideOperator(left, right)
+            func in (:dot, :⋅) && return DotProduct(left, right)
         end
-        return nothing
     end
-
-    # Handle numeric literals
-    if isa(ast, Number)
-        return ConstantOperator(Float64(ast))
-    end
-
-    # Handle expressions
-    if isa(ast, Expr)
-        if ast.head == :call
-            return evaluate_field_call(ast, namespace, dist)
-        elseif ast.head == :block
-            # Handle begin...end blocks - evaluate last expression
-            for arg in ast.args
-                if !isa(arg, LineNumberNode)
-                    result = evaluate_field_ast(arg, namespace, dist)
-                    if result !== nothing
-                        return result
-                    end
-                end
-            end
-        end
-    end
-
     return nothing
-end
-
-"""
-    evaluate_field_call(ast::Expr, namespace::Dict{String,Any}, dist) -> Union{Operator, Nothing}
-
-Evaluate a function call expression for field operations.
-"""
-function evaluate_field_call(ast::Expr, namespace::Dict{String,Any}, dist)
-    func = ast.args[1]
-    args = ast.args[2:end]
-
-    func_name = isa(func, Symbol) ? string(func) : string(func)
-
-    # Special handling for derivative function - coordinate argument should not be evaluated
-    # as a field lookup since coordinates like x, y, z are typically not in the namespace
-    if func_name == "d" && length(args) >= 2
-        # First argument is the field to differentiate - evaluate it
-        operand = evaluate_field_ast(args[1], namespace, dist)
-        if operand === nothing
-            return nothing
-        end
-
-        # Second argument is the coordinate - keep as symbol/string, don't evaluate as field
-        coord_arg = args[2]
-        coord_name = if isa(coord_arg, Symbol)
-            string(coord_arg)
-        elseif isa(coord_arg, String)
-            coord_arg
-        elseif isa(coord_arg, QuoteNode) && isa(coord_arg.value, Symbol)
-            string(coord_arg.value)
-        else
-            # Try to evaluate in case it's a namespace lookup
-            coord_eval = evaluate_field_ast(coord_arg, namespace, dist)
-            if coord_eval !== nothing && isa(coord_eval, String)
-                coord_eval
-            else
-                "x"  # Default fallback
-            end
-        end
-
-        # Third argument (optional) is the order
-        order = 1
-        if length(args) >= 3
-            order_arg = evaluate_field_ast(args[3], namespace, dist)
-            if order_arg !== nothing && isa(order_arg, ConstantOperator)
-                order = Int(order_arg.value)
-            elseif isa(args[3], Integer)
-                order = Int(args[3])
-            end
-        end
-
-        return create_differentiate_operator(operand, coord_name, order, namespace)
-    end
-
-    # Evaluate arguments recursively for other functions
-    eval_args = []
-    for arg in args
-        eval_arg = evaluate_field_ast(arg, namespace, dist)
-        if eval_arg === nothing
-            return nothing
-        end
-        push!(eval_args, eval_arg)
-    end
-
-    # Handle arithmetic operators
-    if func_name == "+" && length(eval_args) == 2
-        return create_add_operator(eval_args[1], eval_args[2])
-    elseif func_name == "-" && length(eval_args) == 2
-        return create_subtract_operator(eval_args[1], eval_args[2])
-    elseif func_name == "-" && length(eval_args) == 1
-        # Unary minus
-        return create_multiply_operator(ConstantOperator(-1.0), eval_args[1])
-    elseif func_name == "*" && length(eval_args) == 2
-        return create_multiply_operator(eval_args[1], eval_args[2])
-    elseif func_name == "/" && length(eval_args) == 2
-        if isa(eval_args[2], ConstantOperator)
-            return create_multiply_operator(eval_args[1], ConstantOperator(1.0 / eval_args[2].value))
-        end
-        return nothing
-
-    elseif func_name in ["lap", "laplacian"] && length(eval_args) == 1
-        return create_laplacian_operator(eval_args[1], namespace)
-
-    elseif func_name in ["grad", "gradient"] && length(eval_args) == 1
-        return create_gradient_operator(eval_args[1], namespace)
-
-    elseif func_name in ["div", "divergence"] && length(eval_args) == 1
-        return create_divergence_operator(eval_args[1], namespace)
-
-    elseif func_name == "curl" && length(eval_args) == 1
-        return create_curl_operator(eval_args[1], namespace)
-
-    elseif func_name == "dot" && length(eval_args) == 2
-        return create_dot_product(eval_args[1], eval_args[2])
-    end
-
-    return nothing
-end
-
-"""
-    parse_field_expression_patterns(expr_str::String, namespace::Dict, dist) -> Union{Operator, Nothing}
-
-Parse common field expression patterns using regex matching.
-Fallback for when AST parsing fails.
-"""
-function parse_field_expression_patterns(expr_str::AbstractString, namespace::Dict, dist)
-    # Pattern: ∂x(var), ∂y(var), ∂z(var) - Unicode only
-    m = match(r"^∂([xyz])\((\w+)\)$", expr_str)
-    if m !== nothing
-        coord_name = m.captures[1]
-        var_name = m.captures[2]
-        if haskey(namespace, var_name)
-            return create_differentiate_operator(namespace[var_name], coord_name, 1, namespace)
-        end
-    end
-
-    # Pattern: lap(var) or laplacian(var)
-    m = match(r"^(?:lap|laplacian)\((\w+)\)$", expr_str)
-    if m !== nothing
-        var_name = m.captures[1]
-        if haskey(namespace, var_name)
-            return create_laplacian_operator(namespace[var_name], namespace)
-        end
-    end
-
-    # Pattern: scalar * var
-    m = match(r"^([\d.]+)\s*\*\s*(\w+)$", expr_str)
-    if m !== nothing
-        scalar = parse(Float64, m.captures[1])
-        var_name = m.captures[2]
-        if haskey(namespace, var_name)
-            return create_multiply_operator(ConstantOperator(scalar), namespace[var_name])
-        end
-    end
-
-    # Pattern: var * scalar
-    m = match(r"^(\w+)\s*\*\s*([\d.]+)$", expr_str)
-    if m !== nothing
-        var_name = m.captures[1]
-        scalar = parse(Float64, m.captures[2])
-        if haskey(namespace, var_name)
-            return create_multiply_operator(namespace[var_name], ConstantOperator(scalar))
-        end
-    end
-
-    return nothing
-end
-
-# Helper functions for creating operators
-
-function create_add_operator(left, right)
-    if isa(left, Operator) && isa(right, Operator)
-        return AddOperator(left, right)
-    elseif isa(left, ScalarField) && isa(right, ScalarField)
-        # Return a deferred addition
-        return Dict("type" => "add", "left" => left, "right" => right)
-    end
-    return Dict("type" => "add", "left" => left, "right" => right)
-end
-
-function create_subtract_operator(left, right)
-    if isa(left, Operator) && isa(right, Operator)
-        return SubtractOperator(left, right)
-    end
-    return Dict("type" => "subtract", "left" => left, "right" => right)
-end
-
-function create_multiply_operator(left, right)
-    if isa(left, Operator) || isa(right, Operator)
-        left_op = isa(left, Operator) ? left : ConstantOperator(Float64(left))
-        right_val = isa(right, Number) ? Float64(right) : right
-        return MultiplyOperator(left_op, right_val)
-    end
-    return Dict("type" => "multiply", "left" => left, "right" => right)
 end
 
 function create_differentiate_operator(operand, coord_name::AbstractString, order::Int, namespace::Dict)
@@ -818,58 +572,7 @@ function create_differentiate_operator(operand, coord_name::AbstractString, orde
             "$(typeof(coord)), not a Coordinate"))
         return Differentiate(operand, coord, order)
     end
-    return Dict("type" => "differentiate", "operand" => operand, "coord" => coord_name, "order" => order)
-end
-
-function create_laplacian_operator(operand, namespace::Dict)
-    if isa(operand, ScalarField) || isa(operand, VectorField)
-        coordsys = get(namespace, "coordsys", nothing)
-        if coordsys !== nothing
-            return CartesianLaplacian(operand, coordsys)
-        end
-    end
-    return Dict("type" => "laplacian", "operand" => operand)
-end
-
-function create_gradient_operator(operand, namespace::Dict)
-    if isa(operand, ScalarField)
-        coordsys = get(namespace, "coordsys", nothing)
-        if coordsys !== nothing
-            return CartesianGradient(operand, coordsys)
-        end
-    end
-    return Dict("type" => "gradient", "operand" => operand)
-end
-
-function create_divergence_operator(operand, namespace::Dict)
-    if isa(operand, VectorField)
-        coordsys = get(namespace, "coordsys", nothing)
-        if coordsys !== nothing
-            return CartesianDivergence(operand, coordsys)
-        end
-    end
-    return Dict("type" => "divergence", "operand" => operand)
-end
-
-function create_curl_operator(operand, namespace::Dict)
-    if isa(operand, VectorField)
-        coordsys = get(namespace, "coordsys", nothing)
-        if coordsys !== nothing
-            return CartesianCurl(operand, coordsys)
-        end
-    end
-    return Dict("type" => "curl", "operand" => operand)
-end
-
-function create_dot_product(left, right)
-    return Dict("type" => "dot", "left" => left, "right" => right)
-end
-
-"""
-Create copy operator for existing fields
-"""
-function create_copy_operator(field)
-    return Dict("type" => "copy", "operand" => field)
+    throw(ArgumentError("A derivative output task requires a scalar field as its operand"))
 end
 
 """
@@ -1253,8 +956,9 @@ function get_operator_domain(operator)
         )
     elseif isa(operator, VectorField) || isa(operator, TensorField)
         return get_operator_domain(first(operator.components))
-    elseif isa(operator, Operator)
-        for child in _operator_domain_children(operator)
+    elseif isa(operator, Union{Operator, Future})
+        children = operator isa Future ? future_args(operator) : _operator_domain_children(operator)
+        for child in children
             domain_info = get_operator_domain(child)
             if get(domain_info, "dims", 0) > 0
                 return domain_info
@@ -1269,12 +973,12 @@ function _operator_domain_children(operator)
     for name in fieldnames(typeof(operator))
         value = getfield(operator, name)
         if isa(value, ScalarField) || isa(value, VectorField) ||
-           isa(value, TensorField) || isa(value, Operator)
+           isa(value, TensorField) || isa(value, Union{Operator,Future})
             push!(children, value)
         elseif isa(value, Tuple) || isa(value, AbstractVector)
             for item in value
                 if isa(item, ScalarField) || isa(item, VectorField) ||
-                   isa(item, TensorField) || isa(item, Operator)
+                   isa(item, TensorField) || isa(item, Union{Operator,Future})
                     push!(children, item)
                 end
             end
@@ -1938,23 +1642,28 @@ function fallback_coordinate_data(coord_length::Int)
     return coord_length == 1 ? [0.0] : collect(range(0.0, 1.0, length=coord_length))
 end
 
-function physical_coordinate_data(task::Dict, operator, data_shape::Tuple, data_dim_index::Int, is_complex_data::Bool)
+function _output_grid_axis(task, operator, data_dim_index, is_complex_data)
     layout_symbol = normalize_layout_symbol(get(task, "layout_symbol", get(task, "layout", :g)))
-    if layout_symbol != :g || get(task, "postprocess", nothing) !== nothing
-        return nothing
+    layout_symbol == :g || return nothing
+
+    index = data_dim_index - is_complex_data - length(get_operator_tensorsig(operator))
+    index > 0 || return nothing
+    if get(task, "postprocess", nothing) !== nothing
+        retained = get(task, "retained_axes", ())
+        index <= length(retained) || return nothing
+        index = retained[index]
     end
 
-    comp_dims = isa(operator, ScalarField) ? 0 : (isa(operator, VectorField) ? 1 : (isa(operator, TensorField) ? 2 : 0))
-    prefix_dims = (is_complex_data ? 1 : 0) + comp_dims
-    spatial_index = data_dim_index - prefix_dims
-    spatial_index <= 0 && return nothing
-
-    domain_info = get_operator_domain(operator)
-    domain = get(domain_info, "domain", nothing)
+    domain = get_operator_domain(operator)["domain"]
     domain === nothing && return nothing
-    spatial_index > length(domain.bases) && return nothing
+    index <= length(domain.bases) || return nothing
+    return (index, domain.bases[index])
+end
 
-    basis = domain.bases[spatial_index]
+function physical_coordinate_data(task::Dict, operator, data_shape::Tuple, data_dim_index::Int, is_complex_data::Bool)
+    axis = _output_grid_axis(task, operator, data_dim_index, is_complex_data)
+    axis === nothing && return nothing
+    spatial_index, basis = axis
     scales = task["scales"]
     scale = scales === nothing ? 1.0 : (scales isa Number ? scales : scales[spatial_index])
     native = _native_grid(basis, scale)
@@ -1962,6 +1671,7 @@ function physical_coordinate_data(task::Dict, operator, data_shape::Tuple, data_
                          basis.meta.COV !== nothing ? problem_coord(basis.meta.COV, native) :
                          _problem_coord_fallback(basis, native))
     coord_length = data_shape[data_dim_index]
+    length(full_coord) == coord_length && return full_coord
 
     local_start = get(task, "local_start", nothing)
     local_shape = get(task, "local_shape", nothing)
@@ -1973,7 +1683,7 @@ function physical_coordinate_data(task::Dict, operator, data_shape::Tuple, data_
         end
     end
 
-    return length(full_coord) == coord_length ? full_coord : nothing
+    return nothing
 end
 
 function coordinate_attributes(dim_name::String, task::Dict, operator, data_dim_index::Int, is_complex_data::Bool)
@@ -1981,48 +1691,22 @@ function coordinate_attributes(dim_name::String, task::Dict, operator, data_dim_
         return Dict("long_name" => "complex_component", "units" => "0=real, 1=imag")
     end
 
-    comp_dims = isa(operator, ScalarField) ? 0 : (isa(operator, VectorField) ? 1 : (isa(operator, TensorField) ? 2 : 0))
-    prefix_dims = (is_complex_data ? 1 : 0) + comp_dims
-    spatial_index = data_dim_index - prefix_dims
-
-    if spatial_index <= 0
-        return Dict("long_name" => dim_name)
-    end
-
-    axis = "XYZ"[min(spatial_index, 3):min(spatial_index, 3)]
-    attrs = Dict{String, Any}("long_name" => dim_name, "axis" => axis)
-
-    domain_info = get_operator_domain(operator)
-    domain = get(domain_info, "domain", nothing)
-    if domain !== nothing && spatial_index <= length(domain.bases)
-        basis = domain.bases[spatial_index]
-        coord_name = basis.meta.element_label
-        attrs["coordinate"] = coord_name
-        attrs["standard_name"] = coord_name
-        attrs["actual_grid"] = 1
-        attrs["bounds"] = collect(basis.meta.bounds)
-    end
-
-    return attrs
+    axis = _output_grid_axis(task, operator, data_dim_index, is_complex_data)
+    axis === nothing && return Dict("long_name" => dim_name)
+    index, basis = axis
+    name = basis.meta.element_label
+    label = uppercase(string(name))
+    return Dict{String, Any}("long_name" => dim_name, "coordinate" => name,
+        "standard_name" => name, "actual_grid" => 1, "bounds" => collect(basis.meta.bounds),
+        "axis" => (label in ("X", "Y", "Z") ? label : string("XYZ"[min(index, 3)])))
 end
 
 function physical_coordinate_name(task::Dict, operator, data_dim_index::Int, is_complex_data::Bool)
-    layout_symbol = normalize_layout_symbol(get(task, "layout_symbol", get(task, "layout", :g)))
-    if layout_symbol != :g || get(task, "postprocess", nothing) !== nothing
-        return nothing
-    end
-
-    comp_dims = isa(operator, ScalarField) ? 0 : (isa(operator, VectorField) ? 1 : (isa(operator, TensorField) ? 2 : 0))
-    prefix_dims = (is_complex_data ? 1 : 0) + comp_dims
-    spatial_index = data_dim_index - prefix_dims
-    spatial_index <= 0 && return nothing
-
-    domain_info = get_operator_domain(operator)
-    domain = get(domain_info, "domain", nothing)
-    domain === nothing && return nothing
-    spatial_index > length(domain.bases) && return nothing
-
-    return string(domain.bases[spatial_index].meta.element_label)
+    # A replicated profile and a local field slab can have different lengths
+    # on the same physical axis. Preserve task-specific dimensions for callbacks.
+    get(task, "postprocess", nothing) === nothing || return nothing
+    axis = _output_grid_axis(task, operator, data_dim_index, is_complex_data)
+    return axis === nothing ? nothing : string(last(axis).meta.element_label)
 end
 
 function output_dimension_name(task_name::String, task::Dict, operator, data_dim_index::Int, is_complex_data::Bool)
@@ -2040,7 +1724,6 @@ function _stage_task_data!(handler::NetCDFFileHandler, task::Dict,
     layout_symbol = normalize_layout_symbol(get(task, "layout_symbol", get(task, "layout", :g)))
     operator = materialize_output_operator(task["operator"], layout_symbol)
 
-    # Generate data from operator/field when possible; otherwise fallback to zeros
     # NOTE: Uses get_cpu_data() to handle GPU arrays - automatically transfers to CPU for file I/O
     data = nothing
     if isa(operator, ScalarField)
@@ -2070,13 +1753,15 @@ function _stage_task_data!(handler::NetCDFFileHandler, task::Dict,
             data_arr[indices...] = _stage_scalar_field!(stage_cache, comps[i, j], layout_symbol; scales=task["scales"])
         end
         data = data_arr
+    elseif operator isa Number
+        data = [operator]
+    elseif operator isa AbstractArray
+        data = _stage_cpu_array!(stage_cache, (:task, objectid(task)), operator)
+    elseif operator isa Dict && haskey(operator, "shape")
+        # Explicit shape descriptors supply the local workspace for a callback.
+        data = zeros(handler.precision, task["local_shape"]...)
     else
-        data_shape = task["local_shape"]
-        if handler.precision == Float32
-            data = zeros(Float32, data_shape...)
-        else
-            data = zeros(Float64, data_shape...)
-        end
+        throw(ArgumentError("Output task $(repr(task["name"])) produced unsupported type $(typeof(operator))"))
     end
     return operator, data
 end
@@ -2152,9 +1837,11 @@ function write_task_data!(handler::NetCDFFileHandler, filename::String, task::Di
         variable_exists = group_var_exists(filename, NETCDF_VARS_GROUP, task_name)
     end
 
-    if !variable_exists
-        # Variable doesn't exist, create it
-        # Dimensions: (time, [components], spatial dims...)
+    # Older files stored normalized placeholder grids for reduced axes. Check
+    # the existing task-specific coordinates once when appending to that set.
+    check_saved_grid = variable_exists && haskey(task, "retained_axes") &&
+                       get(task, "resumed_set", nothing) == handler.set_num
+    if !variable_exists || check_saved_grid
         data_shape = size(data)
         dim_names = ["sim_time"]
         for i in 1:length(data_shape)
@@ -2165,16 +1852,30 @@ function write_task_data!(handler::NetCDFFileHandler, filename::String, task::Di
         for (i, dim_name) in enumerate(dim_names[2:end])
             coord_exists = group_var_exists(filename, NETCDF_GRIDS_GROUP, dim_name)
             
-            if !coord_exists
-                coord_length = data_shape[i]
-                coord_data = physical_coordinate_data(task, operator, data_shape, i, is_complex_data)
-                coord_data = coord_data === nothing ? fallback_coordinate_data(coord_length) : coord_data
-                coord_atts = coordinate_attributes(dim_name, task, operator, i, is_complex_data)
-                group_nccreate(filename, NETCDF_GRIDS_GROUP, dim_name, dim_name, coord_length, atts=coord_atts)
-                group_ncwrite(coord_data, filename, NETCDF_GRIDS_GROUP, dim_name)
+            coord_exists && !check_saved_grid && continue
+            coord_length = data_shape[i]
+            coord_data = physical_coordinate_data(task, operator, data_shape, i, is_complex_data)
+            if coord_exists
+                coord_data === nothing && continue
+                # A legacy placeholder was labelled by position in the input
+                # field. Leave coordinates with different provenance alone.
+                old_index = i - is_complex_data - length(get_operator_tensorsig(operator))
+                old_basis = get_operator_domain(operator)["domain"].bases[old_index]
+                attrs = group_variable_metadata(filename, NETCDF_GRIDS_GROUP, dim_name).atts
+                get(attrs, "coordinate", nothing) == old_basis.meta.element_label || continue
+                get(attrs, "bounds", nothing) == collect(old_basis.meta.bounds) || continue
+                saved = group_ncread(filename, NETCDF_GRIDS_GROUP, dim_name)
+                saved == fallback_coordinate_data(coord_length) || continue
             end
+            coord_data === nothing && (coord_data = fallback_coordinate_data(coord_length))
+            coord_atts = coordinate_attributes(dim_name, task, operator, i, is_complex_data)
+            group_nccreate(filename, NETCDF_GRIDS_GROUP, dim_name, dim_name, coord_length, atts=coord_atts)
+            group_ncwrite(coord_data, filename, NETCDF_GRIDS_GROUP, dim_name)
         end
-        
+        check_saved_grid && delete!(task, "resumed_set")
+    end
+
+    if !variable_exists
         # Create main data variable using NetCDF.jl syntax
         # Build dimension arguments for nccreate: dim1, size1, dim2, size2, ...
         # Use Inf for unlimited time dimension, actual sizes for spatial dims
@@ -2228,7 +1929,11 @@ function write_task_data!(handler::NetCDFFileHandler, filename::String, task::Di
 end
 
 function materialize_output_operator(operator, layout_symbol::Symbol)
-    if isa(operator, Operator)
+    if operator isa ConstantOperator
+        return operator.value
+    elseif operator isa ZeroOperator
+        return 0.0
+    elseif isa(operator, Union{Operator, DotProduct, CrossProduct})
         return evaluate(operator, layout_symbol)
     elseif isa(operator, Future)
         return evaluate(operator; force=true)
@@ -2420,17 +2125,10 @@ function add_mean_task!(handler::NetCDFFileHandler, field; dims=nothing, name=no
         end
     end
 
-    # Create postprocess function for mean computation
     if dims === nothing
-        # Global mean (MPI-aware: combines across ranks)
-        postprocess = data -> [_global_mean_val(data, field)]
-    else
-        # Mean over specified dimensions (MPI-aware: reduce the replicated global array)
-        dim_indices = resolve_dimension_indices(field, dims)
-        postprocess = data -> dropdims(netcdf_mean(_global_grid_or_local(field, data), dims=dim_indices), dims=dim_indices)
+        return _add_global_reduction!(_global_mean_val, handler, field; name, layout, scales)
     end
-
-    return add_task!(handler, field; name=name, layout=layout, scales=scales, postprocess=postprocess)
+    return _add_spatial_reduction!(netcdf_mean, handler, field, dims; name, layout, scales)
 end
 
 """
@@ -2466,6 +2164,7 @@ function add_slice_task!(handler::NetCDFFileHandler, field; slices=Dict(), dim=n
     add_task!(handler, operator; name, layout, scales)
     task = last(handler.tasks)
     shape, ranges = task["global_shape"], task["local_slices"]
+    task["retained_axes"] = Tuple(i for i in eachindex(shape) if !haskey(selections, i))
     task["postprocess"] = data -> _slice_output_data(data, selections, shape, ranges, comm)
     return handler
 end
@@ -2494,25 +2193,7 @@ function add_profile_task!(handler::NetCDFFileHandler, field; dim=nothing, name=
         name = "$(field_name)_profile_$(dim)"
     end
 
-    # Create postprocess function for profile computation
-    keep_dim = resolve_dimension_index(field, dim)
-
-    # profile = mean over all dims except keep_dim. MPI-aware: reduce the replicated
-    # global array (the kept dim may itself be distributed, but the result is global
-    # + replicated so the postprocess write path is correct on every rank).
-    postprocess = function(data)
-        arr = _global_grid_or_local(field, data)
-        ndims_data = ndims(arr)
-        result = arr
-        for d in ndims_data:-1:1
-            if d != keep_dim
-                result = dropdims(netcdf_mean(result, dims=d), dims=d)
-            end
-        end
-        return result
-    end
-
-    return add_task!(handler, field; name=name, layout=layout, scales=scales, postprocess=postprocess)
+    return _add_spatial_reduction!(netcdf_mean, handler, field, dim; name, layout, scales, profile=true)
 end
 
 """
@@ -2530,13 +2211,9 @@ function add_variance_task!(handler::NetCDFFileHandler, field; dims=nothing, nam
     end
 
     if dims === nothing
-        postprocess = data -> [_global_var_val(data, field)]   # MPI-aware global variance
-    else
-        dim_indices = resolve_dimension_indices(field, dims)
-        postprocess = data -> dropdims(netcdf_var(_global_grid_or_local(field, data), dims=dim_indices), dims=dim_indices)
+        return _add_global_reduction!(_global_var_val, handler, field; name)
     end
-
-    return add_task!(handler, field; name=name, postprocess=postprocess)
+    return _add_spatial_reduction!(netcdf_var, handler, field, dims; name)
 end
 
 """
@@ -2554,13 +2231,9 @@ function add_rms_task!(handler::NetCDFFileHandler, field; dims=nothing, name=not
     end
 
     if dims === nothing
-        postprocess = data -> [_global_rms_val(data, field)]   # MPI-aware global RMS
-    else
-        dim_indices = resolve_dimension_indices(field, dims)
-        postprocess = data -> sqrt.(dropdims(netcdf_mean(_global_grid_or_local(field, data) .^ 2, dims=dim_indices), dims=dim_indices))
+        return _add_global_reduction!(_global_rms_val, handler, field; name)
     end
-
-    return add_task!(handler, field; name=name, postprocess=postprocess)
+    return _add_spatial_reduction!(netcdf_rms, handler, field, dims; name)
 end
 
 """
@@ -2571,11 +2244,11 @@ function add_extrema_task!(handler::NetCDFFileHandler, field; name=nothing)
 
     # Add min task
     min_name = name !== nothing ? "$(name)_min" : "$(field_name)_min"
-    add_task!(handler, field; name=min_name, postprocess=data -> [_global_extremum_val(data, field, MPI.MIN)])
+    _add_global_reduction!(_global_extremum_val, handler, field, MPI.MIN; name=min_name)
 
     # Add max task
     max_name = name !== nothing ? "$(name)_max" : "$(field_name)_max"
-    add_task!(handler, field; name=max_name, postprocess=data -> [_global_extremum_val(data, field, MPI.MAX)])
+    _add_global_reduction!(_global_extremum_val, handler, field, MPI.MAX; name=max_name)
 
     return handler
 end
@@ -2586,6 +2259,15 @@ end
 # otherwise every rank writes only its slab's statistic. These reduce locally and, when
 # the field is MPI-distributed, Allreduce across the field's communicator (serial →
 # identical to the old local computation).
+
+function _add_global_reduction!(reduce, handler, field, args...; kwargs...)
+    add_task!(handler, field; kwargs...)
+    task = last(handler.tasks)
+    operator = task["operator"]
+    geometry = something(get_operator_domain(operator)["domain"], operator)
+    task["postprocess"] = data -> [reduce(data, geometry, args...)]
+    return handler
+end
 
 # Communicator for a field's data distribution, or `nothing` when not MPI-distributed.
 function _reduction_comm(field)
@@ -2620,9 +2302,7 @@ function Base.:+(a::_VarianceMoments{T,R}, b::_VarianceMoments{T,R}) where {T,R}
                             a.squares + b.squares + abs2(delta) * (weight * a.count))
 end
 
-function _global_var_val(data, field)
-    ld = _local_reduction_data(data)
-    result_type = real(float(eltype(ld)))
+function _variance_moments(ld)
     T = promote_type(float(eltype(ld)), Float64)
     R = real(T)
     n = length(ld)
@@ -2631,10 +2311,19 @@ function _global_var_val(data, field)
     origin = isempty(ld) ? zero(T) : T(first(ld))
     shift = n == 0 ? zero(T) : sum(x -> T(x) - origin, ld) / n
     squares = sum(x -> abs2((T(x) - origin) - shift), ld; init=zero(R))
-    moments = _VarianceMoments(n, origin, shift, squares)
+    return _VarianceMoments(n, origin, shift, squares)
+end
+
+function _sample_variance(moments::_VarianceMoments{T,R}) where {T,R}
+    return moments.count == 0 ? R(NaN) : moments.squares / max(1, moments.count - 1)
+end
+
+function _global_var_val(data, field)
+    ld = _local_reduction_data(data)
+    moments = _variance_moments(ld)
     comm = _reduction_comm(field)
     comm === nothing || (moments = MPI.Allreduce(moments, _moment_sum_op(), comm))
-    return moments.count == 0 ? result_type(NaN) : result_type(moments.squares / max(1, moments.count - 1))
+    return real(float(eltype(ld)))(_sample_variance(moments))
 end
 
 function _global_rms_val(data, field)
@@ -2644,29 +2333,71 @@ function _global_rms_val(data, field)
 end
 
 function _global_extremum_val(data, field, op)   # op = MPI.MIN or MPI.MAX
-    v = (op === MPI.MIN) ? minimum(data) : maximum(data)
+    ld = _local_reduction_data(data)
     comm = _reduction_comm(field)
-    comm === nothing || (v = MPI.Allreduce(v, op, comm))
-    return v
+    if comm === nothing
+        return op === MPI.MIN ? minimum(ld) : maximum(ld)
+    end
+    # Empty slabs must still participate using the reduction's identity.
+    v = op === MPI.MIN ? minimum(ld; init=typemax(eltype(ld))) : maximum(ld; init=typemin(eltype(ld)))
+    return MPI.Allreduce(v, op, comm)
 end
 
-# PARTIAL reductions (mean/variance/rms over specific dims, and add_profile_task!) must
-# reduce the WHOLE field, but a task's `postprocess` receives only the field's LOCAL slab.
-# Reducing the local slab is wrong whenever the reduced axis is MPI-distributed. Postprocess
-# results bypass the per-rank-slab NetCDF write (build_layout_metadata returns nothing for
-# postprocess tasks) and every rank writes its result to the same location, so the result
-# must be GLOBAL + REPLICATED. This returns exactly that: under MPI it allgathers the field's
-# grid to a replicated global array (the same primitive integrate/average use); the partial
-# reduction below then runs on the full global data on every rank. Serial → the local array.
-function _global_grid_or_local(field, data)
-    if hasproperty(field, :dist) && field.dist !== nothing &&
-       MPI.Initialized() && hasproperty(field.dist, :size) && field.dist.size > 1
-        gd = get_grid_data(field)
-        if gd isa PencilArrays.PencilArray
-            return _allgather_global_grid(gd, field.dist.comm)
+# Every rank writes the same result. Only retained axes and leading component
+# dimensions appear in the collective buffer.
+function _distributed_spatial_reduction(reduce, data, shape, ranges, reduced, kept, dist)
+    partials = _collectively(dist, "prepare distributed output reduction") do
+        leading = ndims(data) - length(shape)
+        leading >= 0 && size(data)[leading+1:end] == length.(ranges) || throw(DimensionMismatch(
+            "Staged array shape $(size(data)) disagrees with its spatial slab $(length.(ranges))"))
+        result_shape = (size(data)[1:leading]..., (shape[i] for i in kept)...)
+        placement = (axes(data)[1:leading]..., (ranges[i] for i in kept)...)
+        if reduce === netcdf_var
+            kept_axes = (ntuple(identity, leading)..., (i + leading for i in kept)...)
+            T = promote_type(float(eltype(data)), Float64)
+            empty_bin = _VarianceMoments(0, zero(T), zero(T), zero(real(T)))
+            moments = fill(empty_bin, result_shape)
+            view(moments, placement...) .= _variance_moments.(eachslice(data; dims=kept_axes))
+            return moments
         end
+        dims = reduced .+ leading
+        f = reduce === netcdf_rms ? abs2 : identity
+        sums = dropdims(sum(f, data; dims); dims)
+        totals = zeros(eltype(sums), result_shape)
+        view(totals, placement...) .= sums
+        return totals
     end
-    return data
+    if reduce === netcdf_var
+        MPI.Allreduce!(partials, _moment_sum_op(), dist.comm)
+        return map(_sample_variance, partials)
+    end
+    MPI.Allreduce!(partials, MPI.SUM, dist.comm)
+    count = prod(i -> shape[i], reduced; init=1)
+    return reduce === netcdf_rms ? map(s -> sqrt(s / count), partials) : map(s -> s / count, partials)
+end
+
+function _add_spatial_reduction!(reduce, handler, field, dims; name, layout="g", scales=nothing, profile=false)
+    operator = create_operator(field, handler.vars, handler.dist)
+    info = get_operator_domain(operator isa LockedField ? operator.field : operator)
+    geometry = something(info["domain"], operator)
+    indices = resolve_dimension_indices(geometry, dims)
+    ndim = operator isa AbstractArray ? ndims(operator) : length(info["shape"])
+    all(i -> 1 <= i <= ndim, indices) || throw(ArgumentError("Invalid spatial reduction axes $indices"))
+    spatial_dims = profile ? Tuple(i for i in 1:ndim if i ∉ indices) : indices
+    kept = Tuple(i for i in 1:ndim if i ∉ spatial_dims)
+    add_task!(handler, operator; name, layout, scales)
+    task = last(handler.tasks)
+    task["retained_axes"] = kept
+    shape, ranges, dist = task["global_shape"], task["local_slices"], info["dist"]
+    task["postprocess"] = function(data)
+        if dist !== nothing && dist.size > 1
+            return _distributed_spatial_reduction(reduce, data, shape, ranges, spatial_dims, kept, dist)
+        end
+        profile && isempty(spatial_dims) && return data
+        axes = spatial_dims .+ (ndims(data) - ndim)
+        return dropdims(reduce(data; dims=axes); dims=axes)
+    end
+    return handler
 end
 
 # ============================================================================
@@ -2929,10 +2660,12 @@ function netcdf_mean(x; dims=nothing)
         return sum(x) / length(x)
     else
         # Compute the number of elements being averaged over
-        dim_sizes = isa(dims, Integer) ? size(x, dims) : prod(size(x, d) for d in dims)
+        dim_sizes = isa(dims, Integer) ? size(x, dims) : prod((size(x, d) for d in dims); init=1)
         return sum(x, dims=dims) ./ dim_sizes
     end
 end
+
+netcdf_rms(x; dims) = sqrt.(sum(abs2, x; dims) ./ prod(d -> size(x, d), dims; init=1))
 
 # Simple variance implementation
 function netcdf_var(x; dims=nothing)
@@ -2942,8 +2675,8 @@ function netcdf_var(x; dims=nothing)
     else
         m = netcdf_mean(x, dims=dims)
         # Compute the number of elements being averaged over
-        n = isa(dims, Integer) ? size(x, dims) : prod(size(x, d) for d in dims)
-        return sum((x .- m) .^ 2, dims=dims) ./ max(1, n - 1)
+        n = isa(dims, Integer) ? size(x, dims) : prod((size(x, d) for d in dims); init=1)
+        return sum(abs2, x .- m; dims) ./ max(1, n - 1)
     end
 end
 

@@ -475,11 +475,11 @@ module Tarang   # absorbs cheb_deriv.jl's `Tarang._gpu_chebyshev_deriv!` method
     import Tarang as T0
     const architecture = T0.architecture
     const ScalarField = T0.ScalarField
+    const _enqueue_kernel! = T0._enqueue_kernel!
     const get_grid_data = T0.get_grid_data
     const set_grid_data! = T0.set_grid_data!
     function _gpu_chebyshev_deriv! end
 end
-const launch! = RealTarang.launch!
 const CuArray = Array
 const CuMatrix = Matrix
 module CUDA

@@ -93,7 +93,7 @@ function interpolate_fourier(field::ScalarField, basis::FourierBasis, axis::Int,
         # remaining Fourier axes. Polynomial degree is unchanged by conjugation.
         spectrum = similar(data)
         reflect = map(b -> b isa FourierBasis, bases)
-        launch!(architecture(data), _real_slice_spectrum!, spectrum, data, reflect; ndrange=size(data))
+        _enqueue_kernel!(architecture(data), _real_slice_spectrum!, spectrum, data, reflect; ndrange=size(data))
         data = spectrum
     end
     layout === :c && return data

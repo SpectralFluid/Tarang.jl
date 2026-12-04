@@ -68,6 +68,7 @@ function step_mcnab2!(state::TimestepperState, solver::InitialValueSolver)
     # so `length(state.history) < 2` stayed true forever and every device step
     # silently ran as first-order CNAB1.
     _try_step_explicit_multistep_field!(state, solver, :cnab2) && return
+    _global_multistep_distributed_fallback!(state, solver, current_state, "MCNAB2") && return
 
     # Initialize history arrays if needed
     if !haskey(state.timestepper_data, :MX_history)
@@ -126,14 +127,7 @@ function step_mcnab2!(state::TimestepperState, solver::InitialValueSolver)
         _apply_global_algebraic_rhs!(rhs, state, solver.problem, zero_rows, b[1])
 
         # Build and solve LHS: (a[0]*M + b[0]*L) X = RHS
-        # Cache single LU factorization; recompute only when (a[1],b[1]) changes.
-        cache_key = (a[1], b[1])
-        if get(state.timestepper_data, :mcnab2_lhs_key, nothing) !== cache_key
-            state.timestepper_data[:mcnab2_lhs_factor] = _factorize_timestep_matrix(a[1] * M_matrix + b[1] * L_matrix)
-            state.timestepper_data[:mcnab2_lhs_key] = cache_key
-        end
-        X_new = _timestep_vector_buffer!(state, :mcnab2_X_new_vec, length(rhs))
-        _timestep_ldiv!(X_new, state.timestepper_data[:mcnab2_lhs_factor], rhs)
+        X_new = _global_multistep_solve!(state, M_matrix, L_matrix, a[1], b[1], rhs)
 
         # Update state
         _push_vector_state!(state.history, X_new, current_state, 4)
@@ -168,6 +162,7 @@ function step_cnlf2!(state::TimestepperState, solver::InitialValueSolver)
     end
 
     _try_step_explicit_multistep_field!(state, solver, :cnlf2) && return
+    _global_multistep_distributed_fallback!(state, solver, last(state.history), "CNLF2") && return
     _init_global_multistep_history!(state, :iteration)
     if isempty(state.timestepper_data[:F_history])
         step_cnab1!(state, solver)

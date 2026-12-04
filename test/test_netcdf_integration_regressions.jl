@@ -1,6 +1,7 @@
 using Test
 using MPI
 using NetCDF
+using Statistics: mean, var
 using Tarang
 
 MPI.Initialized() || MPI.Init()
@@ -63,6 +64,47 @@ end
 
 if get(ENV, "TARANG_TEST_NETCDF_OUTPUT", "1") != "0"
 @testset "NetCDF output integration regressions" begin
+    @testset "analysis tasks write the requested spatial reductions" begin
+        coords = CartesianCoordinates("y", "x", "z")
+        dist = Distributor(coords; comm=MPI.COMM_SELF, mesh=(1,), dtype=Float64)
+        bases = Tuple(RealFourier(coords[axis]; size=n) for (axis, n) in
+                      zip(("y", "x", "z"), (3, 4, 5)))
+        u = ScalarField(dist, "u", bases, Float64)
+        values = [100i + 10j + k - 220.0 for i in 1:3, j in 1:4, k in 1:5]
+        get_grid_data(u) .= values
+        try
+            mktempdir() do dir
+                h = NetCDFFileHandler(joinpath(dir, "analysis"), dist, Dict("u" => u))
+                try
+                    add_mean_task!(h, u)
+                    add_mean_task!(h, "u"; dims=(:y, :z), name="mean_yz")
+                    add_profile_task!(h, u; dim=:y)
+                    add_slice_task!(h, u; slices=(x=2, z=0.5), name="line")
+                    add_variance_task!(h, u; dims=2, name="variance_x")
+                    add_rms_task!(h, "u"; name="rms")
+                    add_extrema_task!(h, u)
+                    @test_throws ArgumentError add_slice_task!(h, u; dim=:t, idx=1)
+                    @test_throws ArgumentError add_profile_task!(h, u)
+                    @test Tarang.process!(h)
+                    file = Tarang.current_file(h)
+                    read_values(name) = Tarang.group_ncread(file, "vars", name)
+                    @test only(read_values("u_mean")) ≈ mean(values)
+                    @test dropdims(read_values("mean_yz"); dims=1) ≈ vec(mean(values; dims=(1, 3)))
+                    @test dropdims(read_values("u_profile_y"); dims=1) ≈ vec(mean(values; dims=(2, 3)))
+                    @test dropdims(read_values("line"); dims=1) == values[:, 2, 3]
+                    @test dropdims(read_values("variance_x"); dims=1) ≈ dropdims(var(values; dims=2); dims=2)
+                    @test only(read_values("rms")) ≈ sqrt(mean(abs2, values))
+                    @test only(read_values("u_min")) == minimum(values)
+                    @test only(read_values("u_max")) == maximum(values)
+                finally
+                    close(h)
+                end
+            end
+        finally
+            close(dist)
+        end
+    end
+
     @testset "field output protects unrelated files beside rank slabs" begin
         _, field = _serial_output_field()
         mktempdir() do dir
@@ -199,6 +241,46 @@ if get(ENV, "TARANG_TEST_NETCDF_OUTPUT", "1") != "0"
         @test (count isa Number ? [count] : count) == [8]
         @test vec(Tarang.group_ncread(file, "grids", fine.dim_names[2])) ≈
               collect(0:7) .* (2pi / 8)
+    end
+
+    @testset "profiles and slices retain physical coordinates" begin
+        domain = ChannelDomain(8, 7; Lx=6, Lz=2)
+        u = ScalarField(domain, "u")
+        set!(u, (x, z) -> z)
+        base = joinpath(mktempdir(), "profiles")
+        h = NetCDFFileHandler(base, domain.dist, Dict("u" => u))
+        add_task!(h, u; name="raw")
+        add_profile_task!(h, "u"; dim=:z, name="profile")
+        add_slice_task!(h, u; dim=:x, idx=2, name="slice")
+        @test Tarang.process!(h)
+        file = current_file(h)
+        z = 1 .- cospi.((0:6) ./ 6)
+        for name in ("profile", "slice")
+            dims = Tarang.group_variable_metadata(file, "vars", name).dim_names
+            coord = Tarang.group_variable_metadata(file, "grids", dims[2])
+            @test coord.atts["coordinate"] == "z"
+            @test coord.atts["axis"] == "Z"
+            @test coord.atts["bounds"] == [0., 2.]
+            @test vec(Tarang.group_ncread(file, "grids", dims[2])) ≈ z
+            @test vec(Tarang.group_ncread(file, "vars", name)) ≈ z
+        end
+        close(h)
+
+        # Reproduce the coordinate values and labels written by older versions.
+        dim = Tarang.group_variable_metadata(file, "vars", "profile").dim_names[2]
+        Tarang.group_nccreate(file, "grids", dim, dim, 7;
+            atts=Dict("axis" => "X", "coordinate" => "x", "standard_name" => "x", "bounds" => [0., 6.]))
+        Tarang.group_ncwrite(collect(range(0., 1.; length=7)), file, "grids", dim)
+        resumed = NetCDFFileHandler(base, domain.dist, Dict("u" => u); mode="append")
+        add_task!(resumed, u; name="raw")
+        add_profile_task!(resumed, u; dim=:z, name="profile")
+        add_slice_task!(resumed, u; dim=:x, idx=2, name="slice")
+        @test Tarang.process!(resumed; iteration=1, sim_time=0.1)
+        @test current_file(resumed) == file
+        @test vec(Tarang.group_ncread(file, "grids", dim)) ≈ z
+        @test Tarang.group_variable_metadata(file, "grids", dim).atts["axis"] == "Z"
+        @test Tarang.group_ncread(file, "vars", "profile") ≈ repeat(reshape(z, 1, :), 2, 1)
+        close(resumed)
     end
 
     @testset "2D output scales resample every Fourier axis" begin

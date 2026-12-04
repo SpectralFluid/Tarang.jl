@@ -186,13 +186,13 @@ end
 function _enforce_hermitian_symmetry!(data::AbstractArray{Complex{T}, N}, arch::GPU) where {T, N}
     if N == 1
         n = size(data, 1)
-        launch!(arch, _enforce_hermitian_1d_kernel!, data, n; ndrange=n)
+        _enqueue_kernel!(arch, _enforce_hermitian_1d_kernel!, data, n; ndrange=n)
     elseif N == 2
         nx, ny = size(data)
-        launch!(arch, _enforce_hermitian_2d_kernel!, data, nx, ny; ndrange=size(data))
+        _enqueue_kernel!(arch, _enforce_hermitian_2d_kernel!, data, nx, ny; ndrange=size(data))
     elseif N == 3
         nx, ny, nz = size(data)
-        launch!(arch, _enforce_hermitian_3d_kernel!, data, nx, ny, nz; ndrange=size(data))
+        _enqueue_kernel!(arch, _enforce_hermitian_3d_kernel!, data, nx, ny, nz; ndrange=size(data))
     end
 end
 

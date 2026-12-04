@@ -52,7 +52,7 @@ const source = Meta.parseall(read(joinpath(root,"ext/gpu/transpose.jl"),String))
 Core.eval(@__MODULE__, definition(source, :_gpu_find_rank))
 for name in (:pack_for_transpose_kernel_2d!, :pack_for_transpose_kernel_3d!,
              :unpack_from_transpose_kernel_2d!, :unpack_from_transpose_kernel_3d!,
-             :_validated_chunk_size, :_gpu_transpose_chunk_plan,
+             :_validated_chunk_size, :_gpu_transpose_chunk_plan, :_transpose_3d_view,
              :gpu_pack_for_transpose!, :gpu_unpack_from_transpose!)
     Core.eval(@__MODULE__, definition(source,name))
 end
@@ -101,7 +101,7 @@ const _GTC = GPUTransposeCacheEmulation
 end
 
 @testset "GPU transpose metadata reuse and numerical geometry" begin
-    for T in (Float32,ComplexF64), shape in ((5,7),(5,7,9)), dim in eachindex(shape)
+    for T in (Float32,ComplexF64), shape in ((5,7),(5,7,9),(5,2,4,3)), dim in eachindex(shape)
         data = reshape(T.(1:prod(shape)),shape)
         chunks = [1,0,shape[dim]-1] # Uneven peers, including an empty peer.
         counts = chunks .* (prod(shape) ÷ shape[dim])
@@ -185,7 +185,8 @@ end
 
 @testset "DistributedGPUFFT transposes with empty slabs ($P virtual ranks)" for (gshape, P, d) in (
         ((9, 11, 13), 4, 3), ((5, 6, 2), 3, 3), ((2, 5, 7), 3, 3), ((1, 7, 5), 3, 1),
-        ((3, 4, 5), 4, 1), ((7, 2), 3, 2), ((6, 6, 1), 2, 3))
+        ((3, 4, 5), 4, 1), ((7, 2), 3, 2), ((6, 6, 1), 2, 3),
+        ((4, 2, 2, 4), 2, 4), ((2, 5, 3, 7), 3, 2))
     # Production count functions and pack/unpack overrides on host arrays; the
     # MPI_Alltoallv between the P ranks is replayed here with explicit displs.
     # A slab with more ranks than points along `d` (or along the other split axis
@@ -300,7 +301,7 @@ end
     else
         CUDA.allowscalar(false)
         ext = Base.get_extension(Tarang,:TarangCUDAExt)
-        for T in (Float32,ComplexF64), shape in ((5,7),(5,7,9)), dim in eachindex(shape)
+        for T in (Float32,ComplexF64), shape in ((5,7),(5,7,9),(5,2,4,3)), dim in eachindex(shape)
             original = reshape(T.(1:prod(shape)),shape)
             data=CuArray(original); packed=CUDA.zeros(T,length(data)); restored=similar(data)
             counts = [1,0,shape[dim]-1] .* (prod(shape)÷shape[dim])

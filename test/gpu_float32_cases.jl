@@ -89,11 +89,16 @@ function check_scaled_field_diagnostics(arch)
                 radial = spectrum(field)
                 expected_power = zeros(length(radial.power))
                 expected_counts = zeros(Int, length(radial.power))
+                radial_cutoff = minimum(size(grid)) ÷ 2  # both axes span 2π
+                nyquist_x = maximum(k -> abs(k[1]), keys(full))  # even, real grid
                 for (k, p) in full
-                    bin = searchsortedlast(radial.bin_edges, hypot(k...))
+                    radius = hypot(k...)
+                    radius <= radial_cutoff || continue
+                    bin = searchsortedlast(radial.bin_edges, radius)
                     1 <= bin <= length(expected_power) || continue
                     expected_power[bin] += p
-                    expected_counts[bin] += 1
+                    # Each interior RFFT entry already includes both modes' power.
+                    expected_counts[bin] += 0 < abs(k[1]) < nyquist_x ? 2 : 1
                 end
                 for i in eachindex(expected_power)
                     expected_counts[i] == 0 && continue
@@ -188,6 +193,46 @@ end
 
 function check_float32_device_paths(arch)
     @testset "Float32-only device paths" begin
+        @testset "Forcing phases in half precision" begin
+            f = StochasticForcing(; field_size=(8,), k_forcing=2, dtype=Float16,
+                                  architecture=arch, rng=MersenneTwister(17))
+            values = Array(generate_forcing!(f, 0.0))
+            phases = Array(f.random_phases)
+            @test all(isfinite, values)
+            @test any(!iszero, values)
+            @test all(p -> 0 <= p <= Float16(2π), phases)
+            @test !allequal(phases)
+        end
+
+        @testset "Temporal filter precision follows device prototype" begin
+            ref = on_architecture(arch, ones(Float32, 4, 4))
+            avg = ExponentialMean(size(ref); array_like=ref)
+            @test eltype(Tarang.update!(avg, ref, 0.1)) === Float32
+            gql = GQLDecomposition(size(ref), (2π,2π); Λ=1, array_like=ref)
+            @test eltype(gql.f_large) === ComplexF32
+            velocity = on_architecture(arch, ones(Float32, 4, 4, 2))
+            for interpolate in (nothing, (u, ξ) -> u)
+                lag = LagrangianFilter(size(ref); filter_type=:exponential, array_like=ref)
+                mean_u = update_displacement!(lag, velocity, 0.1; interpolate_fn=interpolate)
+                @test all(==(0.05f0), Array(mean_u))
+            end
+        end
+
+        @testset "AdvectiveCFL on a Fourier–Chebyshev grid" begin
+            dom = ChannelDomain(8, 9; arch, dtype=Float32, Lx=2.0, Lz=1.0)
+            try
+                velocity = VectorField(dom, "u")
+                for c in velocity.components
+                    fill!(grid_data!(c), 1f0)
+                end
+                freq = evaluate(Tarang.AdvectiveCFL(velocity, dom.dist.coordsys), :g)
+                expected = [4 + 18 / (π * sinpi((j - 0.5)/9)) for i in 1:8, j in 1:9]
+                @test Array(grid_data!(freq)) ≈ expected rtol=2f-6
+            finally
+                close(dom.dist)
+            end
+        end
+
         @testset "vorticity-streamfunction constraint refresh" begin
             # u - skew(grad(psi)) = 0 is refreshed in coefficient space with a sign flip.
             res = map((arch, CPU())) do a

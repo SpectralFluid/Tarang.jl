@@ -20,7 +20,7 @@ function _resize_gpu_grid!(dst, src, output, input, arch)
     mul!(input.spectrum, input.forward, src)
     scale = real(eltype(src))(length(dst) / length(src))
     rdim = eltype(src) <: Real ? 1 : 0
-    Tarang.launch!(arch, Tarang._resize_grid_spectrum!, output.spectrum, input.spectrum,
+    Tarang._enqueue_kernel!(arch, Tarang._resize_grid_spectrum!, output.spectrum, input.spectrum,
                    size(dst), size(src), scale, rdim; ndrange=size(output.spectrum))
     Tarang._padded_inverse!(dst, output.inverse, output.spectrum)
     return true

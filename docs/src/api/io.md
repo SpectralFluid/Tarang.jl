@@ -105,10 +105,9 @@ Tarang.add_task
 
 Add a field output task (alternative syntax).
 
-Field names and single-axis derivatives such as `"∂x(T)"` resolve through the
-handler's variable dictionary. Pass products as operator objects, for example
-`add_task!(handler, T*T; name="T2")`. An unresolved string expression can write
-a zero-filled variable.
+Field names, single-axis derivatives such as `"∂x(T)"`, and arithmetic expressions
+such as `"T*T"` resolve through the handler's variable dictionary. The handler
+reports unresolved names when the task is added.
 
 ```julia
 add_task!(handler, field; name="field_name")
@@ -147,6 +146,8 @@ add_profile_task!(handler, field; dim=2, name="field_profile_z")
 ```
 
 To average over several dimensions instead, use `add_mean_task!` with `dims=`.
+Grid-space profiles use the physical nodes of the retained axis. Under MPI, each
+rank writes the complete profile after combining contributions from its local slab.
 
 ---
 

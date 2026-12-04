@@ -173,8 +173,7 @@ const EXPECTED_DISTRIBUTED_DIAGONAL = Set([
         @test !Tarang.supports_distributed_diagonal_imex(stepper)
     end
 
-    # Global-matrix-only schemes likewise: they refuse via
-    # `_check_mpi_implicit_compat!` rather than degrading.
+    # These two schemes also lack a distributed implicit solve.
     @test !Tarang.supports_distributed_diagonal_imex(Tarang.MCNAB2())
     @test !Tarang.supports_distributed_diagonal_imex(Tarang.CNLF2())
 end

@@ -58,8 +58,9 @@ Key points:
   (`workgroup_size(CPU(), 1024) == 64`) inside `launch!`.
 - Pass `ndrange` to override the do-block default for a single call:
   `scale_op(device, y, 3.0, x; ndrange=512)` touches only `y[1:512]`.
-- On the GPU, call `synchronize(device)` when you need to wait for the launch to
-  finish before reading the result.
+- Launches wait for completion by default. Pass `wait=false` to queue GPU work
+  asynchronously. Call `wait(handle)` before reading the result or pass the
+  handle as `dependencies=handle` to a later launch.
 
 If you do not want the wrapper, `launch!` takes the raw kernel and an explicit
 `ndrange`, and accepts either an architecture or an array (whose architecture it

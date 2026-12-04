@@ -29,29 +29,8 @@ GPU-compatible: uses appropriate implementation based on field's architecture.
 """
 function apply_3d_dealiasing!(field::ScalarField, dealiasing_factor::Float64)
     isempty(field.bases) && return field
-    nb = length(field.bases)
-    # Compute and apply each axis cutoff independently. A tiny Fourier axis with
-    # no meaningful retained band is skipped without disabling wider axes.
-
-    # Transform to coefficient space
-
-    coeff_data = coeff_data!(field)
-    rfft_dims = _field_rfft_dims(field)
-
-    if isa(coeff_data, PencilArrays.PencilArray)
-        # MPI-distributed: use per-rank global wavenumbers (local-index cutoff is wrong here)
-        _apply_spectral_cutoff_distributed!(
-            coeff_data, field.bases, dealiasing_factor, field.dtype;
-            rfft_dims=rfft_dims)
-    else
-        cutoffs = ntuple(nb) do i
-            c = _axis_dealias_cutoff(field.bases[i], dealiasing_factor)
-            c === nothing || c == 0 ? size(coeff_data, i) : c
-        end
-
-        # Apply spectral cutoff - this function handles GPU arrays automatically
-        apply_spectral_cutoff!(coeff_data, cutoffs, rfft_dims)
-    end
+    coeffs = coeff_data!(field)
+    _apply_dealias_cutoffs!(field, coeffs, dealiasing_factor)
 
     # Transform back to grid space
     backward_transform!(field)
@@ -82,33 +61,8 @@ dealiasing, use the padding approach (pad to 3N/2, multiply, truncate).
 """
 function apply_basic_dealiasing!(field::ScalarField, dealiasing_factor::Float64)
     isempty(field.bases) && return field
-    nb = length(field.bases)
-    # Compute cutoff wavenumbers for each Fourier basis dimension.
-    # For the 2/3 rule (dealiasing_factor=1.5): keep modes with |k| <= N/3.
-    # Apply each axis cutoff independently. A zero cutoff skips that tiny axis;
-    # it does not suppress useful filtering on the remaining axes.
-
-    # Transform to spectral space
     forward_transform!(field)
-
-    coeff_data = get_coeff_data(field)
-    rfft_dims = _field_rfft_dims(field)
-
-    if isa(coeff_data, PencilArrays.PencilArray)
-        # MPI-distributed: use per-rank global wavenumbers (local-index cutoff is wrong here)
-        _apply_spectral_cutoff_distributed!(
-            coeff_data, field.bases, dealiasing_factor, field.dtype;
-            rfft_dims=rfft_dims)
-    else
-        # Recompute cutoffs using actual coeff array sizes for non-Fourier bases
-        cutoffs = ntuple(nb) do i
-            c = _axis_dealias_cutoff(field.bases[i], dealiasing_factor)
-            c === nothing || c == 0 ? size(coeff_data, i) : c
-        end
-
-        # Apply spectral cutoff - this function handles GPU arrays automatically
-        apply_spectral_cutoff!(coeff_data, cutoffs, rfft_dims)
-    end
+    _apply_dealias_cutoffs!(field, get_coeff_data(field), dealiasing_factor)
 
     # Transform back to grid space
     backward_transform!(field)
@@ -207,9 +161,8 @@ end
 """
     _axis_dealias_cutoff(basis, fallback_factor) -> Union{Int, Nothing}
 
-Per-axis alias-safe 2/3-rule truncation cutoff, shared by BOTH the serial
-(`apply_spectral_cutoff!`) and distributed (`_apply_spectral_cutoff_distributed!`)
-dealiasing paths so the retained band is identical at np=1 and np≥2.
+Per-axis alias-safe 2/3-rule truncation cutoff for serial and distributed
+dealiasing.
 
 Returns `nothing` when the axis is not dealiased (non-Fourier basis, or per-axis
 factor ≤ 1 → keep every mode). Otherwise keep modes with `|k| ≤ cutoff` where
@@ -260,98 +213,34 @@ function _any_axis_dealias(bases, fallback::Float64)
     return false
 end
 
-"""
-    _apply_spectral_cutoffs_distributed!(coeff_data, bases, cutoffs, dtype)
-
-Apply explicit per-axis cutoff wavenumbers to MPI-distributed coefficient data.
-
-Unlike `apply_spectral_cutoff!`, which derives wavenumbers from the LOCAL array
-size, this version uses each rank's GLOBAL wavenumber indices (via the pencil's
-`axes_local` range) so the correct modes are zeroed regardless of how the
-spectrum is decomposed across ranks. The mode-number layout per axis matches the
-PencilFFT coefficient layout:
-  - first RealFourier axis (RFFT): modes 0, 1, …, N/2
-  - later RealFourier / ComplexFourier axes (FFT): 0, 1, …, N/2-1, -N/2, …, -1
-
-`nothing` skips an axis; an integer keeps modes with `|mode| <= cutoff`.
-
-`rfft_dims` says which axes hold an RFFT half spectrum. Callers that own the
-field pass the flags from its transform plan bundle (`_field_rfft_dims`) so the
-mode layout is read from the plan that produced `coeff_data`; without them the
-layout is derived once per call from the bases and `dtype`.
-"""
-function _apply_spectral_cutoffs_distributed!(coeff_data::PencilArrays.PencilArray,
-                                              bases, cutoffs::Tuple,
-                                              dtype::Type=Float64;
-                                              rfft_dims::Union{Nothing, Tuple}=nothing)
-    nb = length(bases)
-    uses_rfft = rfft_dims === nothing ?
-        ntuple(i -> isa(bases[i], RealFourier) &&
-                    _is_first_real_fourier_axis(bases, i, dtype), nb) :
-        rfft_dims
-    local_data = parent(coeff_data)
-    pencil = PencilArrays.pencil(coeff_data)
-    local_axes = pencil.axes_local
-    perm = PencilArrays.permutation(coeff_data)
-    # Tuple(NoPermutation()) is `nothing`, NOT identity — guard before findfirst.
-    perm_raw = Tuple(perm)
-    perm_tuple = perm_raw === nothing ? ntuple(identity, ndims(local_data)) : perm_raw
-
-    for axis in 1:length(bases)
-        basis = bases[axis]
-        (isa(basis, RealFourier) || isa(basis, ComplexFourier)) || continue
-
-        N = basis.meta.size
-        cutoff = axis <= length(cutoffs) ? cutoffs[axis] : nothing
+"""Apply per-axis cutoffs to the rank's portion of the global coefficient array."""
+function _apply_field_cutoffs!(field::ScalarField, coeffs, cutoffs::Tuple)
+    isempty(cutoffs) && return coeffs
+    shape, ranges, order = _coefficient_geometry(field, coeffs)
+    data = get_local_data(coeffs)
+    half_spectrum = _field_rfft_dims(field)
+    for (dim, axis) in enumerate(order)
+        cutoff = cutoffs[axis]
         cutoff === nothing && continue
-
-        # Global integer mode numbers matching the coefficient layout on this axis.
-        if isa(basis, RealFourier) && uses_rfft[axis]
-            modes_global = collect(0:div(N, 2))                 # RFFT: 0 … N/2
-        else
-            modes_global = round.(Int, _fftfreq(N) .* N)        # FFT: 0…N/2-1, -N/2…-1
-        end
-
-        # Validate the coefficient global size matches the expected layout.
-        global_size_axis = PencilArrays.size_global(coeff_data)[axis]
-        if global_size_axis != length(modes_global)
-            error("Distributed spectral cutoff size mismatch on axis $axis: " *
-                  "global coefficient size is $global_size_axis but expected " *
-                  "$(length(modes_global)) (basis=$(typeof(basis)), N=$N).")
-        end
-
-        # Slice the global mode numbers to this rank's owned range on this axis.
-        if axis <= length(local_axes)
-            local_range = local_axes[axis]
-            modes_local = modes_global[local_range]
-        else
-            modes_local = modes_global
-        end
-
-        keep = abs.(modes_local) .<= cutoff
-        all(keep) && continue  # nothing to zero on this rank for this axis
-
-        # Broadcast the keep-mask along the PHYSICAL axis (accounting for permutation).
-        physical_axis = findfirst(==(axis), perm_tuple)
-        physical_axis === nothing && (physical_axis = axis)
-        mask_shape = ntuple(i -> i == physical_axis ? length(keep) : 1, ndims(local_data))
-        local_data .*= reshape(keep, mask_shape...)
+        # FFT order puts all rejected modes in a single interval between the
+        # retained positive and negative frequencies. RFFT has only the former.
+        last_rejected = half_spectrum[axis] ? shape[axis] : shape[axis] - cutoff
+        owned = ranges[axis]
+        rejected = intersect(owned, (cutoff + 2):last_rejected)
+        isempty(rejected) && continue
+        offset = first(owned) - 1
+        local_band = (first(rejected) - offset):(last(rejected) - offset)
+        fill!(selectdim(data, dim, local_band), zero(eltype(data)))
     end
-
-    return coeff_data
+    return coeffs
 end
 
-"""Apply the configured alias-safe cutoff independently on each distributed axis."""
-function _apply_spectral_cutoff_distributed!(coeff_data::PencilArrays.PencilArray,
-                                             bases, dealiasing_factor::Float64,
-                                             dtype::Type=Float64;
-                                             rfft_dims::Union{Nothing, Tuple}=nothing)
-    cutoffs = ntuple(length(bases)) do i
-        cutoff = _axis_dealias_cutoff(bases[i], dealiasing_factor)
-        cutoff == 0 ? nothing : cutoff
+function _apply_dealias_cutoffs!(field, coeffs, factor; skip_zero=true)
+    cutoffs = map(field.bases) do basis
+        cutoff = _axis_dealias_cutoff(basis, factor)
+        skip_zero && cutoff === 0 ? nothing : cutoff
     end
-    return _apply_spectral_cutoffs_distributed!(coeff_data, bases, cutoffs, dtype;
-                                                rfft_dims=rfft_dims)
+    return _apply_field_cutoffs!(field, coeffs, cutoffs)
 end
 
 """

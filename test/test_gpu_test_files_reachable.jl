@@ -31,16 +31,9 @@ This test cannot run those files (no NVIDIA GPU on CI, and several of them call
 
 using Test
 using Tarang
+import CUDA
 
-include("file_lists.jl")
-
-const _CUDA_LOADED_R = try
-    @eval using CUDA
-    true
-catch err
-    @info "CUDA.jl unavailable; skipping GPU test-file API reachability check" err
-    false
-end
+isdefined(@__MODULE__, :GPU_TEST_FILES) || include("file_lists.jl")
 
 const _TESTDIR = @__DIR__
 
@@ -233,27 +226,23 @@ end
         end
     end
 
-    if !_CUDA_LOADED_R
-        @test_skip "CUDA.jl not loadable; extension API reachability unchecked"
-    else
-        ext = Base.get_extension(Tarang, :TarangCUDAExt)
-        @test ext !== nothing
-        if ext !== nothing
-            missing_api = Tuple{String, Symbol}[]
-            for (f, ast) in parsed
-                called, defined = Set{Symbol}(), Set{Symbol}()
-                _scan(ast, called, defined)
-                for name in called
-                    name in defined && continue
-                    _looks_like_ext_api(name) || continue
-                    (isdefined(ext, name) || isdefined(Tarang, name)) && continue
-                    push!(missing_api, (f, name))
-                end
+    ext = Base.get_extension(Tarang, :TarangCUDAExt)
+    @test ext !== nothing
+    if ext !== nothing
+        missing_api = Tuple{String, Symbol}[]
+        for (f, ast) in parsed
+            called, defined = Set{Symbol}(), Set{Symbol}()
+            _scan(ast, called, defined)
+            for name in called
+                name in defined && continue
+                _looks_like_ext_api(name) || continue
+                (isdefined(ext, name) || isdefined(Tarang, name)) && continue
+                push!(missing_api, (f, name))
             end
-            if !isempty(missing_api)
-                @error "GPU test files call extension API that no longer exists" missing_api
-            end
-            @test isempty(missing_api)
         end
+        if !isempty(missing_api)
+            @error "GPU test files call extension API that no longer exists" missing_api
+        end
+        @test isempty(missing_api)
     end
 end

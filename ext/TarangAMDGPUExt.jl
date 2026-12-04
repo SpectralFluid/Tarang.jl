@@ -25,6 +25,8 @@ const DeviceFFT = AbstractFFTs
 # rocFFT plans capture the HIP stream. Scratch must also be private to a task
 # while its kernels are in flight, even when another task selects the same GPU.
 Tarang._gpu_workspace_queue(::ROCGPU) = AMDGPU.stream()
+Tarang._record_kernel_completion(::ROCGPU) =
+    Tarang._KernelCompletion(AMDGPU.HIP.synchronize, AMDGPU.HIP.HIPEvent(AMDGPU.stream()))
 _transform_cache(cache::Dict) = Tarang._gpu_workspace_cache(cache)
 _current_device_id() = (AMDGPU.device_id(), AMDGPU.stream())
 _dct_cache_device_id(arch::ROCGPU) = (AMDGPU.device_id(arch.device), AMDGPU.stream())

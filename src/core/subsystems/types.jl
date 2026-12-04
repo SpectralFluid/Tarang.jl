@@ -323,18 +323,7 @@ function build_subsystems(solver)
     # deadlocks. This happens when nprocs exceeds the number of Fourier coefficient
     # modes. Allreduce the empty flag so EVERY rank errors together (a rank-divergent
     # error would itself hang the next collective).
-    problem_domain = problem.domain
-    if problem_domain === nothing
-        for variable in problem.variables
-            for component in scalar_components(variable)
-                if component.domain !== nothing
-                    problem_domain = component.domain
-                    break
-                end
-            end
-            problem_domain !== nothing && break
-        end
-    end
+    problem_domain = problem.domain === nothing ? _full_variable_domain(problem.variables) : problem.domain
     plan_bundle = problem_domain === nothing ? nothing :
                   transform_plan_bundle(problem_domain, infer_problem_dtype(problem))
     if dist.size > 1 && plan_bundle !== nothing && plan_bundle.pencil_solve !== nothing

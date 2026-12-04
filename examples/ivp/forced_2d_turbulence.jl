@@ -84,11 +84,9 @@ forcing = StochasticForcing(
 problem = InitialValueProblem([ζ, ψ, u, tau_ψ])
 add_parameters!(problem, nu=nu, drag=drag)
 
-# Keep every prognostic term on the explicit RHS.  Pure-Fourier GPU fields use
-# Tarang's device-native explicit RK path (there is no global GPU DAE solve), so
-# terms placed on the implicit LHS would otherwise be omitted by that fallback.
-# At the default resolution/parameters the hyperviscous stability limit is much
-# larger than max_dt, so explicit treatment is both correct and stable here.
+# This run advances the eighth-order damping explicitly. On the 2π square its
+# largest rate is ν (kx² + ky²)⁴ at the grid corner, which sets a timestep limit.
+# The paired 256² animation examples treat this term implicitly with ν₈ = 10⁻¹⁴.
 add_equation!(problem, "∂t(ζ) = -u⋅∇(ζ) - drag*ζ - nu*Δ⁴(ζ)")  # forcing added below
 add_equation!(problem, "Δ(ψ) + tau_ψ - ζ  = 0")                # Poisson equation
 add_equation!(problem, "u - skew(grad(ψ)) = 0")                # Velocity from ψ

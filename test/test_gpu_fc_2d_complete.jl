@@ -18,6 +18,8 @@ if !_FC_HAS_CUDA
     end
 else
     CUDA.allowscalar(false)
+    using LinearAlgebra: I
+    include("mode_batch_cases.jl")
 
     @testset "Empty-basis GPU fields and unit vectors keep device storage" begin
         coords = CartesianCoordinates("x", "z")
@@ -422,34 +424,8 @@ else
         dt = 1e-3
         nsteps = 5
 
-        function build_channel_solver(device)
-            coords = CartesianCoordinates("x", "z")
-            dist = Distributor(coords; dtype=Float64, device=device)
-            xbasis = RealFourier(
-                coords["x"]; size=nx, bounds=(0.0, 2π), dealias=3 / 2)
-            zbasis = ChebyshevT(coords["z"]; size=nz, bounds=(0.0, 1.0))
-            domain = Domain(dist, (xbasis, zbasis))
-
-            b = ScalarField(domain, "b")
-            tau1 = ScalarField(dist, "tau1", (xbasis,), Float64)
-            tau2 = ScalarField(dist, "tau2", (xbasis,), Float64)
-            _, ez = unit_vector_fields(coords, dist)
-            lift_basis = derivative_basis(zbasis, 1)
-            tau_lift(A) = lift(A, lift_basis, -1)
-            grad_b = grad(b) + ez * tau_lift(tau1)
-
-            problem = InitialValueProblem([b, tau1, tau2])
-            add_parameters!(problem; kappa=0.1, grad_b, tau_lift)
-            add_equation!(problem,
-                          "∂t(b) - kappa*div(grad_b) + tau_lift(tau2) = -b*∂x(b)")
-            add_bc!(problem, "b(z=0) = 0")
-            add_bc!(problem, "b(z=1) = 0")
-            solver = InitialValueSolver(problem, RK222(); dt)
-            return solver, b, tau1, tau2
-        end
-
-        cpu_solver, cpu_b, _, _ = build_channel_solver(CPU())
-        gpu_solver, gpu_b, gpu_tau1, gpu_tau2 = build_channel_solver(GPU())
+        cpu_solver, cpu_b, _, _ = _parity_channel_solver(; nx, nz, dt, device=CPU())
+        gpu_solver, gpu_b, gpu_tau1, gpu_tau2 = _parity_channel_solver(; nx, nz, dt, device=GPU())
         @test gpu_solver.base.matsolver === CuSparseLU
 
         x = (0:nx-1) .* (2π / nx)
@@ -512,5 +488,43 @@ else
         step!(gpu_solver, dt)
         CUDA.synchronize()
         @test allocation_stats.alloc_bytes - allocated_before == 0
+    end
+
+    @testset "batched mode solve on GPU" begin
+        ref_solver, ref_b = _parity_channel_solver(; device=Tarang.GPU(), bc_low="1",
+                                                     batched_modes=false)
+        bat_solver, bat_b = _parity_channel_solver(; device=Tarang.GPU(), bc_low="1",
+                                                     batched_modes=true)
+
+        _seed_parity_ic!(ref_b)
+        _seed_parity_ic!(bat_b)
+
+        step!(ref_solver)
+        step!(bat_solver)
+
+        batches = Tarang.active_mode_batches(bat_solver)
+        @test !isempty(batches)
+        @test all(batch -> batch.lhs_dense isa CUDA.CuArray, batches)
+        @test isempty(Tarang.active_mode_batches(ref_solver))
+
+        for _ in 1:5
+            step!(ref_solver)
+            step!(bat_solver)
+        end
+        ensure_layout!(ref_b, :g)
+        ensure_layout!(bat_b, :g)
+        r = Array(get_grid_data(ref_b))
+        b = Array(get_grid_data(bat_b))
+        scale = maximum(abs, r)
+        @test scale > 1e-8
+        @test maximum(abs, b .- r) / scale < 1e-12
+    end
+
+    @testset "batched LU singular mode raises on GPU" begin
+        A = CUDA.zeros(ComplexF64, 4, 4, 3)
+        A[:, :, 1] .= CuArray(Matrix{ComplexF64}(I, 4, 4))
+        A[:, :, 3] .= CuArray(Matrix{ComplexF64}(I, 4, 4))
+        s = Tarang.BatchedDenseLU(A)                  # mode 2 is exactly singular
+        @test_throws "singular stage matrix at mode(s) [2]" Tarang.batched_factor!(s)
     end
 end

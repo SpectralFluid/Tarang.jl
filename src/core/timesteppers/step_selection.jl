@@ -5,8 +5,6 @@
 # can focus on their numerical algorithms.
 # ============================================================================
 
-const GLOBAL_MATRIX_IMPLICIT_DOF_LIMIT = 1_000_000
-
 # ============================================================================
 # Per-scheme capability declarations
 #
@@ -43,8 +41,7 @@ supports_distributed_diagonal_imex(::DiagonalIMEX_SBDF2) = true
 
 # Multistep: SBDF2 alone. CNAB1, CNAB2, SBDF1, SBDF3, SBDF4 have no distributed
 # diagonal implementation, and neither do the global-matrix schemes MCNAB2 and
-# CNLF2 — they refuse via `_global_multistep_distributed_fallback!` /
-# `_check_mpi_implicit_compat!`.
+# CNLF2. They reject distributed implicit systems after trying the field path.
 supports_distributed_diagonal_imex(::SBDF2) = true
 
 """
@@ -276,22 +273,6 @@ function _log_imex_rk_explicit_fallback(reason::Symbol)
 end
 
 """
-    _global_matrix_implicit_total_dofs(solver) -> Int
-
-Count local coefficient degrees of freedom for legacy global-matrix implicit
-methods. This centralizes the size heuristic used by MPI compatibility checks.
-"""
-function _global_matrix_implicit_total_dofs(solver::InitialValueSolver)
-    total = 0
-    for field in solver.state
-        coeffs = coeff_data!(field)
-        coeffs === nothing && continue
-        total += length(coeffs)
-    end
-    return total
-end
-
-"""
     _global_matrix_implicit_matrices(solver) -> (L_matrix, M_matrix)
 
 Return the matrix pair used by legacy global-matrix implicit methods.
@@ -328,34 +309,4 @@ function _log_global_matrix_implicit_matrix_fallback(method_name::String,
     else
         @warn "$method_name global-matrix path unavailable, falling back to $fallback_name" maxlog=1
     end
-end
-
-"""
-    _check_mpi_implicit_compat!(solver, method_name)
-
-Check if a global-matrix implicit timestepper can run with MPI fields.
-Methods without subproblems use global matrix solves that require all field
-data on a single rank. Subproblem-backed methods solve locally per Fourier mode
-and do not have that limitation.
-"""
-function _check_mpi_implicit_compat!(solver::InitialValueSolver, method_name::String)
-    dist = solver.state[1].dist
-    if dist.size <= 1
-        return nothing
-    end
-
-    _timestepper_subproblems(solver) !== nothing && return nothing
-
-    total_dof = _global_matrix_implicit_total_dofs(solver)
-    if total_dof > GLOBAL_MATRIX_IMPLICIT_DOF_LIMIT
-        throw(ArgumentError(
-            "$method_name with MPI requires global matrix solve (gather/scatter). " *
-            "Total DOF=$total_dof exceeds $(GLOBAL_MATRIX_IMPLICIT_DOF_LIMIT) limit for gather/scatter approach. " *
-            "Use a subproblem-compatible method instead: RK111, RK222, RK443, " *
-            "CNAB1, CNAB2, SBDF1, or SBDF2 " *
-            "(for purely Fourier domains)."))
-    end
-
-    @debug "$method_name: using global gather/scatter for MPI with $total_dof DOF"
-    return nothing
 end

@@ -28,8 +28,6 @@ catch e
 end
 
 if cuda_available
-    using CUDA.CUSPARSE
-
     @testset "ILU(0) Preconditioner Tests" begin
 
         @testset "CuSparseLU reuses device solve buffers" begin
@@ -81,77 +79,19 @@ if cuda_available
             @test real_solver.solution_buffer !== real_solver.temp_buffer
         end
 
-        @testset "ilu02 function exists and works" begin
-            # Create a simple SPD matrix
-            n = 100
-            A_cpu = sprand(n, n, 0.1)
-            A_cpu = A_cpu + A_cpu' + 10I  # Make symmetric positive definite
-
-            # Convert to GPU CSR
-            A_csr = CuSparseMatrixCSR(A_cpu)
-
-            # Test ilu02 exists and returns a matrix
-            @test_nowarn begin
-                LU = CUSPARSE.ilu02(A_csr)
-                @test LU isa CuSparseMatrixCSR
-                @test size(LU) == size(A_csr)
+        @testset "Tarang ILU(0) solves a tridiagonal system exactly" begin
+            # Elimination introduces no fill on this nonsymmetric tridiagonal matrix.
+            A = spdiagm(-1 => fill(-2.0, 7), 0 => collect(5.0:12.0), 1 => ones(7))
+            solver = CuIterativeGMRES(A; preconditioner=:ilu0)
+            pc = solver.preconditioner
+            @test pc isa Tarang.ILU0Preconditioner
+            for rhs in (collect(1.0:8.0), (-1.0) .^ (1:8))
+                r = CUDA.CuArray(eltype(pc.tmp).(rhs))
+                z = similar(r)
+                Tarang._apply_preconditioner!(z, pc, r)
+                @test Array(z) ≈ A \ rhs rtol=1e-11
+                @test Array(r) == rhs
             end
-
-            println("✓ ilu02 function works")
-        end
-
-        @testset "Triangular solves with ldiv!" begin
-            n = 100
-            A_cpu = sprand(n, n, 0.1)
-            A_cpu = A_cpu + A_cpu' + 10I
-
-            A_csr = CuSparseMatrixCSR(A_cpu)
-            LU = CUSPARSE.ilu02(A_csr)
-
-            # Create test vectors
-            r = CUDA.rand(Float64, n)
-            z = CUDA.zeros(Float64, n)
-            tmp = CUDA.zeros(Float64, n)
-
-            # Test lower triangular solve
-            @test_nowarn begin
-                ldiv!(tmp, UnitLowerTriangular(LU), r)
-            end
-            @test !all(tmp .== 0)  # Should have non-zero values
-
-            # Test upper triangular solve
-            @test_nowarn begin
-                ldiv!(z, UpperTriangular(LU), tmp)
-            end
-            @test !all(z .== 0)  # Should have non-zero values
-
-            println("✓ Triangular solves work with ldiv!")
-        end
-
-        @testset "Full ILU(0) preconditioner application" begin
-            n = 100
-            A_cpu = sprand(n, n, 0.1)
-            A_cpu = A_cpu + A_cpu' + 10I
-
-            A_csr = CuSparseMatrixCSR(A_cpu)
-            LU = CUSPARSE.ilu02(A_csr)
-
-            # Simulate preconditioner application: z = (LU)^{-1} * r
-            r = CUDA.rand(Float64, n)
-            z = CUDA.zeros(Float64, n)
-            tmp = CUDA.zeros(Float64, n)
-
-            # Forward substitution: L * tmp = r
-            ldiv!(tmp, UnitLowerTriangular(LU), r)
-
-            # Backward substitution: U * z = tmp
-            ldiv!(z, UpperTriangular(LU), tmp)
-
-            # Verify: LU * z ≈ r (approximately, since ILU is incomplete)
-            # We can't test exact equality, but z should be a reasonable approximation
-            @test norm(Array(z)) > 0
-
-            println("✓ Full ILU(0) preconditioner application works")
         end
 
         @testset "Integration with Tarang solvers" begin
@@ -229,6 +169,8 @@ if cuda_available
             println("\nTesting CuIterativeGMRES with ILU(0) preconditioner...")
             solver = CuIterativeGMRES(A; preconditioner=:ilu0, tol=1e-8, maxiter=200, restart=30)
             x = Tarang.MatSolvers.solve(solver, b)
+            @test solver.workspace.H isa Matrix
+            @test first(solver.workspace.basis) isa CUDA.CuArray
 
             x_cpu = Array(x)
             residual = norm(A * x_cpu - b) / norm(b)

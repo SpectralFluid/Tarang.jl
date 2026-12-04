@@ -75,7 +75,6 @@ This field can be used for adaptive timestepping: dt < 1/max(f).
 """
 function evaluate_advective_cfl(cfl_op::AdvectiveCFL, layout::Symbol=:g)
     velocity = cfl_op.operand
-    coords = cfl_op.coords
 
     if layout != :g
         @warn "AdvectiveCFL requires grid space; converting to :g"
@@ -86,32 +85,24 @@ function evaluate_advective_cfl(cfl_op::AdvectiveCFL, layout::Symbol=:g)
         throw(ArgumentError("AdvectiveCFL requires a VectorField (velocity)"))
     end
 
-    dim = length(velocity.components)
-    dist = velocity.dist
-    bases = velocity.bases
-    dtype = velocity.dtype
+    component = first(velocity.components)
+    result = _allocate_field_arithmetic_result(component, velocity.dtype, "cfl_freq")
+    frequencies = _logical_local_grid(grid_data!(result))
+    fill!(frequencies, zero(eltype(frequencies)))
+    T = real(eltype(frequencies))
 
-    result = ScalarField(dist, "cfl_freq", bases, dtype)
-
-    grid_data!(result) .= 0
-
-    ndims_field = length(bases)
-    for i in 1:dim
-        vel_data = grid_data!(velocity.components[i])
-
-        basis = bases[i]
-        grid_spacing = compute_grid_spacing(basis, dist, i)
-
-        if isa(grid_spacing, AbstractArray) && ndims_field > 1
-            # Reshape spacing vector to broadcast along the correct axis.
-            # A 1D vector broadcasts along axis 1 by default; we need axis i.
-            shape = ones(Int, ndims_field)
-            shape[i] = length(grid_spacing)
-            spacing_shaped = reshape(grid_spacing, Tuple(shape))
-            get_grid_data(result) .+= abs.(vel_data) ./ spacing_shaped
+    for (axis, u) in enumerate(velocity.components)
+        data = _logical_local_grid(grid_data!(u))
+        scale = u.scales === nothing ? 1 : u.scales[axis]
+        spacing = compute_grid_spacing(u.bases[axis], u.dist, axis; scale)
+        if spacing isa AbstractVector
+            local_spacing = on_architecture(u.dist.architecture, T.(spacing))
+            shape = ntuple(d -> d == axis ? length(local_spacing) : 1, ndims(data))
+            spacing = reshape(local_spacing, shape)
         else
-            get_grid_data(result) .+= abs.(vel_data) ./ grid_spacing
+            spacing = T(spacing)
         end
+        frequencies .+= abs.(data) ./ spacing
     end
 
     return result
@@ -125,48 +116,16 @@ Compute local grid spacing for a basis.
 For Fourier bases: uniform spacing dx = L/N
 For Chebyshev bases: variable spacing based on Chebyshev nodes
 """
-function compute_grid_spacing(basis::Basis, dist, axis::Int)
-    if basis === nothing
-        return Inf
-    end
-
-    N = basis.meta.size
+function compute_grid_spacing(basis::Basis, dist, axis::Int; scale=1)
+    N = ceil(Int, basis.meta.size * scale)
     L = basis.meta.bounds[2] - basis.meta.bounds[1]
-
-    # Get stretch factor from COV if available
-    stretch = if hasfield(typeof(basis.meta), :COV) && basis.meta.COV !== nothing
-        basis.meta.COV.stretch
-    else
-        L / 2.0
-    end
-
-    if isa(basis, FourierBasis)
-        # Fourier grid spacing is simply L/N (uniform grid on [a, b))
-        # Note: stretch factor L/2 is for Chebyshev's [-1,1] native domain,
-        # not Fourier's [0, 2π) native domain.
-        return L / N
-    elseif isa(basis, ChebyshevT)
-        i = collect(0:(N-1))
-        theta = pi .* (i .+ 0.5) ./ N
-        spacing = stretch .* sin.(theta) .* pi ./ N
-        return spacing
-    elseif isa(basis, ChebyshevU) || isa(basis, ChebyshevV)
-        i = collect(0:(N-1))
-        theta = pi .* (i .+ 0.5) ./ N
-        spacing = stretch .* sin.(theta) .* pi ./ N
-        return spacing
-    elseif isa(basis, Jacobi)
-        if isapprox(basis.a, -0.5) && isapprox(basis.b, -0.5)
-            i = collect(0:(N-1))
-            theta = pi .* (i .+ 0.5) ./ N
-            spacing = stretch .* sin.(theta) .* pi ./ N
-            return spacing
-        else
-            return _minimum_jacobi_spacing(basis)
-        end
+    if basis isa Union{ChebyshevT,ChebyshevU,ChebyshevV} ||
+       (basis isa Jacobi && isapprox(basis.a, -0.5) && isapprox(basis.b, -0.5))
+        stretch = basis.meta.COV === nothing ? L / 2 : basis.meta.COV.stretch
+        indices = local_indices(dist, axis, N)
+        return [stretch * sinpi((i - 0.5) / N) * π / N for i in indices]
     elseif basis isa JacobiBasis
-        return _minimum_jacobi_spacing(basis)
-    else
-        return L / N
+        return _minimum_jacobi_spacing(basis, scale)
     end
+    return L / N
 end

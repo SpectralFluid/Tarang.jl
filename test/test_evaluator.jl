@@ -37,6 +37,26 @@ using NetCDF
         @test should_write(handler_max, 0.0, 1.0, 2) == false  # max reached
     end
 
+    @testset "Unified NetCDF handlers use the supplied wall clock" begin
+        u = ScalarField(PeriodicDomain(8), "u")
+        problem = InitialValueProblem([u])
+        add_equation!(problem, "dt(u) = 0")
+        solver = InitialValueSolver(problem, RK111(); dt=0.125)
+        evaluator = UnifiedEvaluator(solver)
+        mktempdir() do dir
+            handler = add_netcdf_handler(evaluator, joinpath(dir, "wall"); wall_dt=1.0)
+            add_task!(handler, u; name="u")
+            for (i, wall) in enumerate((0.0, 0.25, 1.0, 1.75, 2.25))
+                evaluate_unified_handlers!(evaluator, wall, (i-1)*solver.dt, i-1)
+            end
+            file = current_file(handler)
+            @test vec(Tarang.group_ncread(file, "time", "iteration")) == [0, 2, 4]
+            @test vec(Tarang.group_ncread(file, "time", "wall_time")) == [0.0, 1.0, 2.25]
+            @test vec(Tarang.group_ncread(file, "time", "timestep")) == fill(solver.dt, 3)
+            close(handler)
+        end
+    end
+
     @testset "DictionaryHandler" begin
         handler = DictionaryHandler(; cadence=5)
 
@@ -86,6 +106,54 @@ using NetCDF
         @test isfile(joinpath(tmpdir, "out_8.nc"))
         @test handler.write_count == 2
         rm(tmpdir; recursive=true)
+    end
+
+    @testset "Scalar integral results and unified string tasks" begin
+        domain = PeriodicDomain(8)
+        u = ScalarField(domain, "u")
+        grid_data!(u) .= 2.0
+        problem = InitialValueProblem([u])
+        add_equation!(problem, "dt(u) = 0")
+        solver = InitialValueSolver(problem, RK222())
+        integral = Tarang.Integrate(u, u.dist.coords[1])
+        expected_integral = 2 * (u.bases[1].meta.bounds[2] - u.bases[1].meta.bounds[1])
+
+        dictionary = DictionaryHandler()
+        add_task!(dictionary, integral; name="mass")
+        Tarang.process!(dictionary, solver, 0.0, 0.0, 0)
+        @test dictionary.fields["mass"] ≈ expected_integral
+
+        mktempdir() do dir
+            simple = FileHandler(joinpath(dir, "simple.nc"))
+            add_task!(simple, integral; name="mass")
+            Tarang.write_handler!(simple, solver, 0.0, 0.0, 0)
+            @test only(ncread(joinpath(dir, "simple_0.nc"), "mass")) ≈ expected_integral
+
+            evaluator = UnifiedEvaluator(solver)
+            for (index, add_handler) in enumerate((Tarang.add_file_handler, Tarang.add_netcdf_handler))
+                handler = add_handler(evaluator, joinpath(dir, "fields$index"))
+                add_task!(handler, "u"; name="field")
+                add_task!(handler, "3*u*u - u"; name="derived")
+                add_task!(handler, integral; name="mass")
+                @test_throws ArgumentError add_task!(handler, "u * missing_field"; name="bad")
+            end
+            Tarang.set_coordinates!(evaluator, Dict{String, Any}("output_only" => 3.5))
+            @test !haskey(problem.namespace, "output_only")
+            @test all(handler -> handler.vars["output_only"] == 3.5, evaluator.netcdf_handlers)
+            for i in 1:2
+                grid_data!(u) .= i
+                Tarang.evaluate_unified_handlers!(evaluator, Float64(i), Float64(i), i)
+            end
+            for handler in evaluator.netcdf_handlers
+                file = Tarang.current_file(handler)
+                field = Tarang.group_ncread(file, "vars", "field")
+                derived = Tarang.group_ncread(file, "vars", "derived")
+                @test size(derived) == size(field) == (2, 8)
+                @test derived == 3 .* field.^2 .- field
+                @test vec(Tarang.group_ncread(file, "vars", "mass")) ≈ [expected_integral/2, expected_integral]
+                Tarang.close!(handler)
+            end
+        end
     end
 
     @testset "Global reductions on fields" begin

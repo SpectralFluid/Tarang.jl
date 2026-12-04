@@ -74,7 +74,7 @@ end
 Create custom binning with user-specified bin edges.
 
 # Arguments
-- `bin_edges`: Vector of bin edges [k0, k1, k2, ...]. Bins are [k0,k1), [k1,k2), etc.
+- `bin_edges`: Vector of bin edges [k0, k1, k2, ...]. Each bin includes its lower edge. The final bin also includes its upper edge.
 
 # Example
 ```julia
