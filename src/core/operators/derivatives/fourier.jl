@@ -65,7 +65,8 @@ function _evaluate_distributed_fourier_derivative!(result::ScalarField, operand:
     # CRITICAL: Determine if this axis uses RFFT (only first RealFourier axis does)
     uses_rfft = _axis_uses_rfft(_field_transform_bundle(operand), axis)
     _apply_spectral_derivative_distributed!(coeff_data, basis, axis, order, dist;
-                                            uses_rfft, real_field=operand.dtype <: Real)
+                                            uses_rfft, real_field=operand.dtype <: Real,
+                                            grid_size=get_scaled_shape(operand)[axis])
 
     # Step 3: Allocate result coefficient data if needed
     if get_coeff_data(result) === nothing
@@ -140,7 +141,8 @@ Pass `uses_rfft=true` when the field's forward plan stores a half spectrum on th
 function _apply_spectral_derivative_distributed!(coeff_data::PencilArrays.PencilArray,
                                                    basis::Union{RealFourier, ComplexFourier},
                                                    axis::Int, order::Int, dist::Distributor;
-                                                   uses_rfft::Bool=false, real_field::Bool=uses_rfft)
+                                                   uses_rfft::Bool=false, real_field::Bool=uses_rfft,
+                                                   grid_size::Int=basis.meta.size)
     # Get the local data and the global index ranges for this process
     local_data = parent(coeff_data)
     pencil = PencilArrays.pencil(coeff_data)
@@ -166,7 +168,7 @@ function _apply_spectral_derivative_distributed!(coeff_data::PencilArrays.Pencil
     local_range = local_axes[axis]
     global_size = PencilArrays.size_global(coeff_data)[axis]
     deriv_mult = _cached_fourier_derivative_factors!(basis, axis, order, uses_rfft,
-                                             local_range, global_size, real_field)
+                                             local_range, global_size, real_field, grid_size)
 
     # Apply to local data along the PHYSICAL axis in parent array (accounting for permutation)
     mult_shape = ntuple(i -> i == physical_axis ? length(deriv_mult) : 1, ndims(local_data))
@@ -178,18 +180,17 @@ Cache `(im*k)^order` for the rank's owned global coefficient indices.
 """
 function _cached_fourier_derivative_factors!(basis::FourierBasis, axis::Int, order::Int,
                                       uses_rfft::Bool, local_range, global_size::Int,
-                                      real_field::Bool)::Vector{ComplexF64}
-    cache_key = (:dist_deriv_mult, order, uses_rfft, axis, local_range, global_size, real_field)
+                                      real_field::Bool, grid_size::Int=basis.meta.size)::Vector{ComplexF64}
+    cache_key = (:dist_deriv_mult, order, uses_rfft, axis, local_range, global_size, real_field, grid_size)
     return _get_basis_cache!(basis, cache_key) do
-        k_global = basis isa RealFourier && uses_rfft ?
-            wavenumbers_rfft(basis) : wavenumbers_fft(basis)
+        k_global = _fourier_grid_wavenumbers(basis, grid_size, uses_rfft)
         length(k_global) == global_size || throw(DimensionMismatch(
             "Fourier derivative axis $axis has $global_size global coefficients, " *
             "but $(typeof(basis)) and uses_rfft=$uses_rfft imply $(length(k_global))"))
         factors = ComplexF64.((im .* view(k_global, local_range)) .^ order)
         # The two signs of an even-grid Nyquist mode coincide on a real grid.
         # Their odd derivatives cancel, including along full FFT axes of an rfft.
-        n = basis.meta.size
+        n = grid_size
         nyquist = n ÷ 2 + 1
         if real_field && iseven(n) && isodd(order) && nyquist in local_range
             factors[nyquist - first(local_range) + 1] = 0
@@ -201,10 +202,11 @@ end
 function _apply_spectral_derivative_distributed!(coeff_data::AbstractArray,
                                                   basis::Union{RealFourier, ComplexFourier},
                                                   axis::Int, order::Int, dist::Distributor;
-                                                  uses_rfft::Bool=false, real_field::Bool=uses_rfft)
+                                                  uses_rfft::Bool=false, real_field::Bool=uses_rfft,
+                                                  grid_size::Int=basis.meta.size)
     # Explicit transposes return coefficients in the distributor's unpermuted
     # Z-local layout. A half spectrum has its own decomposition of mode indices.
-    n = basis.meta.size
+    n = grid_size
     global_size = basis isa RealFourier && uses_rfft ? rfft_len(n) : n
     local_range = local_indices(dist, axis, global_size)
     n_local = length(local_range)
@@ -213,12 +215,12 @@ function _apply_spectral_derivative_distributed!(coeff_data::AbstractArray,
         "but this rank owns $n_local modes ($local_range)"))
 
     multiplier = _cached_fourier_derivative_factors!(basis, axis, order, uses_rfft,
-                                              local_range, global_size, real_field)
+                                              local_range, global_size, real_field, grid_size)
     shape = ntuple(i -> i == axis ? n_local : 1, ndims(coeff_data))
     T = eltype(coeff_data)
     shaped = if is_gpu_array(coeff_data)
         _get_device_basis_cache!(basis, :dist_deriv_mult_dev, coeff_data,
-                                 axis, order, uses_rfft, real_field, local_range, shape, T) do
+                                 axis, order, uses_rfft, real_field, grid_size, local_range, shape, T) do
             reshape(convert(Vector{T}, multiplier), shape)
         end
     else

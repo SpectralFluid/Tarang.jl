@@ -1,16 +1,14 @@
 # Contributing
 
-Fork, clone, and submit PRs to `main`. Run tests with `julia --project=. -e 'using Pkg; Pkg.test()'`.
+Submit pull requests against `main`. Use four-space indentation, 92-character
+lines, `snake_case` for functions, and `CamelCase` for types.
 
-Start with [Architecture and Codebase Structure](architecture.md) for file
-ownership and the solver runtime path, and [Testing](testing.md) for the CPU,
-GPU, and MPI runners.
+[Architecture](architecture.md) maps code to its owners. [Testing](testing.md)
+lists the CPU, GPU, and MPI test commands.
 
 ## Updating the web documentation
 
-Edit published pages under `docs/src/` and add new navigation entries to
-`docs/make.jl`. Files elsewhere under `docs/`, including design plans, are not
-part of the web manual unless explicitly included.
+Edit the manual under `docs/src/` and add new pages to `docs/make.jl`.
 
 Build against this checkout from the repository root:
 
@@ -19,13 +17,10 @@ julia --project=docs -e 'using Pkg; Pkg.develop(path=pwd()); Pkg.instantiate()'
 julia --project=docs docs/make.jl
 ```
 
-Open `docs/build/index.html` to inspect the result. The Documentation workflow
-builds pull requests and publishes previews for branches in this repository.
-Pushes to `main` publish the **dev** manual at
-[spectralfluid.github.io/Tarang.jl/dev/](https://spectralfluid.github.io/Tarang.jl/dev/);
-release tags update the versioned manual and **stable** alias. A PR preview
-does not update the `main` manual.
+Open `docs/build/index.html` to preview the result. The Documentation workflow
+publishes same-repository pull request previews, `main` to the
+[development manual](https://spectralfluid.github.io/Tarang.jl/dev/), and
+release tags to the [stable manual](https://spectralfluid.github.io/Tarang.jl/stable/).
 
-**Style**: 4-space indent, 92-char lines, `snake_case` functions, `CamelCase` types.
-
-**Help**: [Issues](https://github.com/SpectralFluid/Tarang.jl/issues) | [Discussions](https://github.com/SpectralFluid/Tarang.jl/discussions)
+Report bugs in [Issues](https://github.com/SpectralFluid/Tarang.jl/issues)
+or ask questions in [Discussions](https://github.com/SpectralFluid/Tarang.jl/discussions).

@@ -18,8 +18,6 @@ CPU
 AbstractArchitecture
 ```
 
-Useful public helpers include:
-
 | Function | Purpose |
 |----------|---------|
 | `architecture(array)` | Return the array architecture |
@@ -34,7 +32,7 @@ Useful public helpers include:
 
 ## Allocation and explicit transfers
 
-Architecture-aware allocation uses the architecture as the first argument:
+Pass the architecture as the first allocation argument.
 
 ```julia
 a = zeros(arch, Float32, 128, 128)
@@ -52,8 +50,7 @@ a_device = on_architecture(arch, a_host)
 `allocate_like`, `similar_zeros`, and `copy_to_device` infer the target from an
 existing array. Each GPU package manages its own memory pool. `unsafe_free!` can release a large device buffer eagerly.
 
-Explicit output, checkpoint, gather, and architecture-conversion APIs may copy
-data to the host. GPU computation itself does not silently switch to CPU.
+Output, checkpoints, gathers, and explicit transfers may copy data to the host.
 
 ## Transform dispatch
 
@@ -66,9 +63,8 @@ data to the host. GPU computation itself does not silently switch to CPU.
 | `should_use_gpu_fft(field)` | Report whether the device path is selected |
 | `clear_gpu_workspaces!(dist)` | Release the distributor's cached local GPU transform plans and scratch buffers |
 
-For a GPU field, `:auto` and `:gpu` both remain on-device for every array size.
-`:cpu` is rejected. An unsupported transform raises an error instead of
-downloading the field and calling FFTW.
+For GPU fields, `:auto` and `:gpu` run on device at every array size.
+An unsupported layout or `:cpu` raises an error.
 
 `set_gpu_fft_min_elements!` and `gpu_fft_min_elements` are legacy CPU-field
 preference controls; they do not affect GPU fields.
@@ -106,8 +102,6 @@ both packages export a type named `CPU`.
 
 ## Distributed GPU transforms
 
-The public distributed interface includes:
-
 | Function or type | Purpose |
 |------------------|---------|
 | `check_cuda_aware_mpi()` | Check CUDA-aware MPI support |
@@ -137,8 +131,7 @@ The limited distributed Fourier–Chebyshev DCT-I path is described in
 
 GPU runtime state and solver vectors stay on the device. Coupled IVPs and linear boundary-value problems select `:cuda_sparse` on NVIDIA, `:rocm_dense` on AMD and `:metal_dense` on Apple silicon. Metal solves each mode in single precision with Metal Performance Shaders. CUDA and ROCm also support batched mode solves. GPU NonlinearBoundaryValueProblem and EigenvalueProblem solves are currently unsupported.
 
-Unsupported solver operations and factorization failures raise errors rather
-than retrying with a CPU solver.
+Unsupported operations and failed device factorizations raise errors.
 
 ## Extension boundary
 

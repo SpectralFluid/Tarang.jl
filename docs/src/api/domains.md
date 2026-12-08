@@ -1,10 +1,8 @@
 # Domains API
 
-A domain represents the spatial discretization of your problem, combining coordinate systems, spectral bases, and MPI distribution.
+A `Domain` pairs an MPI distributor with a tuple of spectral bases in coordinate order.
 
 ## Domain
-
-The domain combines multiple spectral bases and manages the spatial discretization.
 
 **Constructor**:
 ```julia
@@ -83,12 +81,12 @@ domain.bases            # Tuple: Spectral bases, sorted by axis
 domain.dim              # Int: Number of dimensions
 ```
 
-The coordinate system is reached through the distributor (`domain.dist.coordsys`) or a single
-coordinate by name with `get_coord(domain, "x")`.
+Access the coordinate system through `domain.dist.coordsys` or one coordinate
+by name with `get_coord(domain, "x")`.
 
 ### Size Information
 
-Sizes are *functions*, not fields:
+Query grid and coefficient sizes with the shape functions.
 
 ```julia
 # Global grid shape (grid points)
@@ -125,8 +123,7 @@ sizes   = map(b -> b.meta.size, domain.bases)                         # (64, 32)
 
 ### Grid Access
 
-Grids come from the bases plus the distributor, so the same call is correct in serial and
-distributed — it always returns *this rank's* slice.
+`local_grids` returns the coordinate vectors for this rank's grid.
 
 ```julia
 # All axes at once: a tuple of local 1D grid vectors
@@ -146,12 +143,9 @@ g = create_meshgrid(domain; on_device=false)
 X, Z = g["x"], g["z"]        # each of size (64, 32)
 ```
 
-!!! warning "create_meshgrid is global"
-    `create_meshgrid` builds the *global* grid arrays on every rank. Under MPI they do not match
-    the local slab of a field, so broadcasting them into field data throws `DimensionMismatch`.
-    Initialize fields from `local_grids` instead — that is correct in serial and distributed.
-
-That idiom looks like this — correct in serial and at any rank count:
+!!! note "MPI grid sizes"
+    `create_meshgrid` allocates global arrays on each rank. To initialize a
+    distributed field, broadcast over `local_grids` instead.
 
 ```julia
 function init_temperature!(T, domain)
@@ -210,8 +204,6 @@ bases = (
 domain = Domain(dist, bases)
 ```
 
-**Use cases**: Turbulence, Taylor-Green vortex, forced isotropic flow
-
 ---
 
 ### Channel Domains
@@ -230,8 +222,6 @@ bases = (
 
 domain = Domain(dist, bases)
 ```
-
-**Use cases**: Channel flow, pipe flow, boundary layers
 
 `bounds` must be a `Tuple{Float64, Float64}`: `bounds=(0.0, π)` throws a `TypeError` because `π`
 is an `Irrational`. Write `(0.0, 2π)` (already a `Float64`) or `(0.0, Float64(π))`.
@@ -257,19 +247,12 @@ bases = (
 domain = Domain(dist, bases)
 ```
 
-**Use cases**: Rayleigh-Bénard convection, atmospheric convection
-
 ---
 
 ### Non-Cartesian Domains
 
-!!! note
-    `CartesianCoordinates` is the only coordinate system implemented. `SphericalCoordinates` and
-    other curvilinear systems are planned but do not exist yet, so there is no spherical-shell or
-    polar domain, and no metric/Jacobian machinery behind `grad`, `div`, `curl`.
-
-You can still name Cartesian coordinates anything you like and mix bases freely — but the
-operators remain Cartesian; no curvature terms are added:
+Only Cartesian geometry is implemented. Renaming axes preserves the Cartesian
+operators and introduces no curvature terms.
 
 ```julia
 # Chebyshev × Fourier, with coordinates named "r" and "theta".
@@ -409,16 +392,14 @@ PencilArrays decomposes the *trailing* axes and keeps the leading axis local for
 | 3D | omitted | `(1, 2)` at 2 ranks, `(2, 2)` at 4 ranks — a **2D** mesh |
 | 3D | `(nprocs,)` | A slab mesh splitting only the last axis |
 
-A mesh whose rank equals the domain dimension decomposes *every* axis and leaves nothing local
-for the FFT. Just omit `mesh=` unless you have a specific reason to pin it.
+A mesh must leave at least one axis local for FFTs. Omit `mesh` for automatic selection.
 
 A 16×32 (Chebyshev × Fourier) domain therefore has `local_shape(domain, :g) == (16, 16)` at 2
 ranks and `(16, 8)` at 4 ranks: only the trailing Fourier axis is split.
 
 ### 2. A Chebyshev axis must come first
 
-A Chebyshev transform needs the whole axis on one rank, and the trailing axes are the decomposed
-ones — so the Chebyshev axis has to be the leading one. This reverses the serial convention:
+Put Chebyshev first so its transform can use the full axis on each rank.
 
 ```julia
 # Serial:  Domain(dist, (x_fourier, z_chebyshev))
@@ -432,9 +413,7 @@ x_basis = RealFourier(coords["x"]; size=32, bounds=(0.0, 2π))
 domain = Domain(dist, (z_basis, x_basis))
 ```
 
-Getting this wrong is a loud error, not a silent wrong answer — building a domain with the
-Chebyshev axis last on more than one rank reports that the decomposed trailing axes are
-non-Fourier and tells you to reorder the bases.
+Domain construction raises an error if the mesh splits the Chebyshev axis.
 
 ---
 
@@ -455,16 +434,13 @@ function estimate_memory(domain)
 end
 ```
 
-This counts one grid-space array per field; a solver also holds coefficient-space arrays
-(`global_shape(domain, :c)`) and per-stage timestepper workspace, so budget a few times this.
+Budget for coefficient arrays and stage workspaces in addition to grid arrays.
 
 ### Choosing a Decomposition
 
-The mesh rank is fixed by the domain (see above), so the only free choice is how the ranks are
-split across the trailing axes. The automatic mesh (`mesh=` omitted) balances that for you, and
-in practice it is the right answer. Whatever you choose, check what each rank actually got with
-`local_shape(domain, :g)` — a slab that is only one or two points thick along a decomposed axis
-spends most of its time in communication.
+On a 3D CPU domain, compare slabs that split the last axis with pencils that
+split the last two. Check `local_shape(domain, :g)` on each rank. If a local
+axis is only one or two points wide, communication can dominate the run.
 
 ---
 

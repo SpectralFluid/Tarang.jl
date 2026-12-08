@@ -1,11 +1,9 @@
 # Tutorial: Analysis and Output
 
-This tutorial covers saving simulation data and computing diagnostics in Tarang.jl.
+Record temperature, velocity, and diagnostics from a `16 × 16` periodic
+advection problem. The examples below share this setup.
 
 ## Setup
-
-Every block on this page runs against the same small periodic problem: a scalar
-temperature `T` advected by a velocity `u` on a 16×16 doubly-Fourier domain.
 
 ```julia
 using Tarang
@@ -39,13 +37,10 @@ solver = InitialValueSolver(problem, RK222(); dt=1e-3)
 
 ## File Output
 
-Output goes through a NetCDF file handler. `add_file_handler` has two methods, and
-they do **not** behave the same way in `run!`.
-
 ### Handler bound to the solver
 
-Pass the **solver**: the handler auto-registers with it, and `run!` processes it at
-its own cadence — no manual `process!` anywhere. This is the recommended form.
+Pass the solver to `add_file_handler`. `run!` processes the handler on its
+schedule and closes it when the run ends.
 
 ```julia
 handler = add_file_handler("output/snapshots", solver;
@@ -88,8 +83,6 @@ add_task!(handler_dist, T; name="temperature")
 run!(solver; stop_iteration=20, outputs=[handler_dist], progress=false)
 ```
 
-Forgetting `outputs=` is a silent no-op: the run completes and no file appears.
-
 ### Output Modes
 
 ```julia
@@ -97,21 +90,16 @@ h_gather  = add_file_handler("output/snap_gather",  solver; parallel="gather")
 h_virtual = add_file_handler("output/snap_virtual", solver; parallel="virtual")
 ```
 
-For NetCDF output, `parallel` selects the file layout in the serial case:
-`"gather"` with one process writes a single file, `output/snap_gather_s1/snap_gather_s1.nc`.
-With more than one process — in **either** mode — every rank writes its own file,
-`…_s1/…_s1_p0.nc`, `…_s1_p1.nc`, …, each holding that rank's slab: on two ranks of a
-16×16 grid, a field task is `(nwrites, 16, 8)` in each of the two files. The reduction
-tasks (`add_mean_task!` and friends) are the exception — they reduce globally, so every
-rank writes the same global result.
+In serial, `parallel="gather"` writes `output/snap_gather_s1/snap_gather_s1.nc`.
+Other modes use a rank suffix. Under MPI, each rank writes its local slab to
+a separate file in the set directory.
 
 To reassemble the per-rank files into one dataset, use `scripts/merge_netcdf.jl`.
 
 ### Output Frequency
 
-The handler owns its schedule; you do not gate it from the loop. The scheduling
-keywords are `sim_dt` (simulation time), `iter` (iterations) and `wall_dt`
-(wall-clock seconds); a write happens whenever one of them comes due.
+The handler writes when any configured cadence is due. Use `sim_dt` for
+simulation time, `iter` for iterations, or `wall_dt` for elapsed seconds.
 
 ```julia
 h1 = add_file_handler("output/snaps_simdt", solver; sim_dt=0.002)  # every 0.002 sim-time
@@ -119,10 +107,8 @@ h2 = add_file_handler("output/timeseries",  solver; iter=5)        # every 5 ite
 h3 = add_file_handler("output/wall_snaps",  solver; wall_dt=60.0)  # every 60 wall seconds
 ```
 
-If you drive the loop yourself instead of using `run!`, call `process!` each step and
-let the handler decide. Set a stop criterion on the solver first: a fresh solver has
-`stop_iteration = typemax(Int)` and `stop_sim_time = Inf`, so `proceed` is `true`
-forever and the loop below never exits. (`run!` sets these for you from its keywords.)
+In a custom loop, set a stopping criterion and call `process!` every step.
+The handler checks its own schedule.
 
 ```julia
 solver.stop_iteration = 5      # or solver.stop_sim_time = 0.01
@@ -135,8 +121,8 @@ end
 
 ### Reading the Output Back
 
-The files use NetCDF-4 **groups**, so a bare `ncread(file, "temperature")` does not
-find the variable. The groups are `vars`, `time` and `grids`:
+Read task values from the NetCDF-4 `vars` group. The other groups contain
+write times (`time`) and coordinates (`grids`).
 
 ```julia
 f = "output/snapshots_s1/snapshots_s1.nc"
@@ -197,10 +183,8 @@ add_task!(handler, T; name="T_half_sumsq", postprocess=half_sumsq)
 
 ### CFL Condition
 
-`CFL` is constructed from the **solver** (not the problem), and velocities are
-registered as `VectorField`s. Every knob is a keyword with a default:
-`initial_dt=0.01`, `cadence=1`, `safety=0.4`, `threshold=0.1`, `max_change=2.0`,
-`min_change=0.5`, `max_dt=Inf`.
+Construct `CFL` from the solver and register the velocity field.
+[Controller parameters](../api/analysis.md)
 
 ```julia
 cfl = CFL(solver; initial_dt=1e-3, cadence=5, safety=0.5,
@@ -212,16 +196,14 @@ add_velocity!(cfl, u)          # VectorField only
 run!(solver; stop_iteration=30, cfl=cfl, progress=false)
 ```
 
-`compute_timestep(cfl)` returns the proposed `dt` if you drive the loop yourself
-(`solver.dt = compute_timestep(cfl); step!(solver)`). It recomputes only every
-`cadence`-th call, and commits a change only when it exceeds `threshold` (relative),
-so the implicit LHS factorization is not rebuilt on every tiny drift.
+`compute_timestep` returns the proposed `dt`. `cadence` controls when it is
+recomputed. `threshold` suppresses small relative changes so the implicit
+solver can reuse its factorization.
 
 ### Flow Statistics
 
-MPI reductions have one trap: a reduction over a whole `PencilArray` (what
-`get_grid_data` returns when `nprocs > 1`) is **already collective**. Reduce the
-rank-local storage with `parent(...)` and do exactly one `Allreduce`:
+For a manual MPI reduction, reduce the underlying local array (`parent`) and
+call `Allreduce` once. Reductions on an entire `PencilArray` are already collective.
 
 ```julia
 using MPI
@@ -235,7 +217,7 @@ T_max = reduce_scalar(reducer, maximum(abs, Td), MPI.MAX)
 T_l2  = sqrt(reduce_scalar(reducer, sum(abs2, Td), MPI.SUM))
 ```
 
-The bundled helpers already do exactly that, and are usually what you want:
+Tarang also provides whole-field reductions.
 
 ```julia
 global_max(T)        # Float64, identical on every rank
@@ -282,12 +264,9 @@ Nu = compute_nusselt(T, u.components[2], 2pi, 0.05, 1.0)
 
 ## Energy Spectra
 
-Use the built-in `power_spectrum` — no need to hand-roll wavenumber binning. It is
-the radially-binned shell spectrum of a `ScalarField` whose axes are **all Fourier**;
-a Chebyshev axis is not supported and throws
-`Unsupported field dimensions: 2 with 1 Fourier bases`. It returns a NamedTuple
-`(k, power, bin_counts, bin_edges)`, where `k` holds the bin centres in physical
-wavenumber.
+`power_spectrum` bins scalar Fourier-mode power by wavenumber magnitude.
+Every axis must be Fourier. The result contains `k`, `power`, `bin_counts`,
+and `bin_edges`.
 
 ```julia
 ps = power_spectrum(T)                  # T::ScalarField, every axis Fourier
@@ -296,8 +275,7 @@ ps.power                                # binned power
 ps.bin_counts                           # modes per bin
 ```
 
-There is no `power_spectrum(::VectorField)` method — for a velocity field use the
-vector spectra, which return the same NamedTuple:
+For a `VectorField`, use the vector spectra, which return the same named fields.
 
 ```julia
 es = energy_spectrum(u)                 # → (k, power, bin_counts, bin_edges)
@@ -345,14 +323,9 @@ end
 
 ## Visualization Integration
 
-Tarang depends on no plotting package, so it cannot draw a figure for you. It *does*
-export `plot_1d`, `plot_2d`, `plot_vector_field` and `plot_streamlines`, but these
-**render nothing**: `plot_2d(T)` logs the data ranges and hands back a `PlotData`
-struct (`x`, `y`, `data`, labels) for you to feed to a real backend.
-
-For an actual plot, take the grid data — a plain array — and give it to whatever
-package you already use. Convert with `Array` first: under MPI `get_grid_data` returns
-this rank's `PencilArray` slab, and a plot of it is a plot of one slab only.
+`plot_1d`, `plot_2d`, `plot_vector_field`, and `plot_streamlines` prepare
+plot data for a plotting backend. To plot the grid values directly, convert
+them to an array. Under MPI each rank sees only its local slab.
 
 ```julia
 ensure_layout!(T, :g)
@@ -393,18 +366,9 @@ For a one-off save use `save_state(solver, path)`; restore it with
 `load_state!(solver, path)`. See [Checkpoint and restart](../api/io.md#Checkpoint-and-restart)
 for supported solver state, MPI layouts, and the runnable two-process example.
 
-`load_state!` writes into `solver.state` (the integrator's live fields), **not**
-the problem-variable handles — that is required, not optional:
-
-!!! warning "Your field handles alias the live state — writing into them is not inert"
-    On a freshly built solver `solver.state[1] === T`. After the first step the two are
-    distinct *objects* but they share one storage: the stepper rebinds `solver.state` to
-    its own history buffer and then re-points the problem-variable handles at that same
-    storage, so no per-step array copy happens. Between steps, reading `T` gives you the
-    current solution — and so does writing to it. A write into `T` lands in the
-    integrator's state immediately, so `T` is **not** a read-only diagnostic view:
-    perturb or reset a field deliberately, or not at all. `load_state!` writes to
-    `solver.state`, which is what keeps a restart correct.
+`load_state!` updates the integrator's live fields in `solver.state`. The
+original problem fields share that storage after stepping, so writing through
+a field handle also changes the state that will advance on the next step.
 
 ## Complete Example
 

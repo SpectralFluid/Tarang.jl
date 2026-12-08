@@ -1,17 +1,10 @@
 # Notebook: Taylor-Green Vortex
 
-This notebook demonstrates the Taylor-Green vortex, a classic benchmark for spectral codes.
+The 2D Taylor–Green vortex is an exact solution of incompressible
+Navier–Stokes. Advection vanishes, so viscosity alone sets the decay rate.
+Use it to check velocity, energy, and enstrophy against their analytic values.
 
-## Overview
-
-The two-dimensional Taylor-Green vortex is an *exact* solution of the incompressible
-Navier-Stokes equations: the nonlinear advection term is balanced identically by the pressure
-gradient, so the initial vortex array simply decays under viscosity without changing shape.
-That makes it the cleanest available check on a spectral code — the numerical answer can be
-compared against a closed-form solution at every instant.
-
-We solve it in vorticity-streamfunction form, which is how Tarang handles incompressible flow
-on a periodic (all-Fourier) domain:
+Use vorticity and streamfunction on a periodic square.
 
 ```math
 \begin{aligned}
@@ -33,8 +26,7 @@ using Printf
 using Plots
 ```
 
-Tarang initializes MPI itself when it loads, so there is no `MPI.Init()`/`MPI.Finalize()` to
-call. The script below is unchanged whether you run it serially or with `mpiexecjl`.
+Tarang initializes MPI on import by default. The same script runs in serial or under MPI.
 
 ## Parameters
 
@@ -58,9 +50,7 @@ ybasis = RealFourier(coords["y"]; size=N, bounds=(0.0, L), dealias=3/2)
 domain = Domain(dist, (xbasis, ybasis))
 ```
 
-`dealias=3/2` is the padding factor for the 3/2 rule, and it is already the default for
-Fourier bases. (Note that `dealias=2/3` would *disable* dealiasing — the factor is a padding
-ratio, not a truncation fraction.)
+The default Fourier padding factor, `dealias=3/2`, resolves quadratic products.
 
 ## Fields
 
@@ -86,8 +76,7 @@ add_equation!(problem, "u - skew(grad(ψ)) = 0")         # u = (-∂y ψ, ∂x �
 add_bc!(problem, "integ(ψ) = 0")                        # Fix the constant in ψ
 ```
 
-Parameters referenced from an equation string (`nu` here) must be registered with
-`add_parameters!` — a plain Julia global is not visible to the parser.
+Register `nu` with `add_parameters!` before referring to it in an equation.
 
 ## Analytical Solution
 
@@ -116,8 +105,8 @@ return.)
 
 ## Initial Conditions
 
-`local_grids` returns each rank's slice of the grid, so this works serially and distributed.
-The same initial condition can be set with `set!(ζ, (x, y) -> -2cos(x) * cos(y))`.
+Initialize vorticity on the coordinate vectors from `local_grids`. Each rank
+then writes its own slab.
 
 ```julia
 x, y = local_grids(dist, xbasis, ybasis)
@@ -130,8 +119,6 @@ ensure_layout!(ζ, :c)
 Only `ζ` needs initializing: `ψ` and `u` are diagnosed from it by the constraint equations.
 
 ## Diagnostic Functions
-
-Tarang ships the diagnostics, so define only the analytical reference:
 
 ```julia
 area = L^2
@@ -153,8 +140,7 @@ cfl = CFL(solver; initial_dt=0.01, cadence=10, safety=0.5, max_dt=0.05)
 add_velocity!(cfl, u)
 ```
 
-`CFL` takes the **solver**, not the problem, and `add_velocity!` takes the whole
-**`VectorField`** — there is no per-component form.
+Register the velocity `VectorField` with the solver's CFL controller.
 
 ## Simulation
 
@@ -252,8 +238,8 @@ ps = power_spectrum(ζ)
 
 ## Running in Parallel
 
-The script needs no changes to run distributed — the initial condition already uses
-`local_grids`, and `total_kinetic_energy` reduces across ranks:
+Launch the script on four ranks. The initialization uses local coordinates,
+and the energy diagnostic reduces over the domain.
 
 ```bash
 mpiexecjl --project=. -n 4 julia taylor_green.jl
@@ -264,25 +250,10 @@ roundoff (relative error ~5e-15 after 100 steps).
 
 ## The Three-Dimensional Taylor-Green Vortex
 
-The Re = 1600 three-dimensional Taylor-Green vortex is the classic transition-to-turbulence
-benchmark, and it is *not* what this notebook computes. Two things are worth being clear about:
-
-1. **It has no closed-form solution.** The exact decay above is a two-dimensional result. In
-   3D the initial vortex is not a solution of Navier-Stokes; it stretches, breaks down, and
-   the enstrophy peaks around ``t \approx 9`` before decaying. There is nothing to validate
-   against except reference data.
-
-2. **Tarang cannot currently run it.** A 3D incompressible flow needs a velocity-pressure
-   formulation (`div(u) = 0` plus `∇(p)` in the momentum equation), and on a triply periodic
-   all-Fourier domain Tarang builds no per-mode implicit solve for that constraint. The
-   assembled global matrix is singular, the timestepper warns once
-   (`IMEX RK: system matrix is singular, falling back to explicit`) and then drops *every*
-   implicit term — pressure and viscosity alike — so the run proceeds and silently produces a
-   wrong answer (the energy does not decay at all).
-
-   Per-mode tau subproblems are only built when a coupled (Chebyshev/Jacobi) direction is
-   present. So a 3D incompressible run needs at least one wall-bounded direction; see
-   `examples/ivp/rotating_rayleigh_benard_3d.jl` for a working velocity-pressure setup.
+At `Re = 1600`, the 3D Taylor–Green vortex develops vortex stretching and
+transitions to turbulence. Compare its energy and enstrophy with reference
+data. The [3D turbulence tutorial](../tutorials/ivp_3d_turbulence.md) uses a
+vorticity–vector potential formulation for a triply periodic box.
 
 ## Exercises
 

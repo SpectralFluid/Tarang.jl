@@ -1,22 +1,17 @@
 # Tutorial: 2D Rayleigh-Bénard Convection
 
-This tutorial walks through the canonical Tarang example: 2D Rayleigh-Bénard convection between two horizontal plates. The code shown here **mirrors `examples/ivp/rayleigh_benard_2d.jl` in the repository** — so you can copy-paste either and they produce the same simulation.
+Simulate Rayleigh–Bénard convection between two no-slip plates with
+`examples/ivp/rayleigh_benard_2d.jl`.
 
 ## Physical problem
 
-Rayleigh-Bénard convection is driven by heating a fluid layer from below and cooling it from above. The setup:
-
-- Horizontally periodic layer of fluid between two rigid plates
-- Bottom plate held at temperature `T = 1` (hot)
-- Top plate held at temperature `T = 0` (cold)
-- Gravity acts downward
-- No-slip velocity on both plates
-
-Above a critical Rayleigh number (`Ra_c ≈ 1708`), conduction becomes unstable and convection cells form.
+The layer is periodic horizontally, with a hot bottom (`T = 1`), a cold top
+(`T = 0`), and downward gravity. Above the critical Rayleigh number
+(`Ra ≈ 1708`), the conductive state becomes unstable.
 
 ### Governing equations (thermal-diffusive non-dimensionalization)
 
-We non-dimensionalize using the box height `H` and the thermal diffusion time `τ_κ = H² / κ`:
+Use box height `H` and thermal diffusion time `H²/κ` as units.
 
 - length scale: `H`
 - time scale: `τ_κ = H² / κ`
@@ -39,19 +34,13 @@ Dimensionless parameters:
 - **`Pr = ν/κ`** — Prandtl number (the viscous coefficient in the momentum equation)
 - **`Ra = g α ΔT H³ / (ν κ)`** — Rayleigh number (buoyancy amplitude is `Ra·Pr`)
 
-The defining feature of the thermal-diffusive time scale is that the temperature equation has **unit diffusivity** — one time unit equals one thermal diffusion time, so the onset of convection and Nusselt scaling read off naturally.
+In these units the temperature diffusivity is one.
 
-Boundary conditions:
-- `T(z=0) = 1`, `T(z=Lz) = 0` (fixed hot/cold)
-- `u(z=0) = u(z=Lz) = 0` (no-slip)
-
-Run this example in serial. Its Fourier-first domain and horizontal tau
-fields assume a local wall-normal grid.
-[Running the simulation](#Running-the-simulation)
+Run in serial so the wall-normal grid stays local. [Running the simulation](#Running-the-simulation)
 
 ### First-order reformulation
 
-For better spectral conditioning — especially at high resolution — we rewrite the second-order operators in **first-order form** using auxiliary gradient variables:
+Introduce augmented gradients for the second-order operators.
 
 ```math
 \begin{aligned}
@@ -60,7 +49,7 @@ For better spectral conditioning — especially at high resolution — we rewrit
 \end{aligned}
 ```
 
-and replace `∇²T` with `∇·∇_T` and `∇²u` with `∇·∇_u`. The equations then become:
+Use the divergences of these gradients in the temperature and momentum equations.
 
 ```math
 \begin{aligned}
@@ -70,10 +59,8 @@ and replace `∇²T` with `∇·∇_T` and `∇²u` with `∇·∇_u`. The equat
 \end{aligned}
 ```
 
-The five tau fields comprise two scalar temperature fields, two vector velocity
-fields, and the scalar pressure-gauge tau. The wall conditions supply six scalar
-rows per Fourier mode; the gauge adds one row at DC, matching seven scalar tau
-DOFs there. See the [Tau method](../pages/tau_method.md) page for the formulation.
+The walls supply six scalar constraints per Fourier mode. The pressure gauge
+adds a seventh at the zero mode. [Tau method](../pages/tau_method.md)
 
 ## Complete implementation
 
@@ -129,9 +116,7 @@ u = VectorField(domain, "u")
 
 ### Tau fields
 
-Boundary taus retain the tangential Fourier basis `(xbasis,)` and omit the
-coupled `z` direction. The spatially constant pressure-gauge tau has no bases.
-Count scalar components when balancing unknowns and constraints.
+Wall taus retain the tangential Fourier basis. The constant pressure tau has no bases.
 
 ```julia
 tau_p  = ScalarField(dist, "tau_p",  (),         Float64)
@@ -141,9 +126,8 @@ tau_u1 = VectorField(dist, coords, "tau_u1", (xbasis,), Float64)
 tau_u2 = VectorField(dist, coords, "tau_u2", (xbasis,), Float64)
 ```
 
-- **`tau_p`** is 0-D (no bases) — a gauge-fixing scalar at the DC Fourier mode only. Valid-mode filtering drops it from non-DC subproblems automatically.
-- **`tau_T1`, `tau_T2`** are scalars on `(xbasis,)` — 1 DOF per Fourier mode.
-- **`tau_u1`, `tau_u2`** are vectors on `(xbasis,)` — 1 DOF per component per Fourier mode (= 2 DOFs per mode in 2D).
+Each temperature tau adds one unknown per Fourier mode and each velocity tau adds
+two. Valid-mode filtering keeps `tau_p` only in the zero mode.
 
 ### First-order substitutions
 
@@ -156,11 +140,8 @@ grad_u = grad(u) + ez * τ_lift(tau_u1)
 grad_T = grad(T) + ez * τ_lift(tau_T1)
 ```
 
-The `lift_basis = derivative_basis(zbasis)` is the idiomatic convention (see the [Tau method](../pages/tau_method.md) page for the reason). The closure `τ_lift(A)` injects the tau field at the last Chebyshev coefficient (`-1` = last mode, wraparound-indexed).
-
-`grad_u` and `grad_T` are augmented-gradient expressions. Their tau corrections
-are solved together with the evolution-equation taus to satisfy both walls;
-they do not impose separate boundary conditions on the gradients.
+`τ_lift` inserts a tau in the last Chebyshev coefficient. The solver determines
+the gradient and evolution-equation corrections jointly from both wall conditions.
 
 ### Problem and equations
 
@@ -182,11 +163,9 @@ add_equation!(problem,
     "∂t(u) - nu*div(grad_u) + ∇(p) - buoy*T*ez + τ_lift(tau_u2) = -u⋅∇(u)")
 ```
 
-Key substitutions:
-- `trace(grad_u)` replaces `div(u)` in the continuity equation and implicitly carries the `τ_{u_1}` lift.
-- `div(grad_T)` replaces `∇²T`; `div(grad_u)` replaces `∇²u`.
-- `τ_lift(tau_T2)` and `τ_lift(tau_u2)` enter the evolution equations directly.
-  Their placement does not assign them to the top wall.
+`trace(grad_u)` includes the first velocity tau in continuity. The divergence
+terms differentiate the augmented gradients, and the second taus enter the
+evolution equations directly.
 
 ### Boundary conditions
 
@@ -198,22 +177,12 @@ add_bc!(problem, "u(z=$Lz) = 0")      # no-slip top
 add_bc!(problem, "integ(p) = 0")      # pressure gauge
 ```
 
-!!! warning "BC strings are parsed by Tarang, not by Julia"
-    The string handed to `add_bc!` is parsed by Tarang's own expression parser, which only
-    knows the problem's variables and its `add_parameters!` names — **it cannot see Julia
-    globals**. Writing `"T(z=Lz) = 0"` does not fail loudly: the parser warns
-    `Unknown variable: Lz`, builds the equation with zero output DOFs, and the run then dies
-    with a `DimensionMismatch` from the (now non-square) subproblem solve. Either interpolate
-    the Julia value into the string (`"T(z=$Lz) = 0"`, which is what is done above and expands
-    to `T(z=1.0)`), or write a literal (`"T(z=1) = 0"`).
+!!! warning "Wall locations in equation strings"
+    Tarang resolves names in the problem namespace. For a Julia variable `Lz`,
+    interpolate `"T(z=$Lz) = 0"`, register `Lz`, or use a literal such as
+    `"T(z=1) = 0"`. An unknown location can leave the system non-square.
 
-Use `add_bc!` for wall conditions. It registers the equation and tells the
-boundary-condition manager to refresh any time- or space-dependent wall data.
-
-The tau DOFs and the BC rows balance: per Fourier mode there are six tau unknowns
-(`tau_T1`, `tau_T2`, and two components each of `tau_u1`, `tau_u2`) against six BC rows
-(`T` and `u` at both walls, counting velocity components), plus the global gauge pair
-`tau_p` ↔ `integ(p)`. That balance is what makes the filtered subproblem matrix square.
+`add_bc!` registers constraints and lets the solver refresh time- or space-dependent wall data.
 
 ### Solver
 
@@ -223,7 +192,7 @@ solver = InitialValueSolver(problem, RK222(); dt=max_dt)
 @root_only diagnose(solver)
 ```
 
-`diagnose(solver)` prints a tree-style summary of the solver — domain, bases, state fields, equations, BC count, lazy RHS plan status. Useful for debugging setup problems.
+`diagnose(solver)` reports the domain, state fields, equations, constraints, and RHS plan.
 
 ### Output handler
 
@@ -234,13 +203,10 @@ add_task!(snapshots, u.components[1]; name="ux")
 add_task!(snapshots, u.components[2]; name="uz")
 ```
 
-Pass the **solver** — that form registers the handler with the solver's evaluator, so `run!`
-processes it every step with no further wiring. The other method,
-`add_file_handler(path, dist, vars)`, does *not* auto-register; a handler built that way is
-never written unless you also pass it as `run!(solver; outputs=[snapshots], …)`.
+Passing the solver to `add_file_handler` schedules the handler with `run!`.
+For `add_file_handler(path, dist, vars)`, pass `outputs=[snapshots]` to `run!`.
 
-The written file is NetCDF-4 with groups, so read tasks back out of the `vars` group rather
-than from the file root:
+Read tasks from the NetCDF `vars` group.
 
 ```julia
 f = "snapshots/snapshots_s1/snapshots_s1.nc"
@@ -269,10 +235,8 @@ cfl = CFL(solver; initial_dt=max_dt, cadence=10, safety=0.5,
 add_velocity!(cfl, u)
 ```
 
-`CFL` is constructed from the **solver** (not the problem), and `add_velocity!` takes a
-`VectorField`. Building the controller is not enough — you must hand it to `run!` with
-`cfl=cfl` (below), otherwise `solver.dt` stays pinned at its constructor value for the whole
-run.
+Register the velocity field with `add_velocity!` and pass `cfl=cfl` to `run!`
+to enable adaptive steps.
 
 ### Diagnostic callback
 
@@ -318,17 +282,10 @@ julia --project=. examples/ivp/rayleigh_benard_2d.jl
 
 ### Why this problem is serial-only
 
-The tutorial builds `Domain(dist, (xbasis, zbasis))` with the Chebyshev wall
-axis last. Under CPU MPI, PencilArrays splits that trailing grid axis, so
-domain construction rejects this basis order. A distributed channel needs a
-Chebyshev-first grid and compatible tau fields. The default compiled MPI RHS
-also requires explicit derivatives it can evaluate in the distributed
-coefficient layout. The advection here includes wall-normal derivatives.
-
-The MPI guide gives a distributed Chebyshev–Fourier example and explains
-the interpreted RHS option for explicit Chebyshev derivatives. For a
-fully periodic MPI example, see the 3D turbulence tutorial.
-[Running with MPI](../getting_started/running_with_mpi.md) · [3D Turbulence](ivp_3d_turbulence.md)
+The CPU MPI layout splits the trailing grid axis. This example puts Chebyshev
+last and uses horizontal tau fields and explicit wall-normal advection. A
+distributed channel needs a Chebyshev-first grid, compatible taus, and an RHS
+that supports those derivatives. [Running with MPI](../getting_started/running_with_mpi.md)
 
 Expected early output:
 
@@ -346,7 +303,8 @@ Starting main loop
   ...
 ```
 
-`max|T|` should stay at `≈ 1.0` throughout (pinned by the bottom-wall BC). If you see it decay to zero or stick at `2 + √2 ≈ 3.414`, that's a BC-enforcement bug — see the [Tau method](../pages/tau_method.md) troubleshooting section.
+The hot wall keeps `max|T| ≈ 1`. See Troubleshooting if it decays toward zero
+or approaches `2 + √2`.
 
 ## Physical interpretation
 
@@ -436,25 +394,20 @@ cfl = CFL(solver; initial_dt=max_dt, max_change=1.2, min_change=0.5, max_dt=max_
 add_velocity!(cfl, u)
 ```
 
-The LHS solver cache in `step_subproblem_rk!` (`sp.LHS_solvers`) is keyed by the stage
-coefficient `a_ii`, and every entry is marked dirty whenever `dt` changes — so if `dt` changes
-every step, the sparse LU is refactored every step, which is wasteful. Keeping `max_change`
-modest, and `cadence` above 1, lets CFL ride out several steps at a fixed `dt` between
-re-factorizations.
+A change in `dt` invalidates the cached stage factorizations. A CFL cadence above
+one and a modest `max_change` allow several steps to reuse them.
 
 ## Troubleshooting
 
 ### `max|T|` decays to 0
 
-Symptom: `T(z=0) = 1` BC isn't being enforced; temperature drifts toward zero.
-
-Most common cause: a missing or mis-declared tau field. Check that you have exactly one tau DOF per BC (counting vector components and gauge constraints). See the [Tau method → Common Pitfalls](../pages/tau_method.md) section.
+Check the tau count, including velocity components and the pressure gauge.
+[Tau method](../pages/tau_method.md)
 
 ### `max|T|` sticks at `2 + √2 ≈ 3.414`
 
-Symptom: RK222 is scaling the BC by `1/γ = 1/(1 − 1/√2) = 2 + √2`.
-
-Cause: the `apply_bc_override!` DAE path in `step_subproblem_rk!` isn't firing for this BC. Make sure the BC equation is classified into `sp.bc_rows` (it should be, for any `eq_size < Nz` algebraic equation). If you see this with a custom equation type, file an issue.
+This value is the RK222 factor `1/γ`. For a custom boundary equation, check that
+the solver classifies the constraint in `sp.bc_rows` and applies the stage override.
 
 ### NaN in the solution
 
@@ -474,19 +427,72 @@ Causes and fixes:
 - Reduce `Nx`, `Nz`
 - Switch to `CNAB2` or `SBDF2` (smaller LU cache than multi-stage RK443)
 
-More MPI ranks will not help here — this problem is serial-only, see
-[Running the simulation](#Running-the-simulation).
+## Short serial run
 
-## Complete script
+For a smaller calculation, use `Ra = 2 × 10⁴` on a `64 × 32` grid. A fixed
+step of `1e-4` suffices here. At `Ra = 2 × 10⁶`, use the CFL-controlled setup above.
 
-The full example is at `examples/ivp/rayleigh_benard_2d.jl` in the repository. Copy-paste either from this tutorial or from that file — they're kept in sync.
+```julia
+using Tarang
 
-## Next steps
+Lx, Lz = 4.0, 1.0
+Nx, Nz = 64, 32
+Rayleigh, Prandtl = 2e4, 1.0
 
-- **[3D Turbulence](ivp_3d_turbulence.md)** — extend to 3D with two Fourier axes
-- **[Boundary Conditions](boundary_conditions.md)** — more BC patterns, including time/space-dependent
-- **[Eigenvalue Problems](eigenvalue_problems.md)** — linear stability around the conduction profile
-- **[Tau method](../pages/tau_method.md)** — the full story on how BCs are enforced
+coords = CartesianCoordinates("x", "z")
+dist   = Distributor(coords; dtype=Float64, device=CPU())
+xbasis = RealFourier(coords["x"]; size=Nx, bounds=(0.0, Lx), dealias=3/2)
+zbasis = ChebyshevT(coords["z"]; size=Nz, bounds=(0.0, Lz), dealias=3/2)
+domain = Domain(dist, (xbasis, zbasis))
+
+p = ScalarField(domain, "p")                   # Pressure
+T = ScalarField(domain, "T")                   # Temperature
+u = VectorField(domain, "u")                   # Velocity
+
+# One tau per boundary condition, carrying the Fourier bases (one per x-mode).
+tau_p  = ScalarField(dist, "tau_p",  (), Float64)          # pressure gauge
+tau_T1 = ScalarField(dist, "tau_T1", (xbasis,), Float64)
+tau_T2 = ScalarField(dist, "tau_T2", (xbasis,), Float64)
+tau_u1 = VectorField(dist, coords, "tau_u1", (xbasis,), Float64)
+tau_u2 = VectorField(dist, coords, "tau_u2", (xbasis,), Float64)
+
+# First-order reduction: grad_X = ∇X + ẑ·lift(τ)
+ex, ez     = unit_vector_fields(coords, dist)
+lift_basis = derivative_basis(zbasis, 1)
+τ_lift(A)  = lift(A, lift_basis, -1)
+grad_u = grad(u) + ez * τ_lift(tau_u1)
+grad_T = grad(T) + ez * τ_lift(tau_T1)
+
+problem = InitialValueProblem([p, T, u, tau_p, tau_T1, tau_T2, tau_u1, tau_u2])
+add_parameters!(problem, nu=Prandtl, buoy=Rayleigh*Prandtl, ez=ez,
+                grad_u=grad_u, grad_T=grad_T, τ_lift=τ_lift)
+
+add_equation!(problem, "trace(grad_u) + tau_p = 0")                                  # continuity
+add_equation!(problem, "∂t(T) - div(grad_T) + τ_lift(tau_T2) = -u⋅∇(T)")
+add_equation!(problem, "∂t(u) - nu*div(grad_u) + ∇(p) - buoy*T*ez + τ_lift(tau_u2) = -u⋅∇(u)")
+
+# Boundary conditions go through add_bc!, never add_equation!.
+add_bc!(problem, "T(z=0) = 1")                 # hot bottom
+add_bc!(problem, "T(z=$Lz) = 0")               # cold top
+add_bc!(problem, "u(z=0) = 0")                 # no-slip
+add_bc!(problem, "u(z=$Lz) = 0")
+add_bc!(problem, "integ(p) = 0")               # pressure gauge
+
+# Conduction profile 1 - z, plus wall-damped noise to seed convection.
+x, z = local_grids(dist, xbasis, zbasis)
+fill_random!(T, "g"; seed=42, distribution="normal", scale=1e-3)
+get_grid_data(T) .*= z' .* (1.0 .- z')
+get_grid_data(T) .+= 1.0 .- z'
+ensure_layout!(T, :c)
+
+solver = InitialValueSolver(problem, RK222(); dt=1e-4)
+diagnose(solver)                               # Print solver summary
+run!(solver; stop_time=0.1, log_interval=100)
+```
+
+Check that the two walls retain their prescribed temperatures.
+
+For linear stability about the conductive state, see [Eigenvalue Problems](eigenvalue_problems.md).
 
 ## References
 

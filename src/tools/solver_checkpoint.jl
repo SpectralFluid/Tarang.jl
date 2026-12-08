@@ -185,6 +185,7 @@ zero publishes the generation after all writes and clock attributes succeed.
 """
 function save_state(solver::InitialValueSolver, path::AbstractString)
     lock(solver.checkpoint_workspace.lock) do
+        _sync_ivp_geometry!(solver)
         _save_state_locked(solver, path)
     end
 end
@@ -222,8 +223,11 @@ function _save_state_locked(solver, path)
     forcing_payload = _collectively(dist, "save_state stochastic forcing") do
         _stochastic_checkpoint_payload(solver)
     end
+    geometry = _collectively(dist, "prepare timestepper history geometry") do
+        _history_local_geometry(solver)
+    end
     history_payload = _collectively(dist, "save_state timestepper history") do
-        _timestepper_checkpoint_payload(solver)
+        _timestepper_checkpoint_payload(solver, geometry)
     end
     stem = endswith(path, ".nc") ? chop(path; tail=3) : String(path)
 
@@ -419,6 +423,7 @@ end
 
 function _load_checkpoint_state!(solver::InitialValueSolver, path::AbstractString, expected_iteration)
     lock(solver.checkpoint_workspace.lock) do
+        _sync_ivp_geometry!(solver)
         _load_checkpoint_state_locked!(solver, path, expected_iteration)
     end
 end
@@ -426,6 +431,11 @@ end
 function _load_checkpoint_state_locked!(solver, path, expected_iteration)
     isempty(solver.state) && error("load_state!: solver.state is empty; nothing to restore.")
     dist = solver.state[1].dist
+    # Fingerprinting a distributed parameter may transform a field. Complete
+    # that phase before any rank can leave the disk-read path with an error.
+    geometry = _collectively(dist, "prepare timestepper restart geometry") do
+        _history_local_geometry(solver)
+    end
 
     clock, forcing_state, filters, staged, unused, history, reseed_reason = _read_checkpoint_generation(dist, path) do path
         src = open_slab_source(path)
@@ -441,7 +451,7 @@ function _load_checkpoint_state_locked!(solver, path, expected_iteration)
         restored = Set(field.name for (field, _) in staged)
         union!(restored, filters.variables)
         unused = sort([v for v in keys(src.entries) if !(v in restored)])
-        history, reason = _prepare_timestepper_restart(solver, src, clock)
+        history, reason = _prepare_timestepper_restart(solver, src, clock, geometry)
         return (clock, forcing_state, filters, staged, unused, history, reason)
     end
 
@@ -450,7 +460,7 @@ function _load_checkpoint_state_locked!(solver, path, expected_iteration)
         # All ranks must either restore their full history or enter startup.
         if MPI.Allreduce(!isnothing(reseed_reason), MPI.LOR, dist.comm)
             history = nothing
-            isnothing(reseed_reason) && (reseed_reason = "another rank has a different decomposition")
+            isnothing(reseed_reason) && (reseed_reason = "another rank has incompatible timestepper history")
         end
     end
     _collectively(dist, "load_state! forcing and temporal filters") do

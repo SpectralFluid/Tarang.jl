@@ -444,7 +444,7 @@ end
 
 @inline function _weighted_mode(components, signed_index, ::Type{W}) where W
     i = abs(signed_index)
-    power = sum(map(a -> W(abs2(@inbounds a[i])), components))
+    power = sum(map(a -> abs2(Complex{W}(@inbounds a[i])), components))
     return signed_index < 0 ? power + power : power
 end
 
@@ -491,6 +491,18 @@ function _sum_spectrum_shells(arch::GPU, plan, components, factor)
     end
 end
 
+function _normalize_1d_shells!(spectrum, counts, edges, max_wavenumber, n, period)
+    sorted_edges = issorted(edges)
+    dc = _find_bin(0.0, edges, sorted_edges, max_wavenumber)
+    nyquist = iseven(n) ? _find_bin((2π / period) * (n ÷ 2), edges, sorted_edges, max_wavenumber) : 0
+    for i in eachindex(spectrum)
+        # Fold the two signed modes at each radius, then average those powers
+        # across the bin. DC and the even-grid Nyquist each occur only once.
+        radii = (counts[i] + (i == dc) + (i == nyquist)) ÷ 2
+        radii > 0 && (spectrum[i] /= radii)
+    end
+end
+
 function _radial_spectrum(fields::Tuple, info::WavenumberInfo, max_wavenumber, binning, factor)
     field = first(fields)
     coeffs = map(coeff_data!, fields)
@@ -507,7 +519,8 @@ function _radial_spectrum(fields::Tuple, info::WavenumberInfo, max_wavenumber, b
     end
     raw_perm = coeff isa PencilArrays.PencilArray ? Tuple(PencilArrays.permutation(coeff)) : nothing
     perm = something(raw_perm, ntuple(identity, ndims(coeff)))
-    rfft_n = _spectrum_rfft_grid_size(field, 1, first(_get_global_coeff_shape_internal(field)))
+    global_nx = first(_get_global_coeff_shape_internal(field))
+    rfft_n = _spectrum_rfft_grid_size(field, 1, global_nx)
     offset = first(_get_pencil_array_offsets_internal(field))
     arch = architecture(first(components))
     bin_edges = _build_bin_edges(binning, max_wavenumber)
@@ -531,22 +544,17 @@ function _radial_spectrum(fields::Tuple, info::WavenumberInfo, max_wavenumber, b
         MPI.Allreduce!(spectrum, MPI.SUM, field.dist.comm)
         MPI.Allreduce!(bin_counts, MPI.SUM, field.dist.comm)
     end
-    is_3d = info.kz_grid !== nothing
-
-    # Calculate bin centers
     bin_centers = _calculate_bin_centers(bin_edges, binning.mode)
-
-    # Normalize by bin counts and apply proper scaling
-    for i in 1:num_bins
-        if bin_counts[i] > 0
+    if ndims(coeff) == 1
+        n = iszero(rfft_n) ? global_nx : rfft_n
+        _normalize_1d_shells!(spectrum, bin_counts, bin_edges, max_wavenumber, n, first(info.domain_size))
+    else
+        for i in 1:num_bins
+            iszero(bin_counts[i]) && continue
             spectrum[i] /= bin_counts[i]
             k_center = bin_centers[i]
             if k_center > 0
-                if is_3d
-                    spectrum[i] *= 4π * k_center^2  # Spherical shell
-                else
-                    spectrum[i] *= 2π * k_center    # Circular shell
-                end
+                spectrum[i] *= ndims(coeff) == 3 ? 4π * k_center^2 : 2π * k_center
             end
         end
     end
@@ -594,7 +602,7 @@ function calculate_spectral_kinetic_energy(velocity::VectorField; apply_conjugat
 
     # Sum |û_i|² over all velocity components
     for component in velocity.components
-        ke_spectral .+= abs2.(coeff_data!(component))
+        ke_spectral .+= abs2.(Complex{W}.(coeff_data!(component)))
     end
 
     apply_conjugate_symmetry && _weight_real_spectrum!(ke_spectral, first_component)
@@ -920,8 +928,9 @@ function calculate_spectral_power(field::ScalarField; apply_conjugate_symmetry::
     coeff_data = coeff_data!(field)
 
     # Compute |f̂|²
-    power_spectral = similar(coeff_data, _widest_real_type(coeff_data))
-    power_spectral .= abs2.(coeff_data)
+    W = _widest_real_type(coeff_data)
+    power_spectral = similar(coeff_data, W)
+    power_spectral .= abs2.(Complex{W}.(coeff_data))
 
     apply_conjugate_symmetry && _weight_real_spectrum!(power_spectral, field)
     return power_spectral

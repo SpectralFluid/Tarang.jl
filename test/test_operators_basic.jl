@@ -414,13 +414,13 @@ end
     end
 
     @testset "evaluate_power honors requested :c layout" begin
-        # REGRESSION GUARD: power is a pointwise (grid-space) op, so it used to return a
-        # :g field even when :c was requested — leaving stale/empty coefficients. It now
-        # transforms the result to the requested layout (like add/multiply/negate).
-        rc = evaluate(Tarang.PowerOperator(f, 2.0), :c)
+        mode = ScalarField(dist, "mode", (basis,), Float64)
+        set!(mode, x -> cos(3x))
+        rc = evaluate(Tarang.PowerOperator(mode, 2.0), :c)
         @test rc isa ScalarField
         @test rc.current_layout == :c
         ensure_layout!(rc, :g)
-        @test get_grid_data(rc) ≈ Float64.(1:8) .^ 2     # round-trip is u^2
+        # The eight-point basis retains only the constant in (1 + cos(6x))/2.
+        @test get_grid_data(rc) ≈ fill(0.5, 8)
     end
 end

@@ -1,7 +1,5 @@
 # Testing
 
-Guide to running and writing tests for Tarang.jl.
-
 ## Running Tests
 
 ### Full Test Suite
@@ -12,8 +10,8 @@ julia --project=. -e 'using Pkg; Pkg.test()'
 
 ### Specific Test File
 
-Most feature test files can be included on their own. Check the file's imports
-and setup first; registry checks and runner helpers need their driver context:
+Run self-contained feature tests directly. Tests that use registry or runner
+helpers need their driver.
 
 ```bash
 julia --project=. -e 'using Test, Tarang; include("test/test_solvers.jl")'
@@ -26,8 +24,7 @@ full suite, or from a scratch environment that `Pkg.develop`s this checkout and
 adds `JLArrays`. The test directory has no standalone `Project.toml`;
 `--project=test` does not provide the package test environment.
 
-The optional and GPU groups are switched on with environment variables read by
-`test/runtests.jl`:
+Enable optional groups through environment variables read by `test/runtests.jl`.
 
 | Variable | Effect |
 |---|---|
@@ -37,8 +34,8 @@ The optional and GPU groups are switched on with environment variables read by
 
 ### With MPI
 
-The multi-rank MPI tests each run in their own MPI world, via a driver
-(CI exercises 1, 2, and 4 ranks):
+The MPI driver launches each test in its own MPI world. CI exercises one,
+two, and four ranks.
 
 ```bash
 julia --project=. test/run_mpi_ci.jl 4      # all MPI tests at 4 ranks
@@ -85,8 +82,7 @@ testset when no functional device is present.
 
 ## Test Structure
 
-There is no hand-maintained list of test files in the runner. `test/file_lists.jl`
-is the single registry, and every driver reads it:
+`test/file_lists.jl` defines the test groups used by the runners.
 
 | List | Run by |
 |---|---|
@@ -108,8 +104,6 @@ checkout containing the tests.
 | Distributed restart | `test_mpi_checkpoint_restart.jl`: multi-rank checkpoint and forcing restoration |
 | LES closures | `test_les_models.jl`: CPU/CUDA comparisons with independent tensor contractions |
 | AMD numerical range | `les_range_helpers.jl`: analytic small/large-gradient cases, 2D/3D, Float32/Float64, both clipping modes; shared by `test_les_models.jl` and `test_les_models_gpu_compat.jl` for CPU, CUDA, and JLArrays |
-
-A skipped CUDA test does not verify hardware execution.
 
 Beyond feature tests, several files are *ratchets* that pin a population the
 codebase must not grow — `test_layout_discipline_ratchet.jl`,
@@ -140,17 +134,13 @@ behavior makes the relevant assertion fail.
 
 ## Documentation code is tested
 
-`test_webdocs_code.jl` parses every Julia, Bash, TOML, and Dockerfile fence under
-`docs/src` on every run. A fence that does not parse fails the suite, so
-pseudo-code belongs in a `text` fence. With `TARANG_RUN_WEBDOCS_EXAMPLES=true`
-the self-contained Julia examples (fences containing `using Tarang`) are also
-executed in fresh temporary directories; `TARANG_WEBDOCS_FILTER` narrows the run
-to matching files.
+`test_webdocs_code.jl` checks Julia, Bash, TOML, and Dockerfile blocks in
+`docs/src`. Set `TARANG_RUN_WEBDOCS_EXAMPLES=true` for self-contained CPU
+examples or `TARANG_RUN_WEBDOCS_MPI_EXAMPLES=true` for MPI examples.
 
 ## Writing Tests
 
-Use self-contained setup and compare numerical results with an independent
-reference. For example, this Fourier round-trip checks a nonconstant field:
+Check numerical results against an independent reference, as in this Fourier round trip.
 
 ```julia
 using Test, Tarang
@@ -183,8 +173,6 @@ end
 
 ## Test Coverage
 
-Collect coverage while running the suite:
-
 ```bash
 julia --project=. -e 'using Pkg; Pkg.test(coverage=true)'
 ```
@@ -207,8 +195,7 @@ CUDA hardware tests run on **Buildkite**, defined in `.buildkite/pipeline.yml`:
 
 - a single-GPU job (`test/run_gpu_ci.jl`) on Julia 1.10/1.11/1.12.
 
-Because CUDA is a *weak* dependency — which keeps CPU installs lean — that job
-`Pkg.add`s CUDA before running instead of using the standard package test target.
+The Buildkite job installs CUDA, an optional dependency, before running device tests.
 
 The multi-GPU NCCL step is disabled in `.buildkite/pipeline.yml`. It requires
 an agent with two physical GPUs and a `multigpu=true` tag. Its test files remain
@@ -232,7 +219,7 @@ The agent must also carry a `cuda` tag, since the step requires `cuda: "*"`:
 buildkite-agent start --tags "queue=default,cuda=true"
 ```
 
-Without matching queue and CUDA tags, the job remains queued.
+Jobs require an agent matching both queue and CUDA tags.
 
 ### When it runs
 

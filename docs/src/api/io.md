@@ -1,6 +1,6 @@
 # I/O API
 
-File input/output for simulation data.
+Write NetCDF output, merge MPI slabs, and restart simulations from checkpoints.
 
 ## NetCDF Output
 
@@ -16,12 +16,8 @@ Tarang.NetCDFFileHandler
 Tarang.add_file_handler
 ```
 
-There are two ways to create a handler, and they behave differently.
-
-**Solver form (recommended).** The handler is registered with the solver, so `run!`
-processes it every step and closes it at the end. It also takes its time metadata
-(`sim_time`, `iteration`, `dt`) from the solver, so the `sim_dt`/`iter` cadence works
-and every record is stamped with the simulation time:
+Pass the solver to register the handler's clock and schedule. `run!` processes
+the handler each step and closes it at the end.
 
 ```julia
 handler = add_file_handler("snapshots", solver; sim_dt=0.002, max_writes=100)
@@ -29,10 +25,8 @@ add_task!(handler, T; name="T")
 run!(solver; stop_iteration=6, progress=false)   # writes at sim_time 0, 0.002, 0.004, 0.006
 ```
 
-**Distributor form.** Pass `solver=solver` to supply the clock and pass the
-handler in `outputs=` so that `run!` calls it. In a manual loop, you can instead
-supply the clock explicitly with `process!(handler, solver)`. Without either
-source of clock metadata, `process!(handler)` uses iteration and time zero.
+With a distributor, pass `solver=solver` for the clock and `outputs=[handler]`
+to `run!` for scheduling. In a manual loop use `process!(handler, solver)`.
 
 ```julia
 handler = add_netcdf_handler(
@@ -113,8 +107,8 @@ reports unresolved names when the task is added.
 add_task!(handler, field; name="field_name")
 ```
 
-With postprocessing — `postprocess` receives the task's data array (this rank's slab) and
-its return value is what gets written, so the written shape follows from it:
+`postprocess` receives the rank-local data array. Its return value determines
+the saved data and shape.
 
 ```julia
 using Statistics
@@ -133,9 +127,7 @@ add_task!(handler, field;
 Tarang.add_profile_task!
 ```
 
-Add a task that reduces the field to a 1D profile: the mean over every dimension *except*
-`dim`. The keyword is `dim` (singular) and it names the dimension to **keep** — either an
-axis index or a coordinate symbol.
+Keep axis `dim` and average over every other axis to write a 1D profile.
 
 ```julia
 # z-profile: mean over x, keep z
@@ -157,8 +149,7 @@ rank writes the complete profile after combining contributions from its local sl
 Tarang.add_mean_task!
 ```
 
-Add a task that computes mean values. With `dims` it averages over those dimensions;
-without `dims` it writes the single whole-domain mean (MPI-aware — combined across ranks).
+Use `dims` to select axes to average over. Omit it for an MPI-aware whole-domain mean.
 
 ```julia
 add_mean_task!(handler, field; name="field_mean")                 # scalar, whole domain
@@ -361,12 +352,8 @@ Reset the handler state.
 
 ## File Merging
 
-Under MPI each rank writes its own slab into its own file (see Parallel I/O below).
-Merging is the post-processing step that stitches those per-rank files back into one file
-holding the global field. It is a *serial* post-processing step: run it after the
-simulation, from the handler's output directory (the one that contains `<name>_s<set>/`).
-In a serial run there is nothing to merge — merging reports "No processor files found"
-and returns `false`.
+Each MPI rank writes its local slab. Merge these files after the run to
+reconstruct the global dataset.
 
 ### NetCDFMerger
 
@@ -410,7 +397,7 @@ match, or read the replicated values directly from one processor file.
 Tarang.merge_files!
 ```
 
-The lower-level call: build a `NetCDFMerger` yourself and run it.
+For lower-level control, construct a `NetCDFMerger`.
 
 ---
 
@@ -438,8 +425,8 @@ find_mergeable_handlers(".")                    # Dict("snapshots" => [1], "anal
 batch_merge_netcdf(["snapshots", "analysis"])   # Dict("snapshots" => true, "analysis" => true)
 ```
 
-Called from the wrong directory it finds nothing, warns `No processor files found for
-merging`, and returns `false` for every handler.
+If the working directory contains no matching processor files, the merger
+warns and returns `false` for each missing handler.
 
 ---
 
@@ -500,9 +487,8 @@ Tarang.lambdify_functions
 
 ### Using NetCDF.jl
 
-Output files are **NetCDF-4 with groups**, so the task data is not at the file root: a
-plain `NetCDF.ncread(file, "T")` fails with *"does not have a variable named T"*, and
-`ncinfo` lists no variables. Read through the group helpers instead:
+Read task arrays from the NetCDF-4 `vars` group. Times and coordinates are in
+`time` and `grids`.
 
 ```julia
 using Tarang, NetCDF
@@ -622,21 +608,20 @@ For a final save without registering a writer, use
 `run!(solver; stop_iteration=250, checkpoint_at_end=true)`. The default
 path is `checkpoint.nc` in serial or the `checkpoint/` directory under MPI.
 
-Recreate callbacks and output handlers in the new process. Iteration-based
-callbacks keep their cadence. Time-based callback intervals start again at the
-restored simulation time. For diagnostic files
-that should continue in the same directory, recreate their handlers with
-`mode="append"`. During pickup, `run!` skips the initial output snapshot and
-preserves committed records that extend past the checkpoint. New records begin
-once both the simulation time and iteration advance past the last saved record.
-Wall-time output continues counting from the elapsed time in that record. For a `CFL` controller
-passed to `run!` throughout a run, pickup resumes the saved timestep and
-iteration cadence. Re-register `ExponentialMean` and `ButterworthFilter` with the
-same names, source variables and settings. Pickup restores their current and
-previous accumulators, including the Butterworth auxiliary field, across rank-count
-changes. Older checkpoints without filter data start these filters at zero and
-emit a warning. The application manages custom filters, external controllers and
-state held inside user callbacks.
+Recreate the callbacks and output handlers in the new process.
+
+- Iteration callbacks keep their cadence. Time-based callbacks restart their
+  intervals at the restored simulation time. A `CFL` controller passed to
+  `run!` throughout resumes its saved timestep and iteration cadence.
+- Use `mode="append"` to continue diagnostic files. Pickup skips the initial
+  snapshot and preserves later committed records. Writing resumes once both
+  time and iteration exceed the last record. Wall-time output resumes from
+  that record's elapsed time.
+- Re-register `ExponentialMean` and `ButterworthFilter` with the same names,
+  sources, and settings. Their current and previous accumulators, including
+  the Butterworth auxiliary field, survive rank-count changes. Older
+  checkpoints without filter data issue a warning and start the filters at zero.
+  Restore custom filters, external controllers, and callback state yourself.
 
 To try a restart in two separate Julia processes, run the following commands
 from the repository root:
@@ -707,19 +692,16 @@ that startup the trajectory can differ from an uninterrupted run.
 
 ## Field-level save and load
 
-`save_field` and `load_field!` write and read a single `ScalarField`. They are
-the layer `save_state`/`load_state!` are built on, and are useful on their own
-for dumping one field outside the solver's checkpoint cadence.
+`save_field` and `load_field!` write and restore a single `ScalarField`
+independently of the checkpoint schedule.
 
 ```julia
 save_field(u, "dumps/u", "u")       # -> "dumps/u.nc"; stores the variable "u"
 load_field!(v, "dumps/u", "u")      # v must have the same global shape
 ```
 
-The signature is `save_field(field, filename, dataset_name="field")` and
-`load_field!(field, filename, dataset_name="field")`. `dataset_name` is the
-NetCDF variable name, so several fields can share one file — which is exactly
-how a `VectorField`'s components are stored:
+The optional `dataset_name` defaults to `"field"`. Use distinct names to store
+multiple fields or vector components in one file.
 
 ```julia
 for (i, component) in enumerate(w.components)
@@ -748,8 +730,7 @@ commit metadata.
 
 ## Parallel I/O
 
-There is no gather-to-rank-0 write path. On more than one rank **every rank writes its own
-file**, containing its own slab:
+Every MPI rank writes its local slab to a separate file.
 
 ```
 snapshots/snapshots_s1/snapshots_s1_p0.nc    # rank 0's slab, e.g. (writes, 16, 8)
@@ -768,8 +749,7 @@ otherwise the file is named `..._p<rank>.nc`. It does not move data between rank
 
 ### File Naming
 
-Each file set lives in its own directory, and sets are numbered sequentially — a new set
-starts once `max_writes` writes have landed in the current one:
+A new numbered set starts after `max_writes` records.
 
 ```
 snapshots/snapshots_s1/snapshots_s1.nc   # first set

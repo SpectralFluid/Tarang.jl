@@ -1,6 +1,6 @@
 # Domains
 
-Domains combine spectral bases with the MPI distributor to define the computational space.
+A domain assigns one spectral basis to each axis and distributes the grid across ranks.
 
 ## Creating a Domain
 
@@ -19,10 +19,8 @@ z_basis = ChebyshevT(coords["z"]; size=16, bounds=(0.0, 1.0))
 domain = Domain(dist, (x_basis, z_basis))
 ```
 
-Leave `mesh=` off the `Distributor` unless you have a reason to set it: the mesh is chosen
-automatically from the number of MPI ranks, and the automatic choice is the one that works
-(see [Mesh Selection](#Mesh-Selection) below). Under MPI a Chebyshev axis must come *first*
-in the basis tuple; see [Domain Decomposition](#Domain-Decomposition).
+Omit `mesh` for automatic [mesh selection](#Mesh-Selection). For CPU MPI
+mixed transforms, keep the Chebyshev axis local. [Domain decomposition](#Domain-Decomposition)
 
 ## Domain Properties
 
@@ -39,12 +37,11 @@ grid_spacing(domain)        # Per-axis spacing -> [0.19634954, 0.01092620]
 volume(domain)              # Domain volume    -> 6.283185307179586
 ```
 
-Shapes are *functions*, not fields: `Domain` itself only stores `dist`, `bases` and `dim`.
+Query shapes with `global_shape` and `local_shape`. A `Domain` stores `dist`, `bases`, and `dim`.
 
 ## Quick Domain Creation
 
-Tarang provides convenience constructors for common domain types. Each returns a single
-`Domain`; the distributor is available as `domain.dist`.
+The convenience constructors return a `Domain`. Its distributor is `domain.dist`.
 
 ### Periodic Box
 
@@ -71,10 +68,8 @@ domain = ChannelDomain3D(64, 64, 32; Lx=4π, Ly=2π)
 `ChannelDomain3D` centers its walls at `z = -Lz/2` and `z = Lz/2`.
 The default `Lz=2` gives the interval `[-1, 1]`.
 
-Both channel constructors put the Chebyshev axis **last**, so they are **serial-only**:
-under MPI they fail at construction with the "reorder your bases" error described in
-[Domain Decomposition](#Domain-Decomposition). For a distributed channel, assemble the
-domain by hand with the Chebyshev axis first.
+The channel constructors put Chebyshev last and support serial runs. For a
+distributed channel, construct a Chebyshev-first domain. [Domain decomposition](#Domain-Decomposition)
 
 ### Chebyshev Box
 
@@ -83,9 +78,7 @@ domain by hand with the Chebyshev axis first.
 domain = ChebyshevDomain(64, 64; bounds=((0.0, 1.0), (0.0, 2.0)))
 ```
 
-A pure-Chebyshev domain is serial-only as well; on more than one process it errors with
-*"MPI parallelization is not supported for pure Chebyshev domains"*. Distributed runs need at
-least one Fourier axis to decompose.
+A pure-Chebyshev domain also requires one rank.
 
 ## Working with Domains
 
@@ -174,7 +167,7 @@ ensure_layout!(field, :g)
 current_layout = field.current_layout  # :g or :c
 ```
 
-The round trip is exact to roundoff (measured `4.4e-16` on a 32×16 Fourier–Chebyshev field).
+The transform round trip recovers the field to roundoff.
 
 ## Domain Decomposition
 
@@ -196,9 +189,8 @@ Process 2: x ∈ 1:32, y ∈  9:12
 Process 3: x ∈ 1:32, y ∈ 13:16
 ```
 
-Because the decomposed axes are the trailing ones, and a Chebyshev axis cannot be
-decomposed (its DCT needs the whole axis on each rank), **a Chebyshev axis must be the first
-axis under MPI**:
+Keep the Chebyshev axis local for its cosine transform. Placing it first
+works for a 2D slab or a 3D pencil.
 
 ```julia
 # Under MPI: Chebyshev first, Fourier after
@@ -209,8 +201,7 @@ x_basis = RealFourier(coords["x"]; size=16, bounds=(0.0, 2π))
 domain  = Domain(dist, (z_basis, x_basis))
 ```
 
-A Chebyshev axis placed last raises a clear error at `Domain` construction rather than
-producing a wrong answer:
+Domain construction rejects a mesh that splits the Chebyshev axis.
 
 > MPI mixed Fourier-Chebyshev: the decomposed (trailing) axis/axes [2] are non-Fourier …
 > Reorder your bases so the Chebyshev axis comes BEFORE the Fourier axes
@@ -231,8 +222,7 @@ rng = Tarang.local_indices(dist, axis, global_size)   # a UnitRange, e.g. 9:16
 start_idx, end_idx = first(rng), last(rng)
 ```
 
-`local_indices` returns a *range*. Do not write `start_idx, end_idx = Tarang.local_indices(…)`:
-Julia would destructure the range element-wise and silently bind `(1, 2)`.
+`Tarang.local_indices` returns a range. Use `first` and `last` for its endpoints.
 
 The same information is available straight from the array under MPI:
 
@@ -252,22 +242,10 @@ coords = CartesianCoordinates("x", "y", "z")
 # grad/∇, div, curl, lap/Δ in standard form
 ```
 
-`dx`, `dy`, `dz` are **not** derivative operators. The parser does not know them, and it warns
-`Unknown variable: dx` / `Unknown function in expression: dx` at parse time. What happens next
-depends on which side of the equation the term sits on:
+Write coordinate derivatives as `∂x(u)`, `∂y(u)`, or `∂z(u)`. The parser
+warns about unknown names such as `dx`.
 
-- on the explicit right-hand side, the first timestep aborts with
-  `UnrecognizedRHSExpression: dx(u) … Aborting rather than silently dropping the term`;
-- on the implicit left-hand side, the term is **silently dropped** — the solver runs and
-  returns exactly the answer it would have given had you never written the term.
-
-Take the parse-time warning seriously; write `∂x`.
-
-### Future Support
-
-Spherical and cylindrical coordinates are not implemented — `SphericalCoordinates` and
-`CylindricalCoordinates` do not exist. `CartesianCoordinates` is currently the only
-coordinate system.
+Only Cartesian coordinates are implemented.
 
 ## Performance Considerations
 

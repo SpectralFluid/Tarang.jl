@@ -160,6 +160,46 @@ end
         @test isapprox(g, bvp_u_exact.(zc); rtol=1e-8, atol=1e-9)
     end
 
+    @testset "Indexed field forcing in a Poisson solve" begin
+        coords = CartesianCoordinates("z")
+        dist = Distributor(coords)
+        basis = ChebyshevT(coords["z"]; size=8, bounds=(-1.0, 1.0))
+        u = ScalarField(dist, "u", (basis,), Float64)
+        f = ScalarField(dist, "f", (basis,), Float64)
+        set!(f, z -> 3 + z)
+        a, b = (ScalarField(dist, name, (), Float64) for name in ("a", "b"))
+        p = LinearBoundaryValueProblem([u, a, b])
+        db = derivative_basis(basis, 2)
+        add_parameters!(p; f, l1=lift(a, db, -1), l2=lift(b, db, -2))
+        add_equation!(p, "Δ(u) + l1 + l2 = f[1]")
+        add_bc!(p, "u(z=-1) = 0")
+        add_bc!(p, "u(z=1) = 0")
+        solve!(BoundaryValueSolver(p))
+        @test u["g"] ≈ Tarang.local_grid(basis, dist, 1).^2 .- 1 atol=1e-12
+    end
+
+    @testset "Polynomial forcing and Jacobi coefficient normalization" begin
+        coords = CartesianCoordinates("z")
+        dist = Distributor(coords)
+        for basis in (ChebyshevT(coords["z"]; size=12, bounds=(0.0, 1.0)),
+                      Jacobi(coords["z"]; a=-0.5, b=-0.5, size=12, bounds=(0.0, 1.0)))
+            dom = Domain(dist, (basis,))
+            u, f = ScalarField(dom, "u"), ScalarField(dom, "f")
+            set!(f, z -> z)
+            tau1 = ScalarField(dist, "tau1", (), Float64)
+            tau2 = ScalarField(dist, "tau2", (), Float64)
+            lb = derivative_basis(basis, 2)
+            prob = LinearBoundaryValueProblem([u, tau1, tau2])
+            add_parameters!(prob; f, l1=lift(tau1, lb, -1), l2=lift(tau2, lb, -2))
+            add_equation!(prob, "Δ(u) + l1 + l2 = f^2")
+            add_bc!(prob, "u(z=0) = 0")
+            add_bc!(prob, "u(z=1) = 0")
+            solve!(BoundaryValueSolver(prob))
+            z = Tarang.local_grid(basis, dist, 1.0)
+            @test u["g"] ≈ (z.^4 .- z) ./ 12 atol=1e-12
+        end
+    end
+
     # REGRESSION GUARD: high Fourier modes in steady solvers. The subsystem build
     # used to collapse every nonzero mode onto a single {0,1} representative
     # (compute_matrix_group saw matrix_dependence=false on separable axes), so any

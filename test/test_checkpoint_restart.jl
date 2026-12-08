@@ -527,6 +527,37 @@ end
     end
 end
 
+@testset "CNAB2 pickup checks the actual forcing field" begin
+    function forced_model(rate; wrapped=false)
+        dom = PeriodicDomain(8)
+        u, force = ScalarField(dom, "u"), ScalarField(dom, "force")
+        set!(u, 0.)
+        set!(force, rate)
+        p = InitialValueProblem([u])
+        forcing = wrapped ? Tarang.MultiplyOperator(Tarang.ConstantOperator(1.), force) : force
+        add_parameters!(p; forcing)
+        add_equation!(p, "dt(u) = forcing")
+        return InitialValueSolver(p, CNAB2(); dt=0.1), u, force
+    end
+    for wrapped in (false, true)
+        writer, _, force = forced_model(1.; wrapped)
+        foreach(_ -> step!(writer), 1:3)
+        coeff_data!(force)
+        path = save_state(writer, joinpath(mktempdir(), "forced"))
+        @test force.current_layout === :c
+        same, u, _ = forced_model(1.; wrapped)
+        load_state!(same, path)
+        @test same.timestepper_state !== nothing
+        step!(same)
+        @test all(≈(0.4), grid_data!(u))
+        changed, v, _ = forced_model(0.; wrapped)
+        @test_logs (:warn, r"re-seeds") load_state!(changed, path)
+        @test changed.timestepper_state === nothing
+        step!(changed)
+        @test all(≈(0.3), grid_data!(v))
+    end
+end
+
 @testset "legacy checkpoints reseed with a scheme-specific warning" begin
     mktempdir() do dir
         donor = _decay_solver(RK222())
@@ -847,4 +878,28 @@ end
     @test_throws ErrorException save_field(a.state[1], link)
     @test islink(link)
     @test read(joinpath(target, "linked_p0.nc"), String) == "previous data"
+end
+
+@testset "Checkpoint history includes constants in operator-valued forcing" begin
+    function weighted_model(weight)
+        domain = PeriodicDomain(8)
+        u, f = ScalarField(domain, "u"), ScalarField(domain, "f")
+        set!(u, 0.)
+        set!(f, 1.)
+        problem = InitialValueProblem([u])
+        forcing = Tarang.parse_expression("$weight * f", Dict{String,Any}("f" => f))
+        add_parameters!(problem; forcing)
+        add_equation!(problem, "dt(u) = forcing")
+        return InitialValueSolver(problem, CNAB2(); dt=0.1), u
+    end
+    writer, _ = weighted_model(1.0)
+    foreach(_ -> step!(writer), 1:3)
+    file = save_state(writer, joinpath(mktempdir(), "weighted"))
+    for weight in (0., 1.)
+        reader, u = weighted_model(weight)
+        load_state!(reader, file)
+        @test (reader.timestepper_state === nothing) == iszero(weight)
+        step!(reader)
+        @test all(≈(0.3 + 0.1weight), grid_data!(u))
+    end
 end

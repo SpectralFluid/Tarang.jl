@@ -44,6 +44,73 @@ _gather(u) = (gd = get_grid_data(u);
     dom = Domain(dist, (zb, xb))
     lb  = derivative_basis(zb, 1)
 
+    @testset "An incompatible Fourier mode aborts the steady solve on every rank" begin
+        u, f = ScalarField(dom, "u"), ScalarField(dom, "f")
+        set!(u, 7.)
+        set!(f, (z,x) -> 1 + cos(x))
+        a, b = (ScalarField(dist, name, (), Float64) for name in ("a","b"))
+        prob = LinearBoundaryValueProblem([u,a,b])
+        add_parameters!(prob; f, l1=lift(a,lb,-1), l2=lift(b,lb,-2))
+        add_equation!(prob, "lap(u) + l1 + l2 = f")
+        add_bc!(prob, "d(u,z)(z=0) = 0")
+        add_bc!(prob, "d(u,z)(z=2) = 0")
+        solver = BoundaryValueSolver(prob)
+        @test_throws Exception solve!(solver)
+        @test all(≈(7.), get_local_data(grid_data!(u)))
+        set!(f, (z,x) -> cos(x))
+        solve!(solver)
+        expected = ScalarField(dom, "expected")
+        set!(expected, (z,x) -> -cos(x))
+        @test get_local_data(grid_data!(u)) ≈ get_local_data(grid_data!(expected)) atol=1e-11
+    end
+
+    @testset "An indexed forcing field uses a global grid point on every rank" begin
+        u, src = ScalarField(dom, "u"), ScalarField(dom, "src")
+        set!(src, (z,x) -> 2 + cos(x))
+        a, b = (ScalarField(dist, name, (), Float64) for name in ("a","b"))
+        p = LinearBoundaryValueProblem([u,a,b])
+        add_parameters!(p; src, l1=lift(a,lb,-1), l2=lift(b,lb,-2))
+        add_equation!(p, "lap(u) + l1 + l2 = src[1,1]")
+        add_bc!(p, "u(z=0) = 0")
+        add_bc!(p, "u(z=2) = 0")
+        solve!(BoundaryValueSolver(p))
+        sz = Tarang._native_grid(zb, 1) .+ 1
+        @test maximum(abs.(get_local_data(grid_data!(u)) .- 1.5 .* sz .* (sz .- 2))) < 1e-11
+        # Linear indexing can select a point owned by the last rank.
+        sample = Tarang.parse_expression("src[$(Nz*Nx)]", p.namespace)
+        @test evaluate(sample, :c) ≈ 2 + cos((Nx-1)*2π/Nx)
+    end
+
+    @testset "Compiled Fourier forcing broadcasts a grid sample across ranks" begin
+        periodic = PeriodicDomain(8, 8)
+        u, f = ScalarField(periodic, "u"), ScalarField(periodic, "f")
+        set!(f, (x,y) -> 2 + cos(y))
+        p = InitialValueProblem([u])
+        add_parameters!(p; f)
+        add_equation!(p, "dt(u) = f[2,5]")
+        s = InitialValueSolver(p, RK111(); dt=0.1)
+        step!(s)
+        @test all(≈(0.1), get_local_data(grid_data!(u)))
+    end
+
+    @testset "Distributed algebraic forcing accepts local and replicated grids" begin
+        periodic = PeriodicDomain(8, 8)
+        samples = [Float64(i + 3j) for i in 1:8, j in 1:8]
+        for replicated in (false, true)
+            u, p = ScalarField(periodic, "u"), ScalarField(periodic, "p")
+            grid = PencilArrays.global_view(grid_data!(p))
+            f = replicated ? samples : [samples[I] for I in CartesianIndices(grid)]
+            ivp = InitialValueProblem([u,p])
+            add_parameters!(ivp; f)
+            add_equation!(ivp, "dt(u) = 0")
+            add_equation!(ivp, "p = f")
+            solver = InitialValueSolver(ivp, RK111(); dt=0.1)
+            step!(solver)
+            actual = PencilArrays.global_view(grid_data!(p))
+            @test all(I -> actual[I] ≈ samples[I], CartesianIndices(actual))
+        end
+    end
+
     @testset "NCC inspection uses global logical axes" begin
         coefficient = ScalarField(dom, "coefficient")
         ensure_layout!(coefficient, :g)

@@ -1,10 +1,6 @@
 # Tutorial: Boundary Conditions
 
-This tutorial covers the different types of boundary conditions available in Tarang.jl and how to apply them effectively using the tau method with explicit tau fields.
-
-## Overview
-
-Boundary conditions (BCs) are essential for well-posed PDE problems. Tarang.jl supports:
+Choose the boundary condition from the quantity prescribed at the wall.
 
 - **Dirichlet**: Specify field value at boundary
 - **Neumann**: Specify derivative at boundary
@@ -13,34 +9,14 @@ Boundary conditions (BCs) are essential for well-posed PDE problems. Tarang.jl s
 
 ## The Tau Method Approach
 
-Tarang.jl uses an explicit tau-method approach for handling boundary conditions. Users must **explicitly create tau fields** and add them to equations using the `lift()` operator.
+For bounded directions, include the wall constraints and their tau unknowns
+when assembling the problem.
 
-### Why Explicit Tau Fields?
+1. Add one scalar tau degree of freedom per scalar constraint. A vector wall condition contributes one row per component.
+2. Include the taus in the problem's field list and lift the boundary taus into the implicit equations.
+3. Register the constraints with `add_bc!`. The solver determines all tau values jointly.
 
-1. **Clarity**: The mathematical structure is visible in your code
-2. **Flexibility**: Full control over tau placement
-3. **Debugging**: Easy to inspect tau field values
-4. **Consistency**: Matches the mathematical formulation
-
-### Required Steps
-
-For any problem with non-periodic boundary conditions:
-
-1. **Create tau fields** — one scalar tau DOF per scalar constraint row (a BC on a
-   `VectorField` contributes one row per component, so it needs a `VectorField` tau)
-2. **Add tau fields to the problem** — include them in the field list
-3. **Add lift() terms to equations** — place tau contributions at specific modes
-4. **Specify boundary conditions** — add the algebraic constraint rows. Tau columns and
-   BC rows couple through the assembled matrix, not through a name-based link between a
-   BC and "its" tau field
-
-Because there is no name-based pairing, the thing that keeps the system square is a
-**count**. Every variable you declare must be matched by an equation or a BC; Tarang
-checks this and rejects the problem otherwise. A tau field that you declare but never
-lift into an equation is an error, not a harmless extra.
-
-The wording of that rejection depends on the problem type, because a BVP is allowed to
-carry extra equations (its BCs) while an InitialValueProblem is not:
+Validation counts both bulk equations and constraints.
 
 | problem | check | message |
 |---|---|---|
@@ -49,15 +25,9 @@ carry extra equations (its BCs) while an InitialValueProblem is not:
 
 ## Complete Example: Poisson Equation
 
-Let's solve the Poisson equation $\nabla^2 u = -2$ with Dirichlet BCs `u = 0` on
-both `z` walls. This is a verified, runnable LinearBoundaryValueProblem; the analytic solution is
-`u = z(Lz - z)` and the solver reproduces it to machine precision.
-
-The tau method needs **one tau variable per boundary condition**. Each tau is
-lifted into the bulk equation with `lift(tau, derivative_basis(z_basis, 2), -k)`
-and registered as a parameter via `add_parameters!`. The lift order index `-1`
-targets the last coefficient row and `-2` the second-to-last; a 2nd-order problem
-therefore uses two taus at orders `-1` and `-2`.
+Solve ``\nabla^2u=-2`` with `u=0` at both walls. The two direct lifts use the
+second-derivative basis and coefficient indices `-1` and `-2`. The exact
+solution is `u = z(Lz - z)`.
 
 ```julia
 using Tarang
@@ -101,11 +71,8 @@ ensure_layout!(u, :g)   # solve! writes coefficients; switch to grid space to re
 The solution matches `z(1 - z)` at every grid point to `1.4e-16`, and both walls
 come out at exactly `0.0`.
 
-!!! note "1D pure-Chebyshev BVP"
-    The example above keeps a Fourier `x` axis, but a pure single-axis Chebyshev
-    BVP (no Fourier) also works — drop the `x` axis and define the `tau` variables
-    on `()`. The solver builds one coupled tau subproblem over the Chebyshev
-    spectrum.
+For a single Chebyshev axis, drop the Fourier direction and define both taus
+on `()`. The solve then has one coupled subproblem.
 
 ## Dirichlet Boundary Conditions
 
@@ -141,21 +108,13 @@ solve!(solver)
 ensure_layout!(T, :g)
 ```
 
-With a zero source this is the conduction profile `T = 1 - z` (recovered to
-`2.5e-16`); the walls come out at exactly `1.0` and `0.0`.
+The temperature agrees with `T = 1 - z` to `2.5e-16`.
 
 ### No-Slip Velocity (Vector Fields)
 
-For viscous flows at solid walls, use vector fields for compact notation.
-
-The idiomatic form is a **first-order reduction**: rather than lifting two taus into a
-single second-order operator, introduce the gradient as a substitution and lift one tau
-into it. A second-order momentum equation then needs **two** velocity tau fields: one
-lifted into the *gradient* (`tau_u1`, giving `grad_u = ∇u + ẑ·lift(τ)`), one lifted into
-the *equation* (`tau_u2`). Both lifts use the **first-derivative** basis,
-`derivative_basis(z_basis, 1)` — see "Which derivative_basis order?" below. The
-divergence constraint gets its own gauge tau, `tau_p`, paid for by an `integ(p)`
-condition.
+For no slip, use two vector taus. Lift the first into the velocity gradient
+and the second into momentum using `derivative_basis(z_basis, 1)`. Pair the
+scalar continuity tau, `tau_p`, with the pressure gauge `integ(p) = 0`.
 
 ```julia
 using Tarang
@@ -211,12 +170,8 @@ has decayed slightly (`max|u_x| = 0.985`, from 1.0).
 
 ## Neumann Boundary Conditions
 
-Specify the derivative (flux) at the boundary.
-
-Neumann and Robin conditions use the derivative in the named coordinate's
-positive direction at **both** walls. For example, `∂z(T)(z=0)` means
-`∂T/∂z`, not the outward-normal derivative. On a lower `z` wall,
-`∂T/∂n = -∂T/∂z`; account for that sign when prescribing an outward flux.
+Neumann and Robin conditions use the positive coordinate derivative at both
+walls. For an outward-normal flux on the lower `z` wall, use `∂T/∂n = -∂T/∂z`.
 
 ### Basic Setup
 
@@ -244,10 +199,8 @@ ensure_layout!(T, :g)
 
 The exact solution is `T = z - 1`, and the solve returns it to `2.5e-16`.
 
-Pair each Neumann condition with something that pins the level of the solution.
-Two Neumann conditions on a Laplacian leave the solution defined only up to a
-constant; the tau solve will still return *an* answer, but it is not the one you
-meant.
+Two Neumann conditions on a Laplacian leave an arbitrary additive constant.
+Fix the level with a Dirichlet condition or a mean-value constraint.
 
 ### Per-Component Conditions (Stress-Free Walls)
 
@@ -346,17 +299,14 @@ ensure_layout!(T, :g)
 The solve returns `T = 100 - 68.18 z`, and the Robin residual
 `h·T(1) + k·T'(1)` comes out at exactly `250.0 = h·T_amb`.
 
-!!! warning "A name in a BC must be a registered parameter"
-    The folding only reaches numbers and names passed to `add_parameters!`. A
-    plain Julia global — `Tbot = 3.0` in your script, never registered — is
-    **not** in scope: the BC is enforced as **zero**. It is at least loud about
-    it (`Unknown variable: Tbot`, then `right-hand side … enforced as ZERO`).
-    See [Constants and parameters in BC expressions](#Constants-and-parameters-in-BC-expressions)
-    for the full rules.
+!!! warning "Register boundary parameters"
+    Register `Tbot` with `add_parameters!` before naming it in a boundary
+    string, or interpolate its value. An unknown RHS can be enforced as zero.
+    [Constants and parameters in BC expressions](#Constants-and-parameters-in-BC-expressions)
 
 ## Periodic Boundary Conditions
 
-Periodic boundaries are automatically handled by Fourier bases - no tau fields needed!
+Fourier bases enforce periodicity without tau fields.
 
 ```julia
 # Fourier basis implies periodicity
@@ -366,19 +316,13 @@ periodic_x = RealFourier(coords["x"]; size=128, bounds=(0.0, 2π))
 # The Fourier representation automatically enforces u(x=0) = u(x=2π)
 ```
 
-An optional `add_bc!(problem, periodic_bc("u", "x"))` records periodicity in
-the boundary manager without adding an equation or a tau constraint. It does
-not turn a nonperiodic basis into a periodic one.
-
-!!! warning "Mixing Periodic and Non-Periodic"
-    When using Fourier (periodic) and Chebyshev (non-periodic) bases together, only create tau fields and boundary conditions for the non-periodic directions.
+`periodic_bc("u", "x")` records periodicity in the boundary manager. It adds
+no equation and requires an already periodic basis.
 
 ## The lift() Operator
 
-The `lift(tau, derivative_basis(basis, order), -k)` operator places a tau
-correction at a specific coefficient row of the bounded (Chebyshev/Jacobi) basis.
-You build the lifted terms once and register them as parameters, then reference
-those parameter names in the equation string:
+`lift(tau, derivative_basis(basis, order), -k)` inserts a tau correction at a
+bounded-axis coefficient. Register the expression once to use it by name.
 
 ```julia
 u    = ScalarField(dom, "u")
@@ -406,18 +350,9 @@ that depends on which formulation you wrote:
 | First-order reduction, `grad_u = grad(u) + ez*lift(tau_u1, …, -1)` then `div(grad_u)` | `derivative_basis(z_basis, 1)` | two taus, each lifted at `-1` — one into the gradient, one into the equation |
 | Direct 4th-order equation (∇⁴) | `derivative_basis(z_basis, 4)` | four taus, lifted at `-1 … -4` |
 
-The first-order reduction is **order 1, not 2** — this is the form used in the InitialValueProblem
-examples below and in the Rayleigh-Bénard tutorial. Both formulations spend the same
-budget: two taus and two BCs per field per wall pair.
-
-!!! note "The basis argument is bookkeeping; the mode index is what assembles"
-    `subproblem_matrix(::Lift, …)` builds the lift column from the subproblem's own
-    Chebyshev basis and the mode index `-k` alone — the `derivative_basis(…)` object you
-    pass is not consulted when the matrix is assembled. Passing the wrong order therefore
-    does **not** raise an error, and the 2nd-order Poisson example above returns a
-    bit-identical answer with `derivative_basis(z_basis, 1)`. Get the order right anyway:
-    it documents the formulation, and it is what the rest of the framework (and any
-    future matrix builder) will read.
+!!! note "Lift matrix"
+    At a fixed mode, the subproblem lift column depends on the coupled axis size.
+    Standalone evaluation also uses the supplied basis. [Tau method](../pages/tau_method.md)
 
 ### Mode Selection Guidelines
 
@@ -468,9 +403,7 @@ the solve reproduces to `1.4e-18`.
 
 ### Channel Flow (Poiseuille Flow)
 
-A channel driven by a constant pressure gradient. The forcing enters the explicit
-right-hand side as a parameter times a unit vector, `- dpdx*ex`; the scalar coefficient
-is honoured (doubling `dpdx` doubles the start-up velocity).
+A constant pressure gradient drives the channel through the body force `-dpdx*ex`.
 
 ```julia
 using Tarang
@@ -598,28 +531,16 @@ After 20 steps the buoyancy is driving a weak vertical flow
 (`max|u_z| = 7.6e-3`), and the wall temperatures hold to machine precision:
 `max|T(z=0) - 1| = 0.0`, `max|T(z=Lz)| = 1.6e-17`.
 
-!!! warning "Run this example serially"
-    A `(Fourier x, Chebyshev z)` domain cannot be decomposed as written: Tarang stops at
-    `np ≥ 2` with *"the decomposed (trailing) axis/axes [2] are non-Fourier … a Chebyshev
-    axis cannot be decomposed"*, because the DCT needs the whole `z` axis local to each
-    rank. Putting the Chebyshev axis first gets past that guard, but the 1-D boundary tau
-    fields then hit the "MPI parallelization is not supported for 1D problems" guard. The
-    LBVPs above (Poisson, Neumann, Robin, biharmonic) are unaffected — they are solved per
-    Fourier mode.
+!!! note "Serial layout"
+    This example places Chebyshev last. A multi-rank CPU grid splits the trailing
+    axis, but the Chebyshev transform requires it to stay local. See
+    [Running with MPI](../getting_started/running_with_mpi.md) for a compatible layout.
 
 ## Time- and Space-Dependent Boundary Conditions
 
-Initial-value and boundary-value problems support spatially varying BC values.
-An `InitialValueProblem` also supports values that vary in time. Expressions are
-evaluated when the solver is built and, for time-dependent initial-value BCs,
-at each time step / RK stage. Spatial values are projected onto the appropriate
-Fourier mode for each per-subproblem solve.
-
-Nothing extra is required — no `add_coordinate_field!` call, no `set_time_variable!` — the solver auto-registers coordinate arrays from the problem's bases and uses `t` as the default time variable.
-
-`LinearBoundaryValueProblem` and `NonlinearBoundaryValueProblem` prepare spatial
-Dirichlet, Neumann, and Robin values at solver construction. Steady problems
-evaluate any time reference at `t = 0`.
+Steady linear and nonlinear BVPs evaluate wall data at construction, using
+`t = 0`. IVPs also refresh moving values during stepping. Coordinate labels
+and `t` are available in boundary strings.
 
 The normal coordinate is evaluated at the wall: `T(z=3) = z*sin(x)` means
 `3*sin(x)` on that boundary. Tangential coordinates retain their grid values.
@@ -630,9 +551,8 @@ The normal coordinate is evaluated at the wall: `T(z=3) = z*sin(x)` means
 add_bc!(problem, "T(z=0) = 1.0 + 0.1 * cos(2*pi*t)")
 ```
 
-The BC value is re-evaluated **at every RK stage time** `t + c[i]·dt` to provide
-stage-consistent data. Check timestep convergence for the specific PDE; evaluating
-boundary data at stage times alone does not guarantee the formal method order. Internally this goes through `update_time_dependent_bcs!(bc_manager, stage_time)` followed by `_apply_bc_values_to_equations!`, and the resulting `ConstantOperator(value)` is written into `equation_data[eq_idx]["F"]`.
+RK stages evaluate moving data at `t + c[i]·dt`. Check temporal convergence
+for your PDE, including the interior solution.
 
 Measured on a 2D diffusion problem after 100 steps to `t = 0.1`, the enforced
 wall value tracks `1 + 0.1·cos(2πt)` to `2.2e-16`.
@@ -644,10 +564,8 @@ add_bc!(problem, "T(z=0) = 1.0 + 0.1 * sin(2*pi*x/4.0)")
 add_bc!(problem, "T(z=1) = 0")
 ```
 
-At solver build, `_apply_bc_values_to_equations!(solver, 0.0)` evaluates `"1.0 + 0.1*sin(2*pi*x/4.0)"` against the auto-registered global `x` coordinate array, yielding an `Nx`-long grid-space array. This is wrapped in an `ArrayOperator` and stored in `equation_data[eq_idx]["F"]`. At each stepper call, `gather_alg_F!` runs `_bc_array_projection` on this array — taking an unnormalized `FFTW.rfft` and extracting each subproblem's own Fourier-mode coefficient.
-
-The bottom-wall temperature is thus enforced at `T(x, z=0) = 1 + 0.1·sin(2πx/Lx)`
-in grid space — verified to `3.3e-15`.
+At setup, the solver transforms the global `x` profile and stores the
+coefficient for each Fourier subproblem. The wall error here is `3.3e-15`.
 
 ### Space + time dependent BC
 
@@ -655,28 +573,22 @@ in grid space — verified to `3.3e-15`.
 add_bc!(problem, "T(z=0) = 1.0 + 0.1 * sin(2*pi*x/4.0) * cos(2*pi*t)")
 ```
 
-Combines both paths. The spatial pattern is re-projected at each stage time, so the stepper always sees the correct instantaneous BC. This is what enables oscillating boundary temperature patterns, traveling thermal waves at the wall, etc. Measured after 100 steps to `t = 0.1`, the enforced wall value tracks `1 + 0.1·sin(2πx/Lx)·cos(2πt)` to `2.0e-15`.
+The solver projects the wall profile at each stage time. At `t = 0.1` the
+maximum wall error in this example is `2.0e-15`.
 
 ### 3D problems: both periodic axes
 
-In a 3D problem with two periodic axes `(x, y)`, a BC expression may vary along
-`x`, along `y`, or along both.
-
-A 1D expression in `x` alone is broadcast along `y` — "uniform in `y`":
+A wall profile may depend on either or both periodic coordinates. A function
+of `x` alone is uniform in `y`.
 
 ```julia
 # 3D problem; this is constant in y by design
 add_bc!(problem, "T(z=0) = sin(2*pi*x/4.0)")
 ```
 
-The broadcast-and-FFT machinery places `rfft(sin(2π x/Lx))[k_x] · Ny` at the DC
-`y` mode and zero at non-DC `y` modes, matching the grid-space meaning exactly.
-Measured error `3.3e-16` on an 8×8×8 `RealFourier` × `RealFourier` ×
-`ChebyshevT` problem.
-
-A genuinely two-axis expression works as well: it is evaluated as an `(Nx, Ny)`
-grid-space array, and each `(kx, ky)` subproblem extracts its own coefficient.
-Either of these is a valid single `z=0` condition:
+Only the zero `y` mode contributes for an `x`-only profile. For a two-axis
+profile, each `(kx, ky)` subproblem takes its coefficient from the transformed
+`(Nx, Ny)` array. Choose one condition per wall.
 
 ```julia
 # varies along y only
@@ -685,9 +597,6 @@ add_bc!(problem, "T(z=0) = cos(2*pi*y/2.0)")
 # varies along both axes (use ONE of these, not both)
 # add_bc!(problem, "T(z=0) = sin(2*pi*x/4.0) * cos(2*pi*y/2.0)")
 ```
-
-On the same 8×8×8 problem the enforced wall matches the intended grid-space
-pattern to `3.3e-16` for the `y`-only form and `4.4e-16` for the `x·y` product.
 
 Box lengths can also be registered parameters. For example,
 `add_parameters!(problem, Ly=2.0)` makes `"T(z=0) = cos(2*pi*y/Ly)"`
@@ -723,17 +632,14 @@ add_parameters!(problem, Lx=4.0, amplitude=0.1, omega=2.0)
 add_bc!(problem, "T(z=0) = 1.0 + amplitude*sin(2*pi*x/Lx)*cos(omega*t)")
 ```
 
-An unsupported right-hand side is enforced as zero, but it says so: you get
-`Unknown variable: amplitude` followed by `Boundary condition right-hand side of
-type … is not supported and is being enforced as ZERO`. Treat that warning as an
-error — the solve will otherwise "succeed" against the wrong boundary condition.
+Treat an unsupported-RHS warning as a failed boundary specification. The
+solver substitutes zero for the requested value.
 
 ### Common pitfalls
 
-- **Missing coordinate field** — for a BC to reference `x`, the problem must have a basis with `element_label == "x"`. This is automatic if you build bases with `coords["x"]`, but if you have multiple coordinate systems the auto-registration may pick the wrong `x`. A `"space-dependent BCs detected but no coordinate fields registered"` warning at solver build means the auto-registration didn't find a matching basis.
-- **Time variable other than `t`** — the parser and the runtime evaluator both hard-code `t` as the time symbol. Custom time variable names aren't fully supported; use `t` in your BC expressions.
-- **Non-constant custom function** — the BC string evaluator whitelists `sin`, `cos`, `tan`, `exp`, `log`, `sqrt`, `abs`, `sign`, `floor`, `ceil`, `round`, `rem`, `min`, `max`, and hyperbolic variants. Arbitrary Julia functions in BC strings are not supported; if you need a custom function, build it into the value at simulation-script level (outside the string) and register via `add_parameters!`.
-- **BCs must be declared with `add_bc!`** — passing a boundary condition to `add_equation!` does not register it with the BC manager. A constant BC happens to come out right; anything space- or time-dependent is then silently not enforced.
+- Match coordinate names to the basis labels and use `t` for time.
+- Supported functions include `sin`, `cos`, `tan`, `exp`, `log`, `sqrt`, `abs`, `sign`, `floor`, `ceil`, `round`, `rem`, `min`, `max`, and hyperbolic functions. Compute other values in Julia and register them as parameters.
+- Use `add_bc!` so the boundary manager refreshes spatial and moving data.
 
 ## Validation
 
@@ -770,9 +676,7 @@ and `1.6e-17` at the cold wall.
 
 ### Missing or Unused Tau Fields
 
-There is no automatic name-based pairing between a BC and a tau field. A missing lift
-column, an unused tau variable, or the wrong number of scalar tau DOFs surfaces instead
-as a **counting or shape failure**:
+A missing or unused tau can produce a count or shape error.
 
 | mistake | what you actually see (in the `LinearBoundaryValueProblem`s above) |
 |---|---|
@@ -780,13 +684,10 @@ as a **counting or shape failure**:
 | a tau field declared but never lifted | `ArgumentError: Problem validation failed: Number of equations (3) is less than number of variables (4)` |
 | a BC forgotten | `ArgumentError: Problem validation failed: Number of equations (2) is less than number of variables (3)` |
 
-In an `InitialValueProblem` the same two mistakes read `Number of equations (n) does not match number of
-variables (m)` instead — that is the message the per-component `VectorField` BC above
-trips.
+In an IVP the count error reads `Number of equations (n) does not match number of variables (m)`.
 
-**Solution**: create the required tau fields, include every one in the problem variables,
-and give each an independent role in the implicit equations. Boundary taus
-enter through lifts; a pressure-gauge tau enters continuity directly:
+Include every tau in the state and give it an independent column. Boundary
+taus enter through lifts and the pressure-gauge tau enters continuity directly.
 
 ```julia
 # Wrong: no tau fields, no lift terms — the BCs have nothing to act through
@@ -812,23 +713,18 @@ solve!(solver)
 
 ### Over-Specified System
 
-**Problem**: Too many boundary conditions cause singular matrices.
-
-**Solution**: Match the number of BCs (and tau fields) to the operator order in each direction.
+Match the number of independent wall constraints to the differential order.
 
 ### Under-Specified System
 
 **Error** (in an `LinearBoundaryValueProblem`): `ArgumentError: Problem validation failed: Number of equations (4) is less than number of variables (5)`
 
-**Solution**: Every variable needs an equation. Bulk equations and BCs both count,
-so a tau field you declared but never lifted into an equation — or a BC you forgot
-— shows up here. Count them: `n_equations + n_bcs == n_variables`.
+Count bulk equations and wall constraints. Check for missing constraints and
+unused tau columns.
 
 ### Tau Field Dimension Mismatch
 
-**Problem**: Tau field has wrong dimensionality.
-
-**Solution**: Tau fields should live on the *boundary*, not the full domain:
+Keep only the tangential bases on a boundary tau.
 
 ```julia
 # For a 2D problem with x-basis (periodic) and z-basis (non-periodic):

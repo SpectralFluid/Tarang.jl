@@ -15,7 +15,8 @@ their helper functions for linear operator assembly.
 Default fallback: returns `nothing` (no operator matrix).
 Specific operators override this to return their sparse matrix representation.
 """
-subproblem_matrix(op::Operator, sp; kwargs...) = nothing
+subproblem_matrix(op::Operator, sp; kwargs...) =
+    isempty(kwargs) ? nothing : subproblem_matrix(op, sp)
 
 # ============================================================================
 # Helper functions for compositional expression_matrices
@@ -64,7 +65,7 @@ function _depends_on_vars(expr, vars)
         end
     end
     # Recurse into operator children
-    for f in (:operand, :left, :right)
+    for f in (:operand, :left, :right, :array)
         hasfield(typeof(expr), f) || continue
         child = getfield(expr, f)
         child === nothing && continue
@@ -339,10 +340,19 @@ function expression_matrices(op::Operator, sp, vars; kwargs...)
     if hasfield(typeof(op), :operand)
         operand_mats = expression_matrices(op.operand, sp, vars; kwargs...)
         if isempty(operand_mats); return operand_mats; end
+        op isa Union{Copy, Grid, Coeff} && return operand_mats
         op_mat = subproblem_matrix(op, sp; kwargs...)
-        if op_mat === nothing; return operand_mats; end
+        if op_mat === nothing && op isa Interpolate
+            error("Block size mismatch: a point condition in periodic direction " *
+                  "`$(op.coord.name)` couples Fourier modes and cannot be assembled " *
+                  "by independent mode solves.")
+        end
+        op_mat === nothing && throw(ArgumentError(
+            "Cannot assemble $(nameof(typeof(op))) on the implicit side of this subproblem."))
         return Dict(var => op_mat * mat for (var, mat) in operand_mats)
     end
+    _depends_on_vars(op, vars) && throw(ArgumentError(
+        "Cannot assemble $(nameof(typeof(op))) on the implicit side of this subproblem."))
     return Dict{Any, SparseMatrixCSC}()
 end
 

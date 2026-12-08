@@ -1,12 +1,13 @@
 # Stochastic Forcing
 
-This page demonstrates how to set up a forced-dissipative 2D turbulence simulation, following the approach from [GeophysicalFlows.jl](https://fourierflows.github.io/GeophysicalFlowsDocumentation/stable/stochastic_forcing/).
+Use stochastic forcing to prescribe energy input in a forced–dissipative
+simulation. The 2D turbulence example follows [GeophysicalFlows.jl](https://fourierflows.github.io/GeophysicalFlowsDocumentation/stable/stochastic_forcing/).
 
 ---
 
-## TL;DR - Automatic Forcing (Recommended)
+## Registering forcing
 
-The simplest way to add stochastic forcing is using `add_stochastic_forcing!`:
+Register the forcing on the field it drives before constructing the solver.
 
 ```julia
 # 1. Create forcing
@@ -27,24 +28,16 @@ for step in 1:nsteps
 end
 ```
 
-The timestepper automatically:
-- Generates forcing ONCE at the start of each timestep
-- Uses the SAME forcing value across all RK substeps
-- Adds forcing to the RHS of the specified equation
-
-This keeps one white-noise draw fixed across the stages of a supported one-step method.
+The stepper generates one draw per timestep and reuses it across stages.
 
 ---
 
-## Why Stochastic Forcing Needs Special Handling
+## White-noise scaling
 
-White-in-time noise requires careful handling for correct statistics:
-
-1. **Stratonovich vs Itô**: Choose the diagnostic interpretation appropriate to the model
-2. **Constant within timestep**: For Stratonovich correctness, forcing must be constant across all RK substeps
-3. **√dt scaling**: Discrete forcing needs `F = √(Q̂/dt) · noise` to give correct variance
-
-If forcing were evaluated independently at every RK stage, its discrete covariance would be wrong.
+For step size `dt`, use `F = √(Q̂/dt) · noise` so the integrated increment has
+variance proportional to `dt`. Independent draws at each RK stage change the
+discrete covariance. Use the work diagnostic matching your model's
+Stratonovich or Itô interpretation.
 
 ---
 
@@ -86,18 +79,16 @@ Run it on CUDA with:
 TARANG_FORCED_2D_DEVICE=gpu julia --project=. examples/ivp/forced_2d_turbulence.jl
 ```
 
-The prognostic terms remain on the explicit RHS because the pure-Fourier GPU
-runtime uses a device-native explicit RK path while refreshing the Poisson and
-velocity constraints spectrally at every stage.
+On the pure-Fourier GPU path the prognostic terms are explicit and the
+algebraic streamfunction and velocity are refreshed on device.
 
 ---
 
 ## Fourier--Chebyshev domains
 
-`StochasticForcing` is the right choice when every spatial direction is
-Fourier. A bounded Chebyshev direction is not a wavenumber axis, so applying a
-Fourier ring formula to its coefficient index is not physically meaningful.
-Use `SeparableStochasticForcing` instead:
+Use `StochasticForcing` on all-Fourier domains. On a mixed domain use
+`SeparableStochasticForcing` for a horizontal random spectrum multiplied by
+a fixed Chebyshev profile.
 
 ```julia
 coords = CartesianCoordinates("x", "z")
@@ -160,8 +151,6 @@ for the complete restart contract and supported timesteppers.
 
 ### Forcing Spectrum
 
-The forcing concentrates energy input around a specific wavenumber:
-
 ```
           │
     Q̂(k)  │      ╱╲
@@ -190,7 +179,7 @@ The linear drag μ removes energy at large scales, preventing condensation.
 
 ---
 
-## Step-by-Step Breakdown
+## Forcing parameters and diagnostics
 
 ### Step 1: Choose Forcing Parameters
 
@@ -205,10 +194,9 @@ forcing_bandwidth = 1.5 * 2π/L    # A few modes wide
 ε = 0.1
 ```
 
-**Guidelines:**
-- `k_forcing`: Set to intermediate scales (not too large, not too small)
-- `dk_forcing`: Usually 1-3 in mode units; too narrow causes intermittency
-- `ε`: Balance with dissipation; if energy grows unbounded, increase μ or ν
+Set `k_forcing` between the energy-containing and dissipation scales.
+The example uses a bandwidth of 1–3 modes. If energy grows without bound,
+check injection against drag and viscous dissipation.
 
 ### Step 2: Create the Forcing Object
 
@@ -268,8 +256,6 @@ forcing = StochasticForcing(
 )
 ```
 
-Best for: Standard 2D/3D turbulence, dual cascade studies
-
 ### Band Forcing (`:band`)
 
 Sharp cutoff band `|k| ∈ [k_f - δ_f, k_f + δ_f]`:
@@ -283,8 +269,6 @@ forcing = StochasticForcing(
 )
 ```
 
-Best for: Controlled experiments with exact spectral support
-
 ### Low-k Forcing (`:lowk`)
 
 Force all modes with `|k| < k_f`:
@@ -297,8 +281,6 @@ forcing = StochasticForcing(
 )
 ```
 
-Best for: Large-scale forcing, simple turbulence setups
-
 ### Kolmogorov Forcing (`:kolmogorov`)
 
 Smooth large-scale forcing for Kolmogorov cascade:
@@ -310,8 +292,6 @@ forcing = StochasticForcing(
     spectrum_type = :kolmogorov
 )
 ```
-
-Best for: Kolmogorov-Obukhov theory verification
 
 ---
 

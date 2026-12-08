@@ -310,11 +310,13 @@ The grid `field`'s stored coefficients were formed on: the current one
 (coefficients kept through an earlier coefficient-space scale change).
 """
 function _coefficient_grid_shape(field::ScalarField, grid_shape::Tuple)
+    field.dist.size > 1 && return grid_shape  # distributed resolutions are fixed
     rfft = _rfft_axes(field)
     coeff = get_local_data(get_coeff_data(field))
     return ntuple(length(field.bases)) do axis
         n = field.bases[axis].meta.size
         stored = size(coeff, axis)
+        !rfft[axis] && field.bases[axis] isa FourierBasis && return stored
         rfft[axis] && stored == rfft_len(n) &&
             stored != rfft_len(grid_shape[axis]) ? n : grid_shape[axis]
     end

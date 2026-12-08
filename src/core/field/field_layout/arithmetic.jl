@@ -51,6 +51,16 @@ end
 @inline _has_nonunit_arithmetic_scale(field::ScalarField) =
     field.scales !== nothing && any(!isone, field.scales)
 
+"""Allocate grid and coefficient scratch buffers for the template's working resolution."""
+function _new_workspace_field(template::ScalarField, name::String)
+    field = _allocate_field_arithmetic_result(template, template.dtype, name)
+    if _has_nonunit_arithmetic_scale(field)
+        coeff_data!(field)
+        field.current_layout = :g  # both newly allocated buffers hold zeros
+    end
+    return field
+end
+
 # Field arithmetic
 # NOTE: Fresh ScalarField allocation via constructor (not copy()) avoids copying
 # data that is immediately overwritten. allocate_data!() inside the constructor

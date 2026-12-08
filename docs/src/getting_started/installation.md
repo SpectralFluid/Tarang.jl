@@ -1,87 +1,33 @@
 # Installation
 
-This guide walks you through installing Tarang.jl and its dependencies.
-
-## System Requirements
-
-### Julia
-Tarang.jl requires Julia 1.10 or later. We recommend using the latest stable release of Julia.
-
-**Download Julia:**
-- Visit [julialang.org/downloads](https://julialang.org/downloads/)
-- For Linux/macOS: Use [juliaup](https://github.com/JuliaLang/juliaup) for easy version management
-- For Windows: Download the installer from the Julia website
-
-**Verify installation:**
-```bash
-julia --version
-```
-
-### MPI Library
-
-Tarang.jl installs MPI.jl and a portable MPI binary artifact automatically. No
-system MPI installation is needed for a workstation or a single-node run.
-Install a system MPI only when you need a cluster/vendor implementation.
-
-#### Optional system MPI: Linux (Ubuntu/Debian)
-```bash
-sudo apt-get install openmpi-bin libopenmpi-dev
-```
-
-#### Optional system MPI: macOS
-```bash
-brew install open-mpi
-```
-
-#### Optional system MPI: Windows
-Download and install [Microsoft MPI](https://docs.microsoft.com/en-us/message-passing-interface/microsoft-mpi), or use WSL with Linux MPI.
-
-**Verify the MPI implementation used by Julia:**
-```julia
-using MPI
-MPI.versioninfo()
-```
-
-### Optional: HPC Clusters
-
-On HPC systems, load the appropriate MPI module:
-```bash
-module load openmpi/4.1.0  # or your system's MPI module
-```
-
-!!! warning "MPI Compatibility"
-    A launcher and its MPI library must come from the same implementation. If you
-    switch MPI.jl to a cluster/system MPI, use the matching `mpiexec` (or scheduler
-    launcher). See the [MPI.jl configuration guide](https://juliaparallel.org/MPI.jl/stable/configuration/).
+Install [Julia 1.10 or later](https://julialang.org/downloads/). On Apple silicon,
+choose the ARM64 build. Check your version with `julia --version`.
 
 ## Installing Tarang.jl
 
-### From GitHub (Recommended)
-
-The package is currently hosted on GitHub and can be installed directly:
+From Julia in your project environment, run
 
 ```julia
 using Pkg
 Pkg.add(url="https://github.com/SpectralFluid/Tarang.jl")
-Pkg.add(["FFTW", "KernelAbstractions", "MPI", "NetCDF", "PencilArrays"])
-
-using MPI
-!Sys.iswindows() && MPI.install_mpiexecjl()  # Run once on Unix/macOS/WSL
 ```
 
-The second line makes packages imported directly by the manual's examples
-direct dependencies of your active environment. Tarang already installs them
-transitively, but Julia requires a direct dependency for a top-level
-`using MPI`, `using FFTW`, and similar statement in your own script.
-On Unix, macOS, and WSL, `MPI.install_mpiexecjl()` installs the launcher in the
-first Julia depot's `bin` directory (normally `~/.julia/bin`). Add that
-directory to `PATH` if `mpiexecjl --help` is not found by your shell. Native
-Windows uses the `MPI.mpiexec()` launcher pattern shown below instead; the
-`mpiexecjl` wrapper itself is a Unix shell script.
+Tarang installs its numerical and MPI dependencies, including a portable MPI
+runtime. Add packages your own script imports directly. The manual's examples
+use the following packages.
+
+```julia
+using Pkg
+Pkg.add(["FFTW", "KernelAbstractions", "MPI", "NetCDF", "PencilArrays"])
+```
+
+For GPU runs, install and load the backend for your hardware. Apple Metal
+requires `Float32` and a single rank. [GPU computing](../pages/gpu_computing.md)
+and the [Metal QG tutorial](../tutorials/qg_turbulence.md) cover backend setup.
 
 ### Development Installation
 
-For development or to get the latest features:
+Run from a checkout to test local changes.
 
 ```bash
 git clone https://github.com/SpectralFluid/Tarang.jl.git
@@ -89,30 +35,37 @@ cd Tarang.jl
 julia --project=. -e 'using Pkg; Pkg.instantiate()'
 ```
 
-Then in Julia:
+To use that checkout from another Julia environment, run
+
 ```julia
 using Pkg
 Pkg.develop(path="/path/to/Tarang.jl")
 ```
 
-## Installing Dependencies
+## Configuring MPI
 
-Tarang.jl will automatically install most Julia dependencies. Key packages include:
+On Unix, macOS, or WSL, install the project-aware launcher once.
 
-- **MPI.jl**: MPI bindings for Julia
-- **PencilArrays.jl**: Distributed array library for spectral methods
-- **PencilFFTs.jl**: Parallel FFT transforms
-- **FFTW.jl**: Fast Fourier Transform library
-- **NetCDF.jl**: NetCDF file I/O
-- **LinearAlgebra**: Standard library (included with Julia)
-- **SparseArrays**: Standard library (included with Julia)
+```julia
+using MPI
+MPI.install_mpiexecjl()
+```
 
-Examples using optional packages such as CUDA.jl, Plots.jl, or Coverage.jl say
-so explicitly; add only the ones you need.
+Add the first Julia depot's `bin` directory (usually `~/.julia/bin`) to `PATH`.
+Native Windows uses `MPI.mpiexec()` as shown below.
 
-### Configuring MPI.jl
+### Cluster or vendor MPI
 
-If you need to use a system-provided MPI:
+Load the site's Julia and MPI modules before configuring MPI.jl. For example,
+
+```bash
+module load julia/1.10
+module load openmpi/4.1
+```
+
+For a system Open MPI installation, use `sudo apt-get install openmpi-bin libopenmpi-dev`
+on Ubuntu/Debian or `brew install open-mpi` on macOS. Native Windows can use
+[Microsoft MPI](https://learn.microsoft.com/en-us/message-passing-interface/microsoft-mpi).
 
 ```julia
 using Pkg
@@ -121,37 +74,23 @@ using MPIPreferences
 MPIPreferences.use_system_binary()
 ```
 
-Restart Julia after changing the preference. On a scheduler, pass its launcher
-when needed, for example `use_system_binary(mpiexec="srun")` on Slurm.
-
-Verify MPI configuration:
-```julia
-using MPI
-MPI.versioninfo()
-```
+Restart Julia and run `using MPI; MPI.versioninfo()` to verify the library.
+Use its matching launcher. On Slurm, a site using `srun` can set
+`use_system_binary(mpiexec="srun")`. [MPI.jl configuration guide](https://juliaparallel.org/MPI.jl/stable/configuration/)
 
 ## Verification
 
-Test your installation:
+Load `Tarang` and check the package version with `pkgversion(Tarang)`. To run
+the package tests, use
 
-```julia
-using Tarang
-using MPI
-
-MPI.Initialized() || MPI.Init()
-println("Tarang.jl version: ", pkgversion(Tarang))
-println("MPI available: ", MPI.Initialized())
-```
-
-Run the test suite:
 ```julia
 using Pkg
 Pkg.test("Tarang")
 ```
 
-## Quick Test Run
+### Test a distributed domain
 
-Create a test file `test_tarang.jl`:
+Save this script as `test_tarang.jl`.
 
 ```julia
 using Tarang, MPI
@@ -181,105 +120,33 @@ end
 MPI.Finalize()
 ```
 
-Run with MPI on Unix, macOS, or WSL:
+Launch it on four ranks on Unix, macOS, or WSL.
+
 ```bash
 mpiexecjl --project=. -n 4 julia test_tarang.jl
 ```
 
-On native Windows, save this as `launch_test_tarang.jl`:
+On native Windows, save this launcher as `launch_test_tarang.jl` and run
+`julia --project=. launch_test_tarang.jl`.
 
 ```julia
 using MPI
 run(`$(MPI.mpiexec()) -n 4 $(Base.julia_cmd()) --project=. test_tarang.jl`)
 ```
 
-Then run `julia --project=. launch_test_tarang.jl`. This selects the same MPI
-implementation that MPI.jl loaded. If you explicitly configure Microsoft MPI
-as the system implementation, its matching `mpiexec.exe` is also valid.
-
 ## Troubleshooting
 
-### MPI Issues
+| Symptom | Action |
+|:---|:---|
+| MPI.jl cannot load the system library | Run `using MPIPreferences; MPIPreferences.use_jll_binary()` and restart Julia to use the bundled MPI. |
+| MPI version mismatch | Select the matching library and launcher with `MPIPreferences.use_system_binary(mpiexec="mpiexec")`, then restart Julia. |
+| OpenMP thread warning | Set `OMP_NUM_THREADS=1` before launching MPI ranks. |
+| FFTW planning error | Check transform dimensions and try `TARANG_FFTW_THREADS=1`. See [Configuration](../pages/configuration.md). |
+| Missing NetCDF artifacts | In the active project, run `using Pkg; Pkg.instantiate(); Pkg.precompile()`. |
 
-**Problem**: MPI.jl cannot load the selected system MPI library
+## Containers
 
-**Solution**: switch back to the portable artifact, then restart Julia:
-```julia
-using Pkg
-Pkg.add("MPIPreferences")
-using MPIPreferences
-MPIPreferences.use_jll_binary()
-```
-
-**Problem**: MPI version mismatch
-
-**Solution**: select the matching system library and launcher, then restart Julia:
-```julia
-using MPIPreferences
-MPIPreferences.use_system_binary(mpiexec="mpiexec")
-```
-
-### Performance Issues
-
-**Problem**: Warning about `OMP_NUM_THREADS`
-
-**Solution**: Set the environment variable (Unix/macOS/WSL command shown):
-```bash
-export OMP_NUM_THREADS=1
-mpiexecjl --project=. -n 4 julia your_script.jl
-```
-
-### FFTW Issues
-
-**Problem**: FFTW planning errors
-
-For CPU FFTs, check the transform dimensions and the number of threads
-available to each MPI rank. To run with one FFTW thread per process, start
-Julia with `TARANG_FFTW_THREADS=1`. See [Configuration](../pages/configuration.md).
-
-### NetCDF Issues
-
-**Problem**: NetCDF artifacts are missing or incomplete
-
-**Solution**: instantiate and precompile the active environment again:
-```julia
-using Pkg
-Pkg.instantiate()
-Pkg.precompile()
-```
-
-## Next Steps
-
-Now that Tarang.jl is installed, continue to:
-- [First Steps](first_steps.md): Create your first simulation
-- [Running with MPI](running_with_mpi.md): Learn about parallel execution
-- [Tutorials](../tutorials/overview.md): Detailed examples and guides
-
-## System-Specific Notes
-
-### macOS on Apple silicon
-
-Use the ARM64 Julia build. For GPU execution, install Metal.jl alongside
-Tarang in a dedicated environment and use `GPU(backend=:metal)` with
-`Float32`. The [QG tutorial](../tutorials/qg_turbulence.md) includes complete
-setup commands and two runnable examples.
-
-### HPC Clusters
-
-Load Julia and your system MPI before using Tarang. NetCDF is provided by the
-bundled `NetCDF_jll` artifact, so no system NetCDF/HDF5 module is required:
-
-```bash
-module load julia/1.10
-module load openmpi/4.1
-```
-
-Configure MPI.jl with `MPIPreferences.use_system_binary()` as shown above, then
-restart Julia before running Tarang.
-
-### Containers
-
-Tarang.jl works well in containers. Example Dockerfile:
+This Dockerfile installs Tarang and binds MPI.jl to the container's Open MPI.
 
 ```dockerfile
 FROM julia:1.10
@@ -299,3 +166,5 @@ RUN julia -e 'using Pkg; \
 
 WORKDIR /work
 ```
+
+Continue with [First Steps](first_steps.md) or [Running with MPI](running_with_mpi.md).

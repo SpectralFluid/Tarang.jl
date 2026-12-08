@@ -1,8 +1,8 @@
 # The Tau Method for Boundary Conditions
 
-Tarang enforces boundary conditions using the **tau method**, a spectral technique that lets you solve PDEs with non-periodic boundary conditions without modifying the spectral basis. This page explains what the tau method is, how Tarang's implementation works, and how to write code that uses it correctly.
-
-The formulation uses explicit tau variables: tau fields are added to the state vector, and `lift()` operators inject them into the equations as extra degrees of freedom to match boundary conditions.
+The tau method enforces boundary conditions on a bounded spectral basis. Add
+tau fields to the unknowns and lift them into the equations. The solver then
+determines the physical fields and tau corrections together.
 
 ## Tau constraints by problem type
 
@@ -47,15 +47,12 @@ form the augmented system is
 = \begin{pmatrix} f \\ g \end{pmatrix}.
 ```
 
-There are ``N+2`` equations and unknowns. The boundary rows constrain ``u_N``;
-the solve determines its coefficients and both taus together. A square system
-still requires independent constraints and suitable tau columns to be invertible.
+The augmented system has ``N+2`` rows and columns. Invertibility also requires
+independent boundary constraints and tau columns.
 
-**Tau terms modify the interior PDE residual:**
-``\mathcal{L}[u_N]-f_N=-\sum_k\tau_k\phi_k``. High-degree polynomials extend
-throughout the domain; they are not corrections localized at the walls. For a
-convergent, well-resolved discretization the residual should decrease under
-refinement, but choosing a high mode alone does not guarantee a small error.
+The interior residual is ``\mathcal{L}[u_N]-f_N=-\sum_k\tau_k\phi_k``.
+The correction polynomials extend throughout the domain. Check that the residual
+decreases under refinement.
 
 When ``P`` selects particular coefficient rows, eliminating the tau unknowns
 is equivalent to omitting those PDE rows and imposing the BCs instead. Explicit
@@ -64,11 +61,8 @@ formulation. See the [generalized tau-method reference](https://dedalus-project.
 
 ## Quick-Start Example
 
-This 2D Poisson example solves `Δu = -2`
-with homogeneous Dirichlet BCs on the two `z` walls, whose exact solution is
-`u = z(Lz - z)`. The domain has one separable (Fourier) `x` direction and one
-bounded (Chebyshev) `z` direction; the Chebyshev direction is the coupled one
-that needs tau corrections:
+Solve `Δu = -2` on a Fourier–Chebyshev strip with `u = 0` at both `z` walls.
+The exact solution is `u = z(Lz - z)`.
 
 ```julia
 using Tarang
@@ -112,51 +106,30 @@ x, z = local_grids(dist, xb, zb)
 @assert maximum(abs, get_grid_data(u)[:, [1, end]]) < 1e-12
 ```
 
-The assertions check the analytic solution and both wall values. Roundoff-level
-residuals depend on the numerical environment.
+Each Fourier mode gives one square system for `u`, `tau1`, and `tau2`. The
+assertions check the analytic solution and both wall values.
 
-Notice that:
-
-1. Tau fields (`tau1`, `tau2`) are **added to the state vector**, not computed from the state afterwards.
-2. The lift terms are registered as named parameters via `add_parameters!` and then referenced by name (`l1`, `l2`) in the equation. Each lift uses the 3-arg form `lift(tau, lift_basis, -k)`.
-3. The BCs are declared with `add_bc!` (`u(z=0) = 0`) — Tarang converts each into an algebraic row that constrains the boundary value of `u`.
-
-The solver builds **one square tau subproblem per separable Fourier mode** and
-determines `u`, `tau1`, and `tau2` **simultaneously** in a single linear solve.
-
-!!! note "1D pure-Chebyshev BVP"
-    A pure single-axis Chebyshev BVP (no Fourier direction) works the same way —
-    drop the `x` axis and define the `tau` variables on `()`. The solver builds a
-    single coupled tau subproblem over the Chebyshev spectrum.
+For a 1D Chebyshev interval, omit `x` and give the taus empty bases `()`.
+The solver builds one coupled subproblem.
 
 ## The `lift` Operator
 
-`lift` is how a tau field enters an equation. Always use the explicit 3-argument
-form, with the lift basis built from `derivative_basis`, choosing the derivative
-order that matches the space the lifted term is added to:
+Specify the tau, the derivative basis of the target space, and the coefficient
+index in the coupled direction.
 
 ```julia
 lift(tau, derivative_basis(basis, order), -k)   # explicit lift basis
 ```
 
-- **`tau`** is the tau field (a `ScalarField` or `VectorField` whose bases are a strict subset of the state field's bases — it's missing the coupled direction).
-- **`derivative_basis(basis, order)`** is the *lift basis*. A direct second-order
-  equation (`Δ(u)`) uses `order = 2`; the first-order `grad_u`/`grad_T`
-  formulation used by the flow examples uses `order = 1`. Bind the result once
-  and reuse it. See [Why still pass the derivative basis?](#Why-still-pass-the-derivative-basis?)
-  below for what this argument does — and does not — control today.
-- **`-k`** is an integer mode index with wraparound semantics: `-1` is the last coefficient slot of the coupled direction (`lift_mode = N-1` → Julia index `N`), `-2` is the second-to-last, `0` is the first, and so on. For a ChebyshevT state of size `N`, `-1` places the tau value at coefficient `N-1`. A second-order problem uses two taus with lift orders `-1` and `-2`.
+- `tau` is a scalar or vector field with the coupled direction omitted.
+- Use `derivative_basis(basis, 1)` for an augmented gradient or order `2` for a direct Laplacian. Reuse the basis across lifts.
+- Index `0` selects the first mode. Negative indices count back from the end (`-1` selects the last). Two direct corrections typically use `-1` and `-2`.
 
-### The 2-argument short form does not work
+### Specifying the lift basis
 
-Use `lift(tau, basis, n)` explicitly. Automatic basis detection in
-`lift(tau, n)` is unreliable with the distributor's cached layout keys and can
-raise an error even after the full state field has been constructed. The parser
-propagates this failure for equation strings; it does not replace a failed lift
-with its bare operand.
-
-Build the lift with an explicit basis, register it with `add_parameters!`, and
-reference the parameter in the equation, as in the quick-start example.
+Use `lift(tau, basis, n)`. The two-argument form relies on cached layout keys
+and can fail to infer the basis. Register the explicit lift with `add_parameters!`
+to reference it from an equation string.
 
 ### What `lift(tau, basis, n)` actually computes (solver view)
 
@@ -171,53 +144,38 @@ the lift column and can couple it to additional rows.
 \qquad j=N+n+1\quad(n<0)
 ```
 
-Here ``j`` is a Julia index: `-1` gives row `N`. This is a coefficient-space
-injection, not a physical-space boundary impulse.
+Here ``j`` is a Julia array index, so `-1` selects row `N`.
 
 !!! note "Current matrix representation"
-    `src/core/operators/matrices/subproblem_operators.jl` takes `N`
-    from the subproblem's coupled basis and does not use `op.basis` to convert
-    the lift column. At a fixed mode, passing the state basis or its first or
-    second derivative basis therefore gives the same subproblem lift matrix.
-    This implementation detail is not a mathematical equivalence between those
-    polynomial bases. The standalone `evaluate_lift` path does use `op.basis`
-    to construct its output field, so the basis argument is not universally ignored.
+    The subproblem matrix uses the coupled basis size and mode index. At a fixed
+    mode it produces the same column for the state or derivative basis.
+    Standalone `evaluate_lift` uses `op.basis` to construct the output field.
 
 ### Why still pass the derivative basis?
 
-The examples use `derivative_basis(zb, 1)` for gradient substitutions and
-`derivative_basis(zb, 2)` for direct second-order equations. This states the
-intended output space and keeps basis-dependent operations explicit.
-Mathematically, a Chebyshev-T derivative can be represented in Chebyshev-U;
-changing the tau polynomial family generally changes the discretization.
-Tarang's current subproblem columns do not implement that basis conversion,
-so the syntax alone does not establish an ultraspherical representation or
-its conditioning properties.
+The derivative basis identifies the polynomial space of the residual. For
+example, a Chebyshev-T derivative can be represented in Chebyshev-U. Changing
+the tau polynomial can change the discretization. The current subproblem
+matrix does not perform that conversion.
 
 ## Boundary Conditions as Algebraic Constraint Rows
 
-When you write
+A wall condition such as
 
 ```julia
 add_bc!(problem, "u(z=-1) = 0")
 ```
 
-Tarang produces a new equation row that looks like
+adds a row of the form
 
 ```math
 \sum_{n=0}^{N-1} a_n\, T_n(-1) \;=\; 0,
 ```
 
-i.e. a linear combination of `u`'s coefficients that equals the boundary value. **This row is added to the system, not substituted in.** It's an *algebraic* equation — there is no time derivative, so it contributes nothing to the `M` matrix in the `M·dX/dt + L·X = F` formulation. In the linear-algebra picture:
-
-- The PDE contributes `Nz` rows; the boundary conditions add constraint rows
-- `tau_u1`, `tau_u2` contribute columns (one each, at the lift modes)
-- BC rows are zero in `M` (no time derivative) → they're pure algebraic constraints
-- The combined LHS matrix is square because `(PDE rows + BC rows) = (state cols + tau cols)`
-
-Match scalar tau DOFs to the added scalar constraints, including vector components
-and gauge conditions. This balances the dimensions; it does not guarantee full
-rank. Missing BCs or unused tau columns can leave a non-square or singular system.
+The boundary rows constrain linear combinations of the field coefficients
+and have zero entries in the mass matrix. Tau unknowns add columns. Match
+each scalar constraint, including vector components and gauges, to a scalar
+tau degree of freedom. A square matrix can still be singular.
 
 ### DAE-style handling in InitialValueProblem steppers
 
@@ -239,10 +197,8 @@ inhomogeneous bulk algebraic equations.
 
 ## First-Order Formulation (Recommended)
 
-The channel-flow examples use **first-order-style tau substitutions**: define an
-augmented gradient expression and apply divergence to it. This does not introduce
-a separately evolved gradient field. The derivative basis names the intended
-space, subject to the matrix-representation limitation above:
+In channel-flow examples the augmented gradient is an expression. Applying
+divergence differentiates both the field gradient and its tau correction.
 
 ```julia
 lift_basis = derivative_basis(zbasis, 1)
@@ -251,15 +207,12 @@ lift_basis = derivative_basis(zbasis, 1)
 grad_u = grad(u) + ez * τ_lift(tau_u1)
 ```
 
-`grad_u` includes the first tau correction; `div(grad_u)` applies its derivative
-along with the Laplacian of `u`. Register the expressions so equations can name them:
+Register the expressions so equation strings can name them.
 
 ```julia
 add_parameters!(problem, nu=nu, grad_u=grad_u, τ_lift=τ_lift)
 add_equation!(problem, "∂t(u) - nu*div(grad_u) + ∇(p) + τ_lift(tau_u2) = -u⋅∇(u)")
 ```
-
-How the two formulations compare:
 
 | Aspect | 2nd-order (`Δ(u)`) | First-order (`div(grad_u)`) |
 |---|---|---|
@@ -268,18 +221,13 @@ How the two formulations compare:
 | Boundary enforcement | Two high-mode lift columns in the bulk equation | Split between the gradient substitution and the evolution equation |
 | Recommended use | Compact scalar BVPs and small prototypes | Coupled IVPs and production flow problems |
 
-The convention we use throughout Tarang's examples is:
-
-- `tau_u1` — correction added inside `grad_u`, one-dimensional (xbasis only)
-- `tau_u2` — correction added to the evolution equation directly, one-dimensional (xbasis only)
-
-For a vector field `u`, both taus are VectorFields (one component per velocity
-component). Their placement in different expressions does not assign them to
-individual walls: both are determined jointly by the coupled system and its BCs.
+Both velocity taus are vector fields on the tangential bases. The wall
+conditions determine them jointly.
 
 ## Worked Example: 2D Rayleigh–Bénard Convection
 
-Here is the full first-order RBC setup, which is the `examples/ivp/rayleigh_benard_2d.jl` example in the repository. This is the **canonical pattern** to copy for any 2D channel-flow problem with non-periodic BCs.
+In `examples/ivp/rayleigh_benard_2d.jl`, temperature and velocity each have
+two wall conditions. Pressure needs one gauge.
 
 ```julia
 using Tarang
@@ -351,12 +299,9 @@ add_bc!(problem, "integ(p) = 0")      # pressure gauge
 solver = InitialValueSolver(problem, RK222(); dt=1e-3)
 ```
 
-**Pattern summary**:
-
-- The five `add_bc!` calls expand to **7 scalar constraint rows**: two temperature rows, four velocity rows (two vector components at each of two walls), and one pressure-gauge row. The tau variables supply the matching seven scalar tau DOFs: one each from `tau_T1` and `tau_T2`, four from the two-component `tau_u1`/`tau_u2`, and one from `tau_p`.
-- **Boundary taus retain only the tangential basis** `(xbasis,)`; the gauge tau has no bases.
-- **`tau_p` is a 0-D scalar** (no bases). It contributes a one-DOF candidate column during each subproblem build, but valid-mode filtering removes it at non-DC modes, leaving the actual gauge correction only at DC.
-- **The pressure gauge `integ(p) = 0`** is an algebraic constraint on the mean; it lives alongside the other BCs.
+At the zero Fourier mode, the five boundary calls supply seven scalar rows:
+two temperature values, four velocity components, and one pressure gauge.
+The matching taus provide seven unknowns. Other modes omit the gauge pair.
 
 ## Pressure Gauge and Valid-Mode Filtering
 
@@ -387,8 +332,8 @@ replace the need to specify independent BCs and a pressure gauge at DC.
 
 ## Number of Tau Terms
 
-For the interval/channel formulations here, balance scalar tau DOFs with the
-added scalar constraint rows (including gauge conditions). A vector-valued `add_bc!` call contributes one scalar row per component, and a vector tau field contributes the corresponding component-wise tau DOFs:
+Count scalar components and include gauge conditions. For a bounded interval,
+the differential order determines the number of independent wall data.
 
 | Scalar differential order on an interval | Independent BCs | Tau DOFs |
 |---|---|---|
@@ -396,13 +341,10 @@ added scalar constraint rows (including gauge conditions). A vector-valued `add_
 | 2nd (∂²u/∂z², via first-order form) | 2 | 2 (one in grad, one in evolution) |
 | 4th (biharmonic) | 4 | 4 |
 
-**In a 2D problem (x-Fourier, z-coupled)** each equation carries tau corrections only in the `z` direction — **not "2 per direction"**. The Fourier `x` direction is periodic and needs no tau terms. Only the coupled `z` direction contributes.
-
-**Vector equations need vector tau fields.** In RBC, `u` is a 2-component velocity, so `tau_u1` and `tau_u2` are `VectorField`s (one scalar per component per Fourier mode).
+In a Fourier–Chebyshev strip only the bounded axis needs wall taus. A
+two-component velocity requires a two-component tau for each vector condition.
 
 ## Time- and Space-Dependent BCs
-
-Tarang supports boundary conditions whose value varies in time, space, or both. They are refreshed by the stepper:
 
 - **Time-dependent BCs** (e.g. `T(z=0) = sin(t)`): the RK stepper re-evaluates the BC value at each stage time `t + c[i]*dt` to supply stage-consistent boundary data. This alone does not guarantee the
   method's formal convergence order for a constrained or stiff PDE; check timestep
@@ -410,7 +352,7 @@ Tarang supports boundary conditions whose value varies in time, space, or both. 
 - **Space-dependent BCs** (e.g. `T(z=0) = sin(2*pi*x/4.0)`): at solver-build time the BC expression is evaluated on the **global** coordinate grid, and the resulting array is projected onto the Fourier modes via an unnormalized `FFTW.rfft`. Each subproblem picks its own mode from the cached coefficient array.
 - **Space+time BCs** (e.g. `T(z=0) = sin(2*pi*x/4.0) * cos(2*pi*t)`): combined — re-projected on every stage.
 
-You don't need to register coordinate fields manually. The solver auto-registers global grid arrays for every Fourier/Chebyshev axis under its element label (`"x"`, `"y"`, `"z"`, ...), so BC string expressions can reference those coordinates directly:
+BC strings can use coordinate labels (`x`, `y`, `z`) from Fourier or Chebyshev bases.
 
 ```julia
 add_bc!(problem, "T(z=0) = 1 + 0.1*sin(2*pi*x/4.0)")   # Lx = 4.0, written literally
@@ -420,15 +362,11 @@ add_bc!(problem, "T(z=0) = sin(t)")                     # time-dependent
 Both are enforced to machine precision — measured `max|T(z=0) − target|` of `2.2e-16`
 (space) and `2.3e-16` (time) after 5 RK222 steps of a diffusion problem.
 
-!!! warning "BC strings cannot see Julia variables"
-    A BC string is parsed by Tarang's own expression parser, not by Julia, so it
-    resolves only coordinate names (`x`, `y`, `z`), the time variable `t`, and names
-    registered with `add_parameters!`. A bare Julia binding — `"T(z=0) = 1 + 0.1*sin(2*pi*x/Lx)"`
-    with `Lx = 4.0` defined in your script — logs `Warning: Unknown variable: Lx` and is
-    then **enforced as zero**, silently satisfying the wrong condition (measured error
-    against the intended profile: `1.1`). Interpolate the value (`"…/$Lx)"`), write the
-    literal, or register it with `add_parameters!`. The same applies to the *location*:
-    use `"T(z=$Lz) = 0"`, or register `Lz` before using `"T(z=Lz) = 0"`.
+!!! warning "Names in boundary expressions"
+    Interpolate Julia values, write literals, or register names with
+    `add_parameters!`. An unknown value can be enforced as zero after a
+    warning. This also applies to wall locations. Write `"T(z=$Lz) = 0"`
+    or register `Lz` before using `"T(z=Lz) = 0"`.
 
 `BoundaryValueSolver` prepares spatial BC expressions for both linear and
 nonlinear boundary-value problems at construction, using `t = 0`. Initial-value
@@ -440,7 +378,7 @@ Under MPI, every rank evaluates the BC expression on the full (global) grid and 
 
 ## Inspecting BC Satisfaction
 
-After a solve, you can verify that the BCs are actually being enforced:
+Read the grid values at both walls after solving.
 
 ```julia
 # After solve!()
@@ -457,14 +395,11 @@ u_data = get_grid_data(u)
 
 For a vector field, index a component: `get_grid_data(u.components[2])[:, 1]`.
 
-Tau fields with coefficient storage can expose the corrections chosen by a
-BVP solve or an IVP step. For example, the Fourier-dependent taus in the RK222
-example below are scattered back to their fields. This is not a guarantee that
-every timestepper exposes every internal stage tau: bases-free scalars can use
-solver-owned storage, and final updates differ between schemes.
+Taus with coefficient storage can expose the computed corrections. The RK222
+example below returns Fourier-dependent taus to their fields. Bases-free scalars
+may use solver-owned storage, and the available final values depend on the stepper.
 
-Continuing from the quick-start setup, this forced diffusion step demonstrates
-nonzero IVP tau values while retaining homogeneous wall conditions:
+Use the quick-start domain to inspect nonzero taus after one forced diffusion step.
 
 ```julia
 forcing = ScalarField(dom, "forcing")
@@ -506,61 +441,19 @@ run!(solver;
 
 ## Common Pitfalls
 
-### 1. Wrong number of tau fields
-
-For a scalar second-order equation, two wall constraints and only one tau
-produce `N+2` rows but `N+1` columns: a non-square, overdetermined system. Extra
-unconstrained taus instead add columns and can make the system underdetermined.
-
-**Fix**: count the scalar constraint rows — including gauge conditions like `integ(p) = 0`, and counting one row *per component* for a vector BC — and declare one tau DOF per row.
-
-### 2. Missing `lift()` term in the equation
-
-A tau field declared in `problem.variables` but never referenced in any equation contributes a zero column to the LHS matrix, making the system rank-deficient.
-
-**Fix**: each tau must contribute to the intended implicit system. Boundary taus
-usually enter through lifts; the pressure-gauge tau enters continuity directly.
-An augmented-gradient substitution may carry the same tau into multiple
-equations. Count independent columns, not textual occurrences of `lift()`.
-
-### 3. Wrong lift basis — and what it does *not* cause
-
-Use the explicit basis that describes the intended lift space. The current
-subproblem matrix path produces the same column for several basis choices,
-but standalone lift evaluation uses the selected basis. Do not generalize
-matrix-column equality into a claim that polynomial family never affects
-conditioning or accuracy. See the solver-view discussion above.
-
-### 4. Tau field bases don't match
-
-A tau field must live on the *complement* of the state field's bases — the state's bases **minus the coupled direction**. For a 2D state on `(xbasis, zbasis)`, the tau lives on `(xbasis,)`; for a 0-D gauge like `tau_p` it's `()`.
-
-If you accidentally declare `tau_u1 = ScalarField(dist, "tau_u1", (xbasis, zbasis))` (same bases as `u`), the `lift` call itself still *constructs* — the mistake is not caught there. It surfaces at solver build as `Warning: Matrix is not square: rows=70, cols=180` (the tau contributes a whole Chebyshev spectrum of columns instead of one), and the solve then throws a `DimensionMismatch`.
-
-**Fix**: drop the Chebyshev axis when declaring tau fields.
-
-### 5. Non-square system at DC mode
-
-Most non-square warnings at the DC Fourier mode come from a missing gauge BC like `integ(p) = 0`. The valid-mode filter pairs zero rows with eligible one-DOF columns; it cannot
-replace a missing independent constraint.
-
-**Fix**: for the incompressible formulation shown here, include `tau_p` in
-continuity and `integ(p) = 0`. Other gauge freedoms require constraints appropriate
-to their nullspaces.
-
-### 6. BC F value not reaching the stepper
-
-For inhomogeneous BCs like `T(z=0) = 1`, the stepper has to carry the value `1` through the stage RHS assembly. This happens automatically through `gather_alg_F!` + the `apply_bc_override!` path in `step_subproblem_rk!`, but only if the BC equation has a non-zero `F` expression in `equation_data[eq_idx]["F"]`.
-
-**Symptom of the bug**: `max|T|` decays to zero over time even though `T(z=0) = 1` is declared, OR `max|T|` sticks at `1/γ = 2+√2 ≈ 3.414` (the classical 1/γ scaling factor from RK222's implicit coefficient).
-
-**If you see this**: confirm you're on a recent version — this was a regression fixed after the subproblem-architecture rewrite. The `apply_bc_override!` override is what enforces `L_row·X = F_BC` at every stage regardless of accumulation history.
+| Symptom | What to check |
+|:---|:---|
+| Non-square system | Count scalar wall and gauge rows, including each vector component. Two walls on a second-order interval need two tau degrees of freedom. |
+| Zero or dependent tau column | Include every tau in the implicit equations. Lift boundary taus into independent columns. Add the pressure-gauge tau directly to continuity. |
+| Too many columns per Fourier mode | Boundary taus retain only tangential bases, e.g. `(xbasis,)`. The pressure-gauge tau uses `()`. |
+| Singular zero mode | Supply an independent constraint for each nullspace. For incompressible pressure use `integ(p) = 0` with `tau_p` in continuity. |
+| Unexpected lift output | Pass the intended derivative basis explicitly. Standalone evaluation uses it to construct the output field. |
+| Fixed wall value decays to zero or reaches `2 + √2` with RK222 | Check the BC target in `equation_data` and the algebraic row scaling in `apply_bc_override!`. |
 
 ## Historical Note
 
-The tau method was introduced by **Cornelius Lanczos** in 1938 as an approximation technique: rather than solving a PDE exactly, he sought polynomial approximations that satisfied the PDE with a small residual (the "tau error"). It was refined for spectral methods by **Steven Orszag**, **David Gottlieb**, and others in the 1970s–80s, and adapted to modern lift-based formulations by **Keaton Burns et al.** in the 2010s.
-
-The name "tau" (τ) comes from Lanczos's notation for the residual/correction terms introduced when truncating the polynomial expansion and enforcing boundary conditions.
+Lanczos introduced the tau method in 1938. The symbol τ denotes residual
+corrections to the truncated polynomial expansion.
 
 ## References
 

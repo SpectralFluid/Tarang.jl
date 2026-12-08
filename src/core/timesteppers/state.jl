@@ -77,7 +77,7 @@ mutable struct TimestepperState{TS<:TimeStepper, V<:Vector{<:ScalarField}, W<:Ve
 
         for _ in 1:workspace_sets
             for field in initial_state
-                ws_field = ScalarField(field.dist, field.name, field.bases, field.dtype)
+                ws_field = _new_workspace_field(field, field.name)
                 push!(workspace_fields, ws_field)
             end
         end
@@ -700,7 +700,7 @@ function get_workspace_field!(state::TimestepperState, template::ScalarField, id
             # requested slot keeps its caller's template, including its name.
             source = slot == idx || isempty(current) ? template : current[mod1(slot, length(current))]
             push!(state.workspace_fields,
-                  ScalarField(source.dist, source.name, source.bases, source.dtype))
+                  _new_workspace_field(source, source.name))
         end
         state.workspace_allocated = true
     end
@@ -875,7 +875,8 @@ function copy_field_data!(dest::ScalarField, src::ScalarField; preserve_layout::
         return
     end
 
-    # copyto! works on both CPU and GPU arrays
+    size(dest_data) == size(src_data) || throw(DimensionMismatch(
+        "Cannot copy grid of size $(size(src_data)) into $(size(dest_data)) for $(dest.name)"))
     copyto!(dest_data, src_data)
     dest.current_layout = src.current_layout
 end

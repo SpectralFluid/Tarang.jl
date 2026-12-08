@@ -1,6 +1,6 @@
 # Bases API
 
-Spectral bases define how functions are represented in each coordinate direction. Tarang.jl provides Fourier, Chebyshev, and Legendre bases for different boundary conditions.
+Choose one spectral basis per coordinate.
 
 ## Docstrings
 
@@ -12,14 +12,6 @@ ChebyshevU
 Legendre
 ```
 
-## Overview
-
-Each coordinate dimension requires a spectral basis that determines:
-- **Representation**: How functions are expanded (Fourier series, polynomial series, etc.)
-- **Boundary conditions**: Periodic, non-periodic, or special constraints
-- **Grid points**: Where functions are evaluated (collocation points)
-- **Derivatives**: How differentiation is computed in spectral space
-
 ## Basis Selection Guide
 
 | Basis Type | Use Case | Boundary Conditions | Grid Points |
@@ -30,7 +22,7 @@ Each coordinate dimension requires a spectral basis that determines:
 | `ChebyshevU` | Bounded, special BCs | Custom | Gauss (interior only) |
 | `Legendre` | Bounded, alternative | Dirichlet/Neumann | Gauss-Legendre (interior only) |
 
-All examples on this page assume a coordinate system and a distributor:
+The examples share this coordinate system and distributor.
 
 ```julia
 using Tarang
@@ -46,7 +38,7 @@ x, z   = coords["x"], coords["z"]
 
 ### RealFourier
 
-Real-valued Fourier basis for periodic coordinates with real data.
+Real-valued data on a periodic interval.
 
 **Constructor**:
 ```julia
@@ -59,12 +51,10 @@ RealFourier(
 )
 ```
 
-**Arguments**:
-- `coord`: Coordinate object for this direction
-- `size`: Number of grid points / modes along the axis
-- `bounds`: Domain boundaries (min, max), as `Float64`. Note `2π` is a `Float64` but a bare
-  `π` is an `Irrational`, so `bounds=(0.0, π)` raises a `TypeError` — write `(0.0, Float64(π))`.
-- `dealias`: Dealiasing **padding factor** (default `3/2` = the 3/2 rule; `1.0` disables dealiasing). See [Dealiasing](#Dealiasing) below — this is *not* a cutoff fraction.
+- `coord` selects the coordinate.
+- `size` sets the number of grid points.
+- `bounds` takes two `Float64` endpoints. Use `Float64(π)` for a bare `π`.
+- `dealias` sets the nonlinear padding factor. The default is `3/2`. [Dealiasing](#Dealiasing)
 
 **Examples**:
 
@@ -83,8 +73,7 @@ Both odd and even grid sizes are supported. The real FFT stores
 `fld(size, 2) + 1` coefficients along its compressed axis. Only even sizes
 have a Nyquist bin.
 
-**Properties**: basis metadata lives in `basis.meta`; the basis object itself has no `size`,
-`bounds` or `dealias` field.
+Read basis properties from `basis.meta`.
 
 ```julia
 basis = RealFourier(x; size=32, bounds=(0.0, 4.0))
@@ -109,8 +98,8 @@ z_basis = ChebyshevT(z; size=12, bounds=(0.0, 1.0))
 xg, zg  = local_grids(dist, basis, z_basis)
 ```
 
-`local_grid`/`local_grids` return each rank's *local* slice, so the same code works serially
-and distributed. Grid spacing for a whole domain is `grid_spacing(domain)`.
+`local_grid` and `local_grids` return this rank's coordinates. Use
+`grid_spacing(domain)` for grid spacing.
 
 **Wavenumbers**:
 ```julia
@@ -122,8 +111,6 @@ k = wavenumbers(basis)
 Coefficient arrays produced by the transforms use the real-to-complex (rfft) half spectrum
 of length `N÷2+1`; the matching wavenumbers are `Tarang.wavenumbers_rfft(basis)`
 (`[0, 1, 2, ..., N/2] * 2π/L`).
-
-**Memory Savings**: RealFourier uses real-to-complex FFT, saving ~50% memory compared to ComplexFourier.
 
 ---
 
@@ -150,11 +137,6 @@ ComplexFourier(
 # Complex Fourier basis
 basis = ComplexFourier(x; size=16, bounds=(0.0, 2π))
 ```
-
-**Use Cases**:
-- Complex-valued fields (e.g., quantum mechanics)
-- Incompatible with RealFourier optimizations
-- More general but uses more memory
 
 **Wavenumbers**:
 ```julia
@@ -198,7 +180,7 @@ basis = ChebyshevT(z; size=12, bounds=(0.0, 1.0))
 basis = ChebyshevT(z; size=32, bounds=(-1.0, 1.0))
 ```
 
-**Properties**: as for the Fourier bases, everything lives in `basis.meta`:
+Access Chebyshev metadata through `basis.meta`.
 
 ```julia
 basis.meta.element_label   # "z"
@@ -223,17 +205,13 @@ zg = local_grid(basis, dist, 1)
 
 **Polynomial Expansion**:
 
-Functions are expanded as:
 ```math
 f(x) = \sum_{n=0}^{N-1} a_n T_n(x)
 ```
 
 where T_n(x) is the nth Chebyshev polynomial.
 
-**Boundary Conditions**:
-- Values at boundaries are grid points (includes endpoints)
-- Well-suited for Dirichlet boundary conditions
-- Can handle Neumann conditions with tau method
+The endpoint nodes support Dirichlet data. Use tau constraints for value or derivative conditions.
 
 ---
 
@@ -249,11 +227,6 @@ ChebyshevU(
     bounds::Tuple{Float64,Float64}=(-1.0, 1.0)
 )
 ```
-
-**Use Cases**:
-- Specific boundary condition types
-- Alternative to ChebyshevT for some problems
-- Less commonly used than ChebyshevT
 
 **Grid Points (Gauss)**:
 ```julia
@@ -296,19 +269,11 @@ zg = local_grid(basis, dist, 1)
 # (zg[1] ≈ 0.0092, zg[end] ≈ 0.9908 for bounds=(0.0, 1.0), size=12)
 ```
 
-**Comparison with Chebyshev**:
-- Similar accuracy and convergence properties
-- Different grid point distribution: ChebyshevT includes the endpoints, Legendre does not
-- Choice often based on problem-specific considerations
-- Legendre may be preferred for some weight functions
-- Legendre is **serial only**: MPI runs raise an error (`MPI parallelization is not yet
-  supported for Legendre bases`)
+Gauss–Legendre nodes exclude both endpoints. Legendre transforms require a serial domain.
 
 ---
 
 ## Compound Bases
-
-For multi-dimensional problems, combine bases for each direction.
 
 **Example: 2D Rayleigh-Bénard** (using the `coords` / `dist` from the top of this page):
 ```julia
@@ -389,15 +354,11 @@ get_grid_data(T) .= sin.(2π/4 .* xg) .* sin.(π .* zg')   # L_x = 4, so 2π/4 i
 ensure_layout!(T, :c)
 ```
 
-Broadcasting against `local_grids` is the idiom to use: it is correct serially and under MPI,
-where each rank owns only a slab of the grid. Function-based `set!` uses the same
-local coordinates.
+Broadcast against `local_grids` to initialize this rank's portion of the field.
 
 ---
 
 ## Differentiation
-
-Spectral differentiation is computed by applying operators in spectral space.
 
 ### Fourier Differentiation
 
@@ -452,12 +413,11 @@ needs tau variables — see [Tau Method](../pages/tau_method.md).
 
 ## Dealiasing
 
-Dealiasing prevents aliasing errors in nonlinear terms.
-
 ### `dealias` is a padding factor
 
 `dealias` controls the working resolution for nonlinear products. A factor of
 `3/2` resolves quadratic products before projection onto the original modes.
+Field squares written as `u^2` use the same projection as `u*u`.
 Any value `≤ 1` switches padding off on that axis.
 
 ```julia
@@ -482,10 +442,7 @@ their original product grid.
 
 ### When to Dealias
 
-- **Always**: For products of fields (e.g., `u*∂x(u)`)
-- **Optional**: For linear problems
-- **Recommend**: 3/2 rule for most problems (the default)
-- **Higher**: `dealias=2.0` for very nonlinear problems
+Linear terms require no padding. For quadratic products, use `dealias=3/2`.
 
 ---
 

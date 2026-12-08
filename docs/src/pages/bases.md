@@ -1,6 +1,6 @@
 # Spectral Bases
 
-Spectral bases define how functions are represented in each coordinate direction.
+Choose a basis for each axis according to its boundary conditions and field type.
 
 ## Basis Selection Guide
 
@@ -34,8 +34,7 @@ basis = RealFourier(x; size=128, bounds=(0.0, 2π), dealias=3/2)
 - `bounds`: Domain boundaries (min, max)
 - `dealias`: Padding factor, `3/2` by default (see the Dealiasing section below)
 
-**Properties** live under `basis.meta`; the basis object itself has no `size`/`bounds`
-fields (`basis.size` throws a `FieldError`):
+Read `size`, `bounds`, and `dealias` from `basis.meta`.
 
 ```julia
 basis.meta.size           # 128         number of modes
@@ -97,13 +96,8 @@ Alternative to Chebyshev for bounded domains. Grid points are the Gauss-Legendre
 basis = Legendre(z; size=64, bounds=(0.0, 1.0))
 ```
 
-**When to use:**
-- Some problems with specific weight functions
-- Alternative numerical properties
-- Generally similar to ChebyshevT
-
-Note that a Legendre derivative inside an explicit (RHS) term is not compiled by the lazy
-RHS — see [Solvers](solvers.md). Keep non-Fourier derivatives on the implicit side.
+Keep Legendre derivatives on the implicit side for compiled RHS execution.
+[Solvers](solvers.md)
 
 ## Resolution Guidelines
 
@@ -133,8 +127,8 @@ N = ceil(Int, L / η)        # Required modes (minimum)
 
 ## Dealiasing
 
-Prevents aliasing errors in nonlinear terms. `dealias` is a **padding factor**, not a
-cutoff fraction: values `> 1` dealias, values `<= 1` switch dealiasing **off**.
+`dealias` sets the padding factor for nonlinear products. Values above one
+enable padding on the axis. Values at or below one disable it.
 
 ### 3/2 Rule
 
@@ -187,8 +181,6 @@ The ChebyshevT default is `1`. Legendre products use the original nodes.
 
 ## Multi-Dimensional Domains
 
-Combine bases for each direction:
-
 ```julia
 coords = CartesianCoordinates("x", "z")
 dist = Distributor(coords; dtype=Float64, device=CPU())
@@ -233,8 +225,7 @@ padded by `dealias` — padding happens inside the nonlinear-product evaluation 
 
 ### Grid Points
 
-`local_grids` returns each rank's **local** slice of the per-axis grids, so the same code
-is correct in serial and under MPI:
+`local_grids` returns the coordinate vectors owned by each rank.
 
 ```julia
 x_grid, z_grid = local_grids(dist, x_basis, z_basis)
@@ -244,16 +235,14 @@ get_grid_data(field) .= sin.(2π .* x_grid ./ 4.0) .* z_grid'
 ensure_layout!(field, :c)
 ```
 
-`create_meshgrid` builds full-rank meshgrid arrays (one array per coordinate, each of the
-**global** grid shape), which is convenient in serial post-processing:
+`create_meshgrid` builds one full global array per coordinate.
 
 ```julia
 mesh = create_meshgrid(domain; on_device=false)   # Dict("x" => …, "z" => …)
 X, Z = mesh["x"], mesh["z"]                       # each 256 × 64 here
 ```
 
-Because these are global arrays, use `local_grids` (not `create_meshgrid`) whenever the
-result is broadcast into field data under MPI.
+Use `local_grids` when initializing a distributed field.
 
 ## Performance Tips
 

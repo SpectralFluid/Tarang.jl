@@ -23,6 +23,37 @@ indistinguishable from a correct one by any shape, type, or did-it-throw check.
 using Test
 using Tarang
 
+@testset "Periodic Helmholtz equations need no wall rows" begin
+    for problem_type in (LinearBoundaryValueProblem, NonlinearBoundaryValueProblem)
+        domain = PeriodicDomain(8)
+        u, f = ScalarField(domain, "u"), ScalarField(domain, "f")
+        set!(f, x -> 2 + cos(2x))
+        problem = problem_type([u])
+        add_parameters!(problem; f)
+        add_equation!(problem, "u - lap(u) = f")
+        solve!(BoundaryValueSolver(problem))
+        @test grid_data!(u) ≈ 2 .+ 0.2 .* cos.(2 .* (0:7) .* (2π / 8)) atol=1e-11
+    end
+end
+
+@testset "Real wall data supplies both signed Fourier modes of a complex solution" begin
+    coords = CartesianCoordinates("z", "x")
+    dist = Distributor(coords; dtype=ComplexF64)
+    bz = ChebyshevT(coords["z"]; size=16, bounds=(0., 2.))
+    bx = RealFourier(coords["x"]; size=8, bounds=(0., 2π))
+    u = ScalarField(dist, "u", (bz,bx), ComplexF64)
+    a, b = (ScalarField(dist, name, (), ComplexF64) for name in ("a","b"))
+    p = LinearBoundaryValueProblem([u,a,b])
+    lb = derivative_basis(bz, 1)
+    add_parameters!(p; l1=lift(a,lb,-1), l2=lift(b,lb,-2))
+    add_equation!(p, "lap(u) + l1 + l2 = 0")
+    add_bc!(p, "u(z=0) = cos(x)")
+    add_bc!(p, "u(z=2) = 0")
+    solve!(BoundaryValueSolver(p))
+    z = Tarang._native_grid(bz, 1) .+ 1
+    @test grid_data!(u) ≈ sinh.(2 .- z) ./ sinh(2) .* cos.((0:7)' .* (2π / 8)) atol=1e-10
+end
+
 @testset "A pure-Fourier LinearBoundaryValueProblem with a point BC refuses instead of returning zero" begin
     N = 16
     domain = PeriodicDomain(N)
@@ -152,4 +183,45 @@ check_periodic_steady_forcing(CPU())
     eqn_sizes = [8 for _ in p2.equation_data]
     Fv = Tarang.build_forcing_vector(p2, eqn_sizes, 8 * length(p2.equation_data))
     @test all(iszero, Fv)
+end
+
+@testset "Fourier steady equations retain their operators and compatibility conditions" begin
+    domain = PeriodicDomain(8)
+    u, f = ScalarField(domain, "u"), ScalarField(domain, "f")
+    x = (0:7) .* (2π / 8)
+    function steady(equation)
+        problem = LinearBoundaryValueProblem([u])
+        add_parameters!(problem; f)
+        add_equation!(problem, equation)
+        return BoundaryValueSolver(problem)
+    end
+    set!(f, x -> cos(2x))
+    solve!(steady("u + fraclap(u, 1) = f"))
+    @test grid_data!(u) ≈ cos.(2x) ./ 5 atol=1e-13
+    @test_throws ArgumentError solve!(steady("u + u[1] = f"))
+
+    set!(f, x -> 1 + cos(x))
+    set!(u, 7.)
+    solver = steady("lap(u) = f")
+    @test_throws "Inconsistent boundary-value system" solve!(solver)
+    @test all(≈(7.), grid_data!(u))
+    set!(f, cos)
+    solve!(solver)
+    @test grid_data!(u) ≈ -cos.(x) atol=1e-12
+end
+
+@testset "Steady forcing uses each equation's real or complex field" begin
+    for reverse_order in (false, true)
+        domain = PeriodicDomain(8)
+        r = ScalarField(domain.dist, "r", domain.bases, Float64)
+        c = ScalarField(domain.dist, "c", domain.bases, ComplexF64)
+        problem = LinearBoundaryValueProblem(reverse_order ? [c,r] : [r,c])
+        add_parameters!(problem; ii=1.0im)
+        for eq in (reverse_order ? ("c = ii", "r = 1") : ("r = 1", "c = ii"))
+            add_equation!(problem, eq)
+        end
+        solve!(BoundaryValueSolver(problem))
+        @test all(≈(1.), grid_data!(r))
+        @test all(≈(im), grid_data!(c))
+    end
 end

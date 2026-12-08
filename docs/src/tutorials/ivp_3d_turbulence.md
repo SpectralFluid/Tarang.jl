@@ -1,10 +1,10 @@
 # Tutorial: 3D Turbulence Simulation
 
-This tutorial demonstrates setting up and running a 3D turbulent flow simulation using Tarang.jl.
+Track kinetic energy and enstrophy as a 3D Taylor–Green vortex decays in a periodic box.
 
 ## Physical Problem
 
-We simulate decaying turbulence in a triply-periodic box, governed by the incompressible Navier-Stokes equations:
+The incompressible Navier–Stokes equations govern the flow.
 
 ```math
 \begin{aligned}
@@ -18,16 +18,12 @@ kinematic viscosity.
 
 ### Formulation: vorticity and vector potential
 
-Tarang's pure-Fourier time-stepping path integrates each field with an implicit linear operator that
-is *diagonal* in Fourier space (a Laplacian, a hyper/fractional Laplacian, a constant damping, or a
-derivative of the field itself). The pressure-velocity saddle-point system is not of that form: an
-implicit $\nabla p$ couples a *different* field into the momentum equation, and the solver rejects it
-(under MPI it raises an error; in serial the coupled system is singular and the implicit solve is
-silently dropped, leaving $p = 0$ and a velocity that is no longer divergence-free).
+On a diagonal Fourier path, the implicit operator acts separately on each
+field. An implicit pressure gradient couples momentum to a different field.
+The vorticity formulation avoids this coupling.
 
-In a triply-periodic box the pressure can be removed analytically, which is what we do here. Taking
-the curl of the momentum equation gives the vorticity equation, and the velocity is recovered from a
-vector potential $\mathbf{A}$ in the Coulomb gauge:
+Taking the curl removes pressure. In the Coulomb gauge the vector potential
+``\mathbf A`` determines velocity.
 
 ```math
 \begin{aligned}
@@ -37,15 +33,12 @@ vector potential $\mathbf{A}$ in the Coulomb gauge:
 \end{aligned}
 ```
 
-Every implicit term is now a Laplacian (diagonal), every nonlinear term is explicit and differentiated
-along Fourier axes only, and the two constraint equations are exactly the Poisson / algebraic-substitution
-pattern the solver refreshes each step.
+Each step treats the Laplacians implicitly, evaluates the nonlinear terms
+explicitly, and reconstructs velocity from the vector potential.
 
-A velocity built as $\mathbf{u} = \nabla\times\mathbf{A}$ is divergence-free *whatever* $\mathbf{A}$ is, so
-$\max|\nabla\cdot\mathbf{u}| \approx 8\times10^{-15}$ (measured on the $32^3$ run below) confirms nothing on
-its own. The check that actually tests the Poisson solve is the reconstructed velocity itself: after one
-step `max|u1| = 0.999940`, matching the analytic viscous decay of the Taylor-Green amplitude,
-$e^{-3\nu\,\Delta t} = 0.999940$, to seven digits.
+Taking a curl makes the velocity divergence-free for any potential. Check the
+Poisson solve against the Taylor–Green amplitude. After one step on the serial
+$32^3$ grid, `max|u1| = 0.999940` agrees with $e^{-3\nu\,\Delta t}$.
 
 ## Domain Setup
 
@@ -62,8 +55,8 @@ coords = CartesianCoordinates("x", "y", "z")
 dist   = Distributor(coords; dtype=Float64, device=CPU())
 ```
 
-Leave `mesh` unset unless you have a reason: the distributor picks a valid process mesh for you
-(`(1, 2)` on 2 ranks, `(2, 2)` on 4 ranks).
+Omit `mesh` for automatic selection. The default is `(1, 2)` on two ranks
+and `(2, 2)` on four.
 
 !!! tip "Keep at least one grid axis local"
     On eight CPU ranks, the default `mesh=(2, 4)` splits the last two axes into
@@ -72,8 +65,6 @@ Leave `mesh` unset unless you have a reason: the distributor picks a valid proce
     local axis for each transform stage.
 
 ### Spectral Bases
-
-All directions are periodic, so we use Fourier bases:
 
 ```julia
 L  = 2π       # domain size
@@ -88,17 +79,10 @@ z_basis = RealFourier(coords["z"]; size=N, bounds=(0.0, L), dealias=3/2)
 domain = Domain(dist, (x_basis, y_basis, z_basis))
 ```
 
-!!! note "Dealiasing"
-    `dealias` is a **padding factor**, not a cutoff fraction. `dealias=3/2` pads the transform by 3/2
-    and truncates the nonlinear product back to $|k| \le N/3$ — the 3/2 rule (equivalently, the 2/3
-    rule). Any value **≤ 1 disables dealiasing entirely**, so `dealias=2/3` leaves the product fully
-    aliased. `3/2` is also the default for `RealFourier` and `ComplexFourier`.
+Use `dealias=3/2` to pad nonlinear products before truncating to the base modes.
 
-!!! info "No Tau Fields Needed for Boundaries"
-    Since all directions use periodic Fourier bases, **no boundary conditions are required**. The tau
-    variables below are gauge constants for the Poisson equations (they fix the $k=0$ mode of the
-    vector potential), not boundary-condition unknowns. Tau fields with the `lift()` operator are
-    needed for non-periodic directions — see the [Boundary Conditions Tutorial](boundary_conditions.md).
+Periodicity supplies the boundary conditions. The constant tau fields fix
+the zero modes of the vector potential.
 
 ## Fields and Problem Definition
 
@@ -209,8 +193,8 @@ for w in (w1, w2, w3)
 end
 ```
 
-`local_grids` returns each rank's **local** slice of the coordinate axes, so the same code is correct
-in serial and under MPI. The function form `set!(field, f)` also uses local coordinates.
+`local_grids` returns each rank's coordinates. A function passed to `set!`
+also evaluates on the local grid.
 
 ### Random Initial Conditions
 
@@ -233,8 +217,7 @@ gives `max|∇·u| ≈ 3e-13`.
 
 ### Diagnostics
 
-Kinetic energy, enstrophy and dissipation are box averages. `global_mean` reduces the local slab and
-performs the MPI reduction itself — never wrap it in another `MPI.Allreduce`:
+The diagnostics below are box averages. `global_mean` includes the MPI reduction.
 
 ```julia
 function kinetic_energy()
@@ -254,31 +237,16 @@ end
 dissipation() = 2 * nu * enstrophy()     # ε = 2νΩ
 ```
 
-For the Taylor-Green initial condition these give `Ω = 0.375` and `ε = 7.5e-3` at `Re = 100` as soon as the
-vorticity is set, and `KE = 0.125` **once the solver has taken a step**.
+At `Re = 100` the initial vorticity gives `Ω = 0.375` and `ε = 7.5e-3`.
+Velocity is a constraint field. Its grid data starts at zero and gives
+`KE = 0.124985` after the first serial step (analytic initial value `0.125`).
 
-!!! note "`kinetic_energy()` reads 0.0 before the first step"
-    Only the vorticity is initialized; `u1, u2, u3` are constraint variables that the solver fills in
-    during the first step. Call `kinetic_energy()` straight after the initial condition and you get
-    exactly `0.0`, not `0.125`. After one step it is `0.124985`.
-
-!!! warning "Reading the velocity back under MPI"
-    The velocity is a *substitution constraint* (`u = ∇ × A`). Serial CPU and
-    single-GPU output is observational: a handler stages the constraint state
-    produced by the completed timestep without solving it again, so writing a
-    snapshot no longer changes `u1, u2, u3`.
-
-    **Under MPI, on every step**, handler or no handler, the reconstructed
-    velocity remains corrupted (measured identically at np = 2, 4 and 8:
-    `max|u1| = 0.6658` against a true `0.9987`).
-
-    What is *not* affected is the physics. The time-stepped vorticity is bit-identical at np = 1, 2 and 4
-    (`max|w1| = 0.998933308710438` at all three), and the enstrophy after 20 steps agrees to ~15 digits
-    (`0.374138356478886`; the MPI reduction can differ in the last ulp because it sums in a different
-    order) whether a handler writes every iteration or not — the solver's internal RHS uses a correct
-    velocity. So `enstrophy()` and `dissipation()` are trustworthy everywhere. Take `kinetic_energy()` and
-    the velocity spectrum below from a serial run; under MPI, diagnose with the vorticity or reconstruct
-    the velocity from saved vorticity snapshots in post-processing.
+!!! warning "Velocity diagnostics under MPI"
+    In this example the reconstructed velocity read from distributed fields
+    can disagree with the serial result. On two, four, and eight ranks,
+    `max|u1|` was `0.6658` versus `0.9987` in serial, while enstrophy agreed
+    to roundoff. For MPI runs, diagnose enstrophy and dissipation from
+    vorticity. Reconstruct velocity from saved vorticity for energy or spectra.
 
 ### Energy Spectrum
 
@@ -298,9 +266,8 @@ end
 
 ## Time Integration
 
-`run!` drives the loop: it steps the solver, writes any handler created with the solver, fires
-callbacks at their intervals, and closes the handlers at the end. An `Int` callback interval fires every
-N iterations; a `Float64` interval fires every Δt of simulation time.
+`run!` advances the solver, processes registered output, and calls `report` at
+the requested interval.
 
 ```julia
 function report(s)
@@ -331,15 +298,8 @@ higher `N`) to see the enstrophy rise as the Taylor-Green vortex breaks down.
 
 ## Saving Snapshots
 
-`add_file_handler(path, solver; ...)` registers the handler **with the solver**, so `run!` writes it
-automatically — declare it *before* `run!`, in place of the bare `run!` above.
-
-!!! warning "Pass field objects to `add_task!`, not strings"
-    `add_task!(handler, w1; name="w1")` — a field object — is the only form that reliably works. Strings
-    behave three different ways: a bare field name (`"w1"`) is resolved and written correctly; a compound
-    expression (`"w1*w1"`, `"w1 + w1"`) is **silently written as a zero scalar** — not even the right
-    shape, you get a `(n_writes,)` array of `0.0` instead of a field; and a derivative expression
-    (`"∂x(w1)"`) throws a `MethodError` outright.
+Register the snapshot handler before calling `run!`. Pass the three vorticity
+fields to `add_task!`. [Other task expressions](analysis_and_output.md)
 
 ```julia
 snapshots = add_file_handler("turb3d/turb3d", solver; sim_dt=0.1, max_writes=10)
@@ -359,12 +319,8 @@ Tarang.group_ncread(f, "vars", "w3")         # (write, x, y, z)
 Tarang.group_ncread(f, "time", "sim_time")   # (write,)
 ```
 
-!!! warning "Snapshot vorticity under MPI"
-    In serial CPU and single-GPU runs, `add_task!(snapshots, u1)` writes the
-    constraint state without mutating it. Under MPI the velocity is already
-    affected by the reconstruction issue described under [Diagnostics](#Diagnostics),
-    independent of output. For distributed runs, snapshot `w1, w2, w3` and
-    reconstruct velocity in post-processing.
+For distributed output, save vorticity and reconstruct velocity as described
+under [Diagnostics](#Diagnostics).
 
 ## Performance Considerations
 
@@ -386,8 +342,6 @@ A 3D domain is decomposed with a 2D process mesh (see the warning above):
 | 8         | (2, 4)     | Basic |
 | 64        | (8, 8)     | Good scaling |
 | 512       | (16, 32)   | Large scale |
-
-Omitting `mesh=` lets the distributor choose one of these shapes for you.
 
 ### Memory Usage
 
@@ -411,17 +365,13 @@ export OMP_NUM_THREADS=1
 mpiexecjl --project=. -n 8 julia turbulence_3d.jl
 ```
 
-The script above runs unchanged in serial and under MPI. The time-stepped vorticity — and therefore the
-enstrophy and dissipation — agrees to roundoff across rank counts: after 20 steps `max|w1|` is
-`0.998933308710438` at 1, 2 and 4 ranks and `0.998933308710437` at 8, and the enstrophy agrees to ~15
-digits. Do not expect *bit*-identical results at every rank count — the distributed transforms and
-reductions reassociate the arithmetic, so the last ulp can move. (Reading the velocity back distributed
-hits the corruption noted under [Diagnostics](#Diagnostics).)
+After 20 steps, `max|w1| ≈ 0.99893331` and enstrophy is about `0.37413836`
+on one, two, four, and eight ranks. Transforms and reductions can differ in the
+last digit.
 
 ## Visualization
 
-There is no VTK/ParaView writer in Tarang. Read a slice back out of the NetCDF snapshots and hand it to
-the plotting package of your choice (Plots.jl, Makie.jl — neither is a dependency of Tarang):
+Read a NetCDF slice and pass it to a plotting package such as Plots.jl.
 
 ```julia
 f  = "turb3d/turb3d_s1/turb3d_s1.nc"

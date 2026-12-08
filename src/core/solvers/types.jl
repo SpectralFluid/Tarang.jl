@@ -275,6 +275,8 @@ mutable struct InitialValueSolver <: Solver
 
     # Solution state
     state::Vector{<:ScalarField}
+    # Public handles and the scales used to assemble the current operators.
+    state_geometry::Vector{Tuple{ScalarField,Union{Nothing,Tuple{Vararg{Float64}}}}}
     dt::Float64
 
     # Timestepper state for existing timesteppers.jl infrastructure
@@ -544,7 +546,7 @@ function _build_initial_value_solver(problem::InitialValueProblem, timestepper;
                                                assembled_global_matrices=false)
 
     solver = InitialValueSolver(base, problem, timestepper, 0.0, 0, Inf, Inf, typemax(Int),
-                                state, h, nothing, nothing, time(),
+                                state, [(f, f.scales) for f in state], h, nothing, nothing, time(),
                                 perf_stats, rhs_fallback_policy, nothing,
                                 provisional_plan, Checkpointer[], CheckpointWorkspace())
     attach_evaluator!(solver)
@@ -554,6 +556,18 @@ function _build_initial_value_solver(problem::InitialValueProblem, timestepper;
         set_time_variable!(problem.bc_manager, "t")
     end
 
+    return _assemble_ivp_geometry!(solver)
+end
+
+function _assemble_ivp_geometry!(solver::InitialValueSolver)
+    problem, state, timestepper = solver.problem, solver.state, solver.timestepper
+    for (i, field) in enumerate(state)
+        # A resized grid can still hold coefficients normalized for its old FFT.
+        if _has_nonunit_arithmetic_scale(field) || field.scales != solver.state_geometry[i][2]
+            ensure_layout!(field, :g)
+            ensure_layout!(field, :c)
+        end
+    end
     assembled_global_matrices = false
     if _gpu_pure_fourier_state(state)
         # Validate the equation IR even when no host matrices are assembled.
@@ -592,7 +606,7 @@ function _build_initial_value_solver(problem::InitialValueProblem, timestepper;
         solver.rhs_plan = nothing
     end
 
-    _prepare_boundary_values!(problem, 0.0)
+    _prepare_boundary_values!(problem, solver.sim_time)
 
     # With neither global matrices nor subproblems, nothing but the spectral
     # constraint refresh imposes the algebraic equations. Refuse one it cannot

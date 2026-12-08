@@ -124,10 +124,10 @@ function step_mcnab2!(state::TimestepperState, solver::InitialValueSolver)
             rhs .-= b[3] * LX_history[1]
         end
         zero_rows = _global_zero_mass_rows!(state, M_matrix)
-        _apply_global_algebraic_rhs!(rhs, state, solver.problem, zero_rows, b[1])
+        samples = _apply_global_algebraic_rhs!(rhs, state, solver.problem, zero_rows, b[1])
 
         # Build and solve LHS: (a[0]*M + b[0]*L) X = RHS
-        X_new = _global_multistep_solve!(state, M_matrix, L_matrix, a[1], b[1], rhs)
+        X_new = _global_multistep_solve!(state, samples, M_matrix, L_matrix, a[1], b[1], rhs)
 
         # Update state
         _push_vector_state!(state.history, X_new, current_state, 4)

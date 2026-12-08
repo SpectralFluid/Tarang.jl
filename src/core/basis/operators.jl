@@ -157,64 +157,36 @@ end
 Build conversion matrix from input basis to output basis.
 """
 function conversion_matrix(input_basis::JacobiBasis, output_basis::JacobiBasis)
-    # Key on output TYPE as well as (a,b): two bases can share Jacobi parameters
-    # but differ in normalization (e.g. ChebyshevU vs raw Jacobi(1/2,1/2)).
-    cache_key = (typeof(output_basis), input_basis.a, input_basis.b,
-                 output_basis.a, output_basis.b)
+    n_in = input_basis.meta.size
+    n_out = output_basis.meta.size
+    same_interval = input_basis.meta.bounds == output_basis.meta.bounds
+    cache_key = (typeof(output_basis), output_basis.a, output_basis.b, n_out,
+                 output_basis.meta.bounds, output_basis.meta.dtype)
 
-    if haskey(input_basis._conversion_matrix_cache, cache_key)
-        return input_basis._conversion_matrix_cache[cache_key]
+    return get!(input_basis._conversion_matrix_cache, cache_key) do
+        if same_interval && typeof(input_basis) === typeof(output_basis) &&
+           input_basis.a == output_basis.a && input_basis.b == output_basis.b
+            return sparse(1.0I, n_out, n_in)
+        elseif same_interval && input_basis isa ChebyshevT && output_basis isa ChebyshevU
+            # Keep the implicit-solver conversion exactly banded.
+            return _chebyshev_t_to_u_matrix(max(n_in, n_out))[1:n_out, 1:n_in]
+        end
+        return _collocation_conversion_matrix(input_basis, output_basis)
     end
-
-    N = input_basis.meta.size
-    a0, b0 = input_basis.a, input_basis.b
-    a1, b1 = output_basis.a, output_basis.b
-
-    if typeof(input_basis) === typeof(output_basis) &&
-       abs(a0 - a1) < 1e-10 && abs(b0 - b1) < 1e-10
-        # Equal parameters imply equal normalization only within the same
-        # basis type (e.g. U_n and P_n^(1/2,1/2) have different normalization).
-        matrix = sparse(I, N, N)
-    elseif isa(input_basis, ChebyshevT) && isa(output_basis, ChebyshevU)
-        # Exact bidiagonal T_n=(U_n-U_{n-2})/2. Kept as a clean sparse special
-        # case because it is on the implicit-solver hot path (expression_matrices
-        # for the Convert operator) and must stay banded.
-        matrix = _chebyshev_t_to_u_matrix(N)
-    else
-        # General case: collocation from the ACTUAL basis functions. Correct
-        # regardless of Chebyshev-vs-Jacobi normalization and shift direction —
-        # replaces the recurrence path (which mishandled both). See below.
-        matrix = _collocation_conversion_matrix(input_basis, output_basis, N)
-    end
-
-    input_basis._conversion_matrix_cache[cache_key] = matrix
-    return matrix
 end
 
-"""
-    _collocation_conversion_matrix(input_basis, output_basis, N) -> sparse matrix
-
-Build the basis-conversion matrix `M` (with `c_out = M * c_in`) by collocation:
-sample both bases' functions on N nodes and solve `B_out * c_out = B_in * c_in`,
-i.e. `M = B_out \\ B_in` where `B[i,n] = φ_n(x_i)` from `evaluate_stored_basis`.
-
-Because it uses the actual basis functions, it is correct for ANY pair of
-Jacobi-family bases independent of their normalization (ChebyshevT/U/V, Legendre,
-generic Jacobi) and shift direction — unlike the parameter-only recurrence path,
-which mishandled the Chebyshev-vs-Jacobi normalization (e.g. T->V) and had a
-broken down-shift recurrence. The collocation matrix is exact for polynomials of
-degree < N (both bases span that space), so it preserves the represented function.
-"""
-function _collocation_conversion_matrix(input_basis::JacobiBasis,
-                                        output_basis::JacobiBasis, N::Int)
-    a, b = input_basis.meta.bounds
-    native = _native_grid(input_basis, 1.0)                  # N nodes in [-1, 1]
-    nodes = [a + (x + 1) * (b - a) / 2 for x in native]      # map to physical [a, b]
-    B_in  = Matrix{Float64}(evaluate_stored_basis(input_basis, nodes, 0:(N - 1)))
-    B_out = Matrix{Float64}(evaluate_stored_basis(output_basis, nodes, 0:(N - 1)))
-    M = sparse(B_out \ B_in)                                 # c_out = M c_in
-    droptol!(M, 1e-12)                                       # drop solver-noise fill
-    return M
+"""Expand each stored input polynomial on the physical interval of the output.
+Resolve the full input degree before truncating to the requested output order."""
+function _collocation_conversion_matrix(input_basis::JacobiBasis, output_basis::JacobiBasis)
+    n_in, n_out = input_basis.meta.size, output_basis.meta.size
+    n = max(n_in, n_out)
+    a, b = output_basis.meta.bounds
+    native = _native_grid(output_basis, n // n_out)
+    nodes = @. a + (native + 1) * (b - a) / 2
+    B_in = Matrix{Float64}(evaluate_stored_basis(input_basis, nodes, 0:(n_in - 1)))
+    B_out = Matrix{Float64}(evaluate_stored_basis(output_basis, nodes, 0:(n - 1)))
+    coefficients = B_out \ B_in
+    return droptol!(sparse(coefficients[1:n_out, :]), 1e-12)
 end
 
 """Build Jacobi conversion matrix."""
@@ -581,17 +553,14 @@ end
 Compute Gauss-Jacobi quadrature nodes and weights.
 
 Uses the Golub-Welsch algorithm based on the eigenvalues of the Jacobi matrix.
-Special handling for Chebyshev T (a=b=-0.5) where the standard algorithm fails.
 """
 function gauss_jacobi_quadrature(N::Int, a::Float64, b::Float64)
     if N < 1
         return Float64[], Float64[]
     end
 
-    # Special case: Chebyshev T (a=b=-0.5)
-    # The standard Golub-Welsch algorithm fails for a+b=-1 because denominators vanish.
-    # Use the known Chebyshev-Gauss quadrature formula instead.
-    if abs(a + 0.5) < 1e-10 && abs(b + 0.5) < 1e-10
+    min(a, b) > -1 || throw(DomainError((a, b), "Jacobi weights require a, b > -1"))
+    if a == -0.5 && b == -0.5
         nodes = zeros(Float64, N)
         weights = zeros(Float64, N)
         for k in 1:N
@@ -605,24 +574,25 @@ function gauss_jacobi_quadrature(N::Int, a::Float64, b::Float64)
     # Build tridiagonal Jacobi matrix
     # The eigenvalues give the nodes, eigenvectors give the weights
 
-    # Diagonal elements
-    d = zeros(Float64, N)
-    for n in 0:(N-1)
-        num = b^2 - a^2
-        denom = (2*n + a + b) * (2*n + a + b + 2)
-        if abs(denom) > 1e-14
-            d[n + 1] = num / denom
-        end
+    # Cancel the removable factors in the first diagonal and off-diagonal
+    # entries before evaluation. This also keeps the radicands positive for
+    # integrable weights with a + b < -1.
+    s = a + b
+    d = Vector{Float64}(undef, N)
+    d[1] = (b - a) / (s + 2)
+    for n in 1:(N-1)
+        t = 2n + s
+        d[n + 1] = (b - a) * s / (t * (t + 2))
     end
 
     # Sub/super-diagonal elements
-    e = zeros(Float64, N - 1)
-    for n in 1:(N-1)
-        num = 2 * sqrt(n * (n + a) * (n + b) * (n + a + b))
-        denom = (2*n + a + b) * sqrt((2*n + a + b - 1) * (2*n + a + b + 1))
-        if abs(denom) > 1e-14
-            e[n] = num / denom
-        end
+    e = Vector{Float64}(undef, N - 1)
+    if N > 1
+        e[1] = 2 / (s + 2) * sqrt((1 + a) * (1 + b) / (s + 3))
+    end
+    for n in 2:(N-1)
+        t = 2n + s
+        e[n] = 2 / t * sqrt(n * (n + a) * (n + b) * (n + s) / ((t - 1) * (t + 1)))
     end
 
     # Build tridiagonal matrix and compute eigendecomposition
@@ -634,7 +604,7 @@ function gauss_jacobi_quadrature(N::Int, a::Float64, b::Float64)
 
     # Weights from first component of eigenvectors
     # w_i = μ_0 * v_i[1]^2 where μ_0 = ∫_{-1}^{1} (1-x)^a (1+x)^b dx
-    mu0 = 2^(a + b + 1) * gamma(a + 1) * gamma(b + 1) / gamma(a + b + 2)
+    mu0 = _jacobi_norm_squared(0, a, b)
     weights = mu0 .* eigenvectors[1, :].^2
 
     return nodes, weights
@@ -750,11 +720,18 @@ function differentiation_matrix(basis::JacobiBasis, order::Int=1)
     end
     scale = 2.0 / L
 
-    is_chebyshev_t = abs(a + 0.5) < 1e-10 && abs(b + 0.5) < 1e-10
-    is_legendre    = abs(a) < 1e-10 && abs(b) < 1e-10
-    if is_chebyshev_t || is_legendre
+    chebyshev_weight = a == -0.5 && b == -0.5
+    if chebyshev_weight || (iszero(a) && iszero(b))
         # Exact sparse recurrence matrices on the reference interval; scale to physical.
         matrix = _jacobi_differentiation_matrix(N, a, b, order) * scale^order
+        if chebyshev_weight && !(basis isa ChebyshevT) && order > 0
+            # Pₙ^(-1/2,-1/2) = cₙ Tₙ, with cₙ = binomial(2n,n)/4ⁿ.
+            c = ones(N)
+            for n in 1:(N - 1)
+                c[n + 1] = c[n] * (1 - 0.5 / n)
+            end
+            matrix = Diagonal(1 ./ c) * matrix * Diagonal(c)
+        end
     else
         # ChebyshevU/V, Ultraspherical, generic Jacobi: the parameter-recurrence
         # down-conversion (_general_jacobi_differentiation_matrix) is mathematically

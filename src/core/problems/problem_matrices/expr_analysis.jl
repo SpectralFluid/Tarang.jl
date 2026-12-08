@@ -60,25 +60,12 @@ function _collect_equation_variables!(found::Vector{Operand}, expr, variables::V
 end
 
 function _maybe_add_variable!(found::Vector{Operand}, var::Operand)
-    for existing in found
-        if existing === var
-            return
-        end
-        existing_name = _operand_name(existing)
-        new_name = _operand_name(var)
-        if existing_name !== nothing && existing_name == new_name
-            return
-        end
-    end
-    push!(found, var)
+    any(existing -> existing === var, found) || push!(found, var)
+    return nothing
 end
 
-@inline function _operand_matches_variable(expr, var::Operand)
-    (expr === var) && return true
-    expr_name = _operand_name(expr)
-    var_name = _operand_name(var)
-    return expr_name !== nothing && expr_name == var_name
-end
+# Parsed field leaves are registered objects. A copy retains the display name.
+@inline _operand_matches_variable(expr, var::Operand) = expr === var
 
 @inline function _operand_name(var)
     return hasfield(typeof(var), :name) ? getfield(var, :name) : nothing

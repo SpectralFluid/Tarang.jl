@@ -129,13 +129,12 @@ function _bc_fourier_axis_sizes(sp::Subproblem)
     seen = Set{String}()
     for var in sp.problem.variables
         for comp in scalar_components(var)
-            for basis in comp.bases
-                basis === nothing && continue
+            for (axis, basis) in enumerate(comp.bases)
                 isa(basis, FourierBasis) || continue
                 label = String(basis.meta.element_label)
                 label in seen && continue
                 push!(seen, label)
-                push!(sizes, basis.meta.size)
+                push!(sizes, get_scaled_shape(comp)[axis])
             end
         end
     end
@@ -268,8 +267,8 @@ end
 Cache-backed helper that:
 1. Reshapes/broadcasts `arr` to the full Fourier-output shape (derived from
    `fourier_sizes`) so lower-rank inputs work in higher-dim problems.
-2. Takes an unnormalized forward FFT along the first axis (via `rfft` for
-   real input) and complex FFT along remaining axes.
+2. Takes the forward Fourier transform used by the problem. A real boundary
+   on a full-spectrum field must supply negative modes as well.
 3. Returns the complex coefficient array for downstream indexing.
 
 The result is cached by original array identity (`IdDict`) and Fourier plane
@@ -288,7 +287,15 @@ function _get_or_compute_bc_array_coeffs!(arr::AbstractArray,
     cached !== nothing && return cached
 
     coeffs = try
-        T = eltype(arr) <: Complex ? ComplexF64 : Float64
+        # The cache belongs to this compiled problem. Use a full transform if
+        # any bulk field needs both signs of the first boundary wavenumber.
+        full = eltype(arr) <: Complex || any(sp.problem.variables) do variable
+            any(scalar_components(variable)) do field
+                axis = findfirst(b -> b isa FourierBasis, field.bases)
+                axis !== nothing && !_axis_uses_rfft(_field_transform_bundle(field), axis)
+            end
+        end
+        T = full ? ComplexF64 : Float64
         scratch = _bc_projection_scratch!(context, T, shape)
         _compute_bc_coefficients!(scratch, arr)
     catch err

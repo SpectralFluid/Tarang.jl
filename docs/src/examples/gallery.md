@@ -1,43 +1,18 @@
 # Example Gallery
 
-Explore Tarang's examples by application. Entries with a script or tutorial
-include the path to the implementation.
-
-## Quick Navigation
-
-- [Fluid dynamics](#Fluid-Dynamics)
-- [Heat transfer](#Heat-Transfer)
-- [Stability analysis](#Stability-Analysis)
-- [Wave propagation](#Wave-Propagation)
-- [Atmospheric flows](#Atmospheric-Flows)
-- [Advanced examples](#Advanced-Examples)
-
-The [tutorial directory](../tutorials/overview.md) groups examples by problem
-type and difficulty.
-
----
+Run the scripts below from the repository root. The [tutorial directory](../tutorials/overview.md)
+links to worked solutions by problem type.
 
 ## Fluid Dynamics
 
-### 2D Rayleigh-Bénard Convection (Intermediate)
+### 2D Rayleigh–Bénard Convection
 
-Thermal convection in a horizontal layer heated from below.
+Heat drives convection between two no-slip plates. Lifted tau fields enforce the wall
+conditions in the first-order equations. The full script uses adaptive time steps and
+measures heat transport. Follow the [convection tutorial](../tutorials/ivp_2d_rbc.md)
+or [plot the temperature and kinetic energy](../notebooks/rayleigh_benard.md).
 
-**Physics**: Buoyancy-driven flow, convection cells, heat transfer
-
-**Features**:
-- Navier-Stokes equations with buoyancy
-- No-slip boundary conditions
-- Adaptive time stepping
-- Nusselt number analysis
-
-**Code**: `examples/ivp/rayleigh_benard_2d.jl`
-
-**Tutorial**: [2D Rayleigh-Bénard](../tutorials/ivp_2d_rbc.md)
-
-Uses the first-order formulation: divergence and Laplacian operators are
-expressed via `trace(grad_f)` and `div(grad_f)`, with lift closures on the
-derivative basis to handle tau terms at both walls.
+`examples/ivp/rayleigh_benard_2d.jl`
 
 ```julia
 using Tarang
@@ -96,25 +71,13 @@ solver = InitialValueSolver(problem, RK222(); dt=1e-5)
 - Pr = 0.7 (air), 1.0 (water), 7.0 (oils)
 - Aspect ratio = 1, 2, 4, 8
 
----
+### Forced 2D Turbulence
 
-### Forced 2D Turbulence (Advanced)
+On a periodic square, white-in-time ring forcing drives energy toward large scales
+and enstrophy toward small scales. Eighth-order hyperviscosity dissipates the smallest
+scales. The forcing preserves Hermitian symmetry and sets the energy injection rate.
 
-Stochastically forced 2D Navier-Stokes on a doubly-periodic domain, driving
-both an inverse energy cascade (energy → large scales) and a forward enstrophy
-cascade (enstrophy → small scales).
-
-**Physics**: Inverse energy cascade, k⁻⁵/³ and k⁻³ spectra, 2D turbulence
-
-**Features**:
-- Vorticity-streamfunction formulation
-- White-in-time ring forcing at wavenumber k_f with prescribed energy injection rate ε
-- Hyperviscosity (8th-order) for small-scale dissipation
-- Stochastic forcing with Hermitian symmetry for real-valued fields
-
-**Code**: `examples/ivp/forced_2d_turbulence.jl`
-
-The governing equation is:
+`examples/ivp/forced_2d_turbulence.jl`
 
 ```
 ∂t(q) + u·∇(q) = -ν Δ⁴(q) + F
@@ -168,7 +131,6 @@ add_stochastic_forcing!(problem, :q, forcing)
 solver = InitialValueSolver(problem, RK222(); dt=5e-3)
 ```
 
-**To run**:
 ```bash
 julia --project=. examples/ivp/forced_2d_turbulence.jl
 
@@ -176,25 +138,12 @@ julia --project=. examples/ivp/forced_2d_turbulence.jl
 mpiexecjl --project=. -n 4 julia examples/ivp/forced_2d_turbulence.jl
 ```
 
----
+### Forced SQG Turbulence
 
-### Forced SQG Turbulence (Advanced)
+Stochastic ring forcing drives surface buoyancy, and `alpha` sets the order
+of hyperdiffusion. For unforced flow, see the [decaying SQG simulation and animation](../tutorials/sqg_turbulence.md).
 
-Surface quasi-geostrophic (SQG) turbulence: the streamfunction-vorticity
-relation uses the fractional Laplacian (−Δ)^{−1/2} instead of Δ^{−1},
-producing sharp fronts and filamentary structures in the surface buoyancy field.
-
-**Physics**: Forward energy cascade, k⁻⁵/³ spectrum, surface buoyancy fronts, filaments
-
-**Features**:
-- Fractional Laplacian SQG inversion: `fraclap(ψ, 0.5)` for (−Δ)^{1/2}
-- Hyperdiffusion with tunable exponent `alpha`
-- Stochastic ring forcing on the buoyancy field
-- Doubly-periodic domain
-
-**Code**: `examples/ivp/forced_sqg_turbulence.jl`
-
-The governing equation is:
+`examples/ivp/forced_sqg_turbulence.jl`
 
 ```
 ∂t(θ) + u·∇(θ) = -ν (−Δ)^α θ + F
@@ -248,31 +197,17 @@ add_stochastic_forcing!(problem, :θ, forcing)
 solver = InitialValueSolver(problem, RK222(); dt=2e-3)
 ```
 
-**To run**:
 ```bash
 julia --project=. examples/ivp/forced_sqg_turbulence.jl
 ```
 
----
+### [3D Rotating Rayleigh–Bénard Convection](@id gallery-rotating-convection)
 
-### [3D Rotating Rayleigh-Bénard Convection (Advanced)](@id gallery-rotating-convection)
+Rotation adds a Coriolis acceleration `ez × u` to convection. Scaling time by
+`H²/κ` and the momentum equation by `E/Pr` gives the Coriolis term unit coefficient.
+The horizontal axes are periodic. A Chebyshev basis resolves the vertical walls.
 
-Standard rotating Rayleigh-Bénard convection (rRBC) non-dimensionalized using
-box height H and thermal diffusion time τ_κ = H²/κ, with the E/Pr scaling on
-the momentum equation so that the Coriolis term ez×u is O(1).
-
-**Physics**: Geophysical convection, Taylor columns, Coriolis effects, rotating turbulence
-
-**Features**:
-- Full 3D (x periodic, y periodic, z Chebyshev)
-- E/Pr prefactor on ∂t(u); Coriolis acceleration `ez × u = (-u_y, u_x, 0)`
-- First-order formulation with derivative-basis lift closures (tau_u1/tau_u2, tau_θ1/tau_θ2)
-- RK222 IMEX timestepper
-- Ekman number, Prandtl number, Rayleigh number as control parameters
-
-**Code**: `examples/ivp/rotating_rayleigh_benard_3d.jl`
-
-The governing equations are:
+`examples/ivp/rotating_rayleigh_benard_3d.jl`
 
 ```
 ∂t(θ) - Δ(θ)                         = -u⋅∇(θ)
@@ -329,16 +264,13 @@ add_bc!(problem, "integ(p) = 0")
 solver = InitialValueSolver(problem, RK222(); dt=1e-6)
 ```
 
-The explicit buoyancy term `Ra*θ*ez` has an effective coefficient of
-`Ra/(E/Pr) = 10⁹` in the velocity tendency. The example starts at
-`dt = 10⁻⁶` and caps the CFL controller at the same value.
+With these parameters, buoyancy contributes `Ra/(E/Pr) = 10⁹` to the velocity tendency.
+The initial step and CFL cap are both `10⁻⁶`.
 
-The pressure and tau constraints give this system a singular mass matrix.
-Use `RK222()`. Tarang's exponential timesteppers reject this class of system.
+Use `RK222()` for the singular mass matrix from the pressure and tau constraints.
 
-Run this script in serial. Its trailing Chebyshev axis must be local for the
-transform, while a multi-rank PencilArrays mesh splits that axis. See
-[Running with MPI](../getting_started/running_with_mpi.md) for distributed layouts.
+Run this Fourier-first example in serial to keep its Chebyshev axis local.
+See [Running with MPI](../getting_started/running_with_mpi.md) for distributed layouts.
 
 ```bash
 julia --project=. examples/ivp/rotating_rayleigh_benard_3d.jl
@@ -349,81 +281,24 @@ julia --project=. examples/ivp/rotating_rayleigh_benard_3d.jl
 - Ra = 10⁵ to 10⁸ (supercriticality)
 - Pr = 0.7 (air), 1.0, 7.0 (water)
 
----
+### 3D Taylor–Green Vortex
 
-### 3D Taylor-Green Vortex (Advanced)
+Follow the [3D turbulence tutorial](../tutorials/ivp_3d_turbulence.md) to evolve
+periodic Navier–Stokes flow. The [2D Taylor–Green notebook](../notebooks/taylor_green.md)
+compares energy and enstrophy with their analytic decay.
 
-Canonical test case for 3D turbulence and vortex dynamics.
+### Shear and stratified flows
 
-**Physics**: Vortex stretching, energy cascade, turbulence
-
-**Features**:
-- 3D Navier-Stokes
-- Periodic boundaries all directions
-- Energy spectrum analysis
-- Enstrophy tracking
-
-**Code**: See [3D Turbulence Tutorial](../tutorials/ivp_3d_turbulence.md) for a complete
-implementation — there is no standalone script for it under `examples/`.
-
-**Visualization**: Vorticity isosurfaces, energy spectra
-
----
-
-### 3D Channel Flow (Advanced)
-
-Turbulent flow between parallel plates.
-
-**Physics**: Wall-bounded turbulence, Reynolds stress, mean profiles
-
-**Features**:
-- 3D Navier-Stokes with walls
-- Periodic in x,y; no-slip at z walls
-- Mean flow forcing
-- Turbulence statistics
-
-**Code**: Example coming soon
-
-**Analysis**: Mean velocity profile, Reynolds stresses, energy spectra
-
----
-
-### 2D Kelvin-Helmholtz Instability (Intermediate)
-
-Shear flow instability and vortex formation.
-
-**Physics**: Shear instability, vortex roll-up, mixing
-
-**Features**:
-- 2D Euler or Navier-Stokes
-- Shear layer with perturbation
-- Periodic boundaries
-- Vorticity evolution
-
-**Code**: Example coming soon
-
----
+- Compare a [channel flow](../notebooks/channel_flow.md) with the Poiseuille profile.
+- Track vorticity as a [Kelvin–Helmholtz shear layer](fluid_dynamics.md#Kelvin-Helmholtz-Instability) rolls up.
+- Model [double-diffusive convection](fluid_dynamics.md#Double-Diffusive-Convection) or measure the frequency of [internal gravity waves](fluid_dynamics.md#Internal-Gravity-Waves).
 
 ## Heat Transfer
 
-### 1D Heat Diffusion (Beginner)
+### 1D Heat Diffusion
 
-Simple diffusion equation in one dimension.
-
-**Physics**: Heat conduction, diffusion
-
-**Features**:
-- Single PDE
-- Dirichlet boundary conditions via the tau method
-- Exact solution comparison
-- Good first example
-
-**Code**: See example below
-
-A bounded (Chebyshev) direction needs one **tau variable per boundary condition**:
-the BCs count as equations, so `InitialValueProblem` must be given as many variables as there are
-equations, and the tau variables must be lifted back into the bulk equation. Two
-Dirichlet conditions ⇒ two tau variables ⇒ `InitialValueProblem([T, tau_1, tau_2])`.
+Two lifted tau variables impose hot and cold Dirichlet walls on a Chebyshev
+interval. Compare the decaying temperature perturbation with its exact solution.
 
 ```julia
 using Tarang, Printf
@@ -468,237 +343,24 @@ exact = 1.0 .- x .+ 0.5 .* sin.(π .* x) .* exp(-0.01 * π^2 * 0.5)
 @printf("max error = %.2e\n", maximum(abs, Array(get_grid_data(T)) .- exact))
 ```
 
-Prints `max error = 9.27e-12`, and the boundary values are enforced to machine
-precision (`T(x=0) = 1`, `T(x=1) = -5.2e-15`).
+The maximum error is about `9.3e-12`, with both wall temperatures accurate to roundoff.
 
----
-
-### 2D Steady-State Heat Conduction (Beginner)
-
-Solve Laplace equation for steady heat distribution.
-
-**Physics**: Steady-state diffusion, thermal equilibrium
-
-**Features**:
-- Boundary value problem (LinearBoundaryValueProblem)
-- Mixed boundary conditions
-- Sparse linear solve
-
-**Code**: Example coming soon
-
----
-
-### 3D Thermal Convection with Rotation (Advanced)
-
-Rotating Rayleigh-Bénard convection.
-
-**Physics**: Geophysical flows, rotation effects, Taylor-Proudman
-
-**Features**:
-- Coriolis force
-- 3D buoyancy-driven flow
-- Pattern formation
-
-See the [3D rotating convection example](@ref gallery-rotating-convection) above.
-
----
+For steady heat conduction with mixed wall conditions, see [2D Poisson](../tutorials/lbvp_2d_poisson.md).
 
 ## Stability Analysis
 
-### Rayleigh-Bénard Linear Stability (Intermediate)
-
-Compute critical Rayleigh number and eigenmodes.
-
-**Physics**: Hydrodynamic stability, critical conditions
-
-**Features**:
-- Eigenvalue problem (EigenvalueProblem)
-- Growth rates and frequencies
-- Critical modes visualization
-
-**Code**: See [Eigenvalue Problems Tutorial](../tutorials/eigenvalue_problems.md) for complete implementation
-
-**Tutorial**: [Eigenvalue Problems](../tutorials/eigenvalue_problems.md)
-
----
-
-### Plane Poiseuille Stability (Advanced)
-
-Stability of parallel shear flow.
-
-**Physics**: Orr-Sommerfeld equation, Tollmien-Schlichting waves
-
-**Features**:
-- Orr-Sommerfeld eigenvalue problem
-- Neutral stability curves
-- Most unstable modes
-
-**Code**: Example coming soon
-
----
-
-## Wave Propagation
-
-### 1D Linear Wave Equation (Beginner)
-
-Simple wave propagation.
-
-**Physics**: Hyperbolic PDE, wave dynamics
-
-**Features**:
-- Second-order time derivative
-- Exact solutions
-- Wave reflections
-
-**Code**: Example coming soon
-
----
-
-### 2D Acoustic Waves (Intermediate)
-
-Sound wave propagation in 2D.
-
-**Physics**: Acoustics, wave scattering
-
-**Features**:
-- Linear acoustics
-- Point source
-- Radiation patterns
-
-**Code**: Example coming soon
-
----
+Compute critical Rayleigh numbers, growth rates, and modes in the
+[stability tutorial](../tutorials/eigenvalue_problems.md). The
+[eigenvalue examples](eigenvalue_analysis.md) also cover plane Poiseuille flow.
 
 ## Atmospheric Flows
 
-### 2D Gravity Waves (Intermediate)
+### 2D Quasi-Geostrophic Flow
 
-Internal gravity waves in stratified fluid.
-
-**Physics**: Stratified flows, buoyancy oscillations
-
-**Features**:
-- Boussinesq equations
-- Stable stratification
-- Wave propagation
-
-**Code**: Example coming soon
-
----
-
-### 2D Quasi-Geostrophic Flow (Advanced)
-
-Two 256 × 256 Apple Metal simulations start from the same Gaussian white
-noise in potential vorticity.
-Both use eighth-order hyperviscosity on a periodic square of side ``2\pi``.
-In the forced run,
-a random source injects energy into a narrow band of Fourier modes. Watch the
-vortices evolve alongside each run’s measured energy history.
-[Decaying and forced QG turbulence](../tutorials/qg_turbulence.md)
-
----
-
-## Advanced Examples
-
-### MHD (Magnetohydrodynamics) (Advanced)
-
-Fluid dynamics with magnetic fields.
-
-**Physics**: Lorentz force, magnetic induction
-
-**Features**:
-- Coupled fluid and magnetic fields
-- Alfvén waves
-- Magnetic energy
-
-**Code**: Example coming soon
-
----
-
-### Double-Diffusive Convection (Advanced)
-
-Convection driven by two diffusing species.
-
-**Physics**: Salt-fingering, thermohaline circulation
-
-**Features**:
-- Two scalar fields (T and S)
-- Different diffusivities
-- Layering phenomena
-
-**Code**: Example coming soon
-
----
-
-### Stratified Shear Flow (Advanced)
-
-Combined shear and stratification.
-
-**Physics**: Richardson number, mixing, turbulence
-
-**Features**:
-- Background shear and stratification
-- Kelvin-Helmholtz + gravity waves
-- Mixing efficiency
-
-**Code**: Example coming soon
-
----
-
-## Example Structure
-
-Each example follows this structure:
-
-```text
-# 1. Load packages
-using Tarang
-
-# 2. Parameters
-Ra = 1e6
-Pr = 1.0
-# ...
-
-# 3. Setup domain
-coords = CartesianCoordinates(...)
-dist = Distributor(...)
-bases = (...)
-domain = Domain(...)
-
-# 4. Create fields
-u = VectorField(...)
-p = ScalarField(...)
-# ...
-
-# 5. Define problem
-problem = InitialValueProblem([...])
-add_equation!(problem, "...")
-add_parameters!(problem, ...)
-
-# 6. Boundary conditions
-add_bc!(problem, "...")
-
-# 7. Initial conditions
-# ... initialize fields ...
-
-# 8. Solver
-solver = InitialValueSolver(...)
-
-# 9. Analysis setup
-cfl = CFL(...)
-snapshots = add_file_handler(...)
-
-# 10. Time loop
-run!(solver;
-     stop_time=t_end,
-     log_interval=100,
-     callbacks=[...])
-```
-
----
+Run decaying and forced barotropic flow on Apple Metal in the
+[QG turbulence tutorial](../tutorials/qg_turbulence.md).
 
 ## Running Examples
-
-### From Repository
 
 ```bash
 # Clone repository
@@ -716,29 +378,11 @@ julia --project=. examples/ivp/rayleigh_benard_2d.jl
 mpiexecjl --project=. -n 4 julia examples/ivp/forced_2d_turbulence.jl
 ```
 
-### Modifying Examples
-
-Copy an example and modify:
-
-```bash
-cp examples/ivp/rayleigh_benard_2d.jl my_simulation.jl
-# Edit my_simulation.jl
-julia --project=. my_simulation.jl
-```
-
-### Creating New Examples
-
-Start from the structure above and adapt the basis, fields, and equations for
-your problem.
-
----
-
 ## Visualization
 
 ### During Simulation
 
-Pass a callback to `run!` to plot periodically — an `Int` interval fires every N
-iterations:
+An integer callback interval plots every `N` iterations.
 
 ```julia
 using Plots
@@ -756,9 +400,8 @@ run!(solver; stop_time=t_end, cfl=cfl,
 
 ### Post-Processing
 
-Snapshot files are NetCDF-4 files whose variables live in **groups** (`vars`,
-`time`, `grids`), so a plain `NetCDF.ncread(file, "T")` cannot find them — read
-them with `group_ncread`. The leading axis of a task variable is the write index:
+Read snapshot tasks from the NetCDF `vars` group with `group_ncread`. The first
+axis indexes writes.
 
 ```julia
 using Plots, Tarang
@@ -776,26 +419,3 @@ gif(anim, "animation.gif", fps=15)
 ```
 
 `Tarang.group_variable_names(file, "vars")` lists the task names available in a file.
-
----
-
-## Contributing Examples
-
-We welcome new examples! Guidelines:
-
-1. **Complete and runnable**: Include all necessary code
-2. **Well-commented**: Explain physics and numerics
-3. **Documented**: Add to this gallery with description
-4. **Tested**: Verify runs correctly with typical parameters
-5. **Realistic**: Use physically meaningful parameters
-
-See [Contributing Guide](../pages/contributing.md) for details.
-
----
-
-## Next Steps
-
-- **Learn the basics**: [Getting Started](../getting_started/installation.md)
-- **Detailed tutorials**: [Tutorials](../tutorials/overview.md)
-- **Understand the API**: [API Reference](../api/fields.md)
-- **Ask questions**: [GitHub Discussions](https://github.com/SpectralFluid/Tarang.jl/discussions)

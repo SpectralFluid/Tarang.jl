@@ -116,8 +116,8 @@ contributes the frequency
 
     f_diff = (ν_max / 2) Σᵢ ρᵢ        ⟹        dt ≤ 1 / f_diff
 
-On a Fourier axis, `ρᵢ = max(abs2, wavenumbers(basisᵢ))`, using the global
-basis, including the Nyquist mode. The spectral Laplacian has extreme eigenvalue
+On a Fourier axis, `ρᵢ` is the square of the largest wavenumber on the active
+global grid, including the Nyquist mode. The spectral Laplacian has extreme eigenvalue
 `-ν Σᵢ ρᵢ`; forward Euler requires `|1 + λ dt| ≤ 1`, hence
 `dt ≤ 2/(ν Σᵢ ρᵢ)`. For an even-sized isotropic Fourier grid this is
 `dt ≤ 2 Δx²/(d ν π²)`. Odd-sized grids use their actual largest represented mode.
@@ -163,33 +163,41 @@ end
 LOCAL (per-rank) maximum of a registered diffusivity. Never reduces across
 ranks — the caller folds this into the one batched `Allreduce(MAX)`.
 """
-_cfl_local_max_diffusivity(ν::Float64) = ν
+@inline _cfl_checked_frequency(x) = isfinite(x) ? x : oftype(x, Inf)
+_cfl_local_max_diffusivity(ν::Float64) = _cfl_checked_frequency(ν)
 
 function _cfl_local_max_diffusivity(ν::AbstractArray)
     p = _local_reduction_data(ν)
-    return isempty(p) ? 0.0 : Float64(maximum(p))
+    return isempty(p) ? 0.0 : Float64(maximum(_cfl_checked_frequency, p))
 end
 
 function _cfl_local_max_diffusivity(ν::ScalarField)
     ensure_layout!(ν, :g)
     p = _local_reduction_data(get_grid_data(ν))
-    return isempty(p) ? 0.0 : Float64(maximum(p))
+    return isempty(p) ? 0.0 : Float64(maximum(_cfl_checked_frequency, p))
 end
 
 """
 Resolve the domain whose bases bound a registered diffusivity: the
 explicitly supplied one, else the first registered velocity's, else the problem's.
 """
-function _cfl_diffusivity_domain(cfl::CFL, entry::CFLDiffusivity)
-    entry.domain === nothing || return entry.domain
-
-    for velocity in cfl.velocities
-        velocity.domain === nothing || return velocity.domain
+function _cfl_diffusivity_grid(cfl::CFL, entry::CFLDiffusivity)
+    domain = entry.domain
+    if entry.value isa ScalarField && entry.value.domain === domain && domain !== nothing
+        return domain, entry.value.scales
     end
-
-    problem = cfl.solver.problem
-    if hasproperty(problem, :domain) && problem.domain !== nothing
-        return problem.domain
+    for velocity in cfl.velocities
+        velocity.domain === nothing && continue
+        if domain === nothing || domain === velocity.domain
+            return velocity.domain, first(velocity.components).scales
+        end
+    end
+    domain === nothing && (domain = cfl.solver.problem.domain)
+    if domain !== nothing
+        for field in cfl.solver.state
+            field.bases == domain.bases && return domain, field.scales
+        end
+        return domain, nothing
     end
 
     # Fail loudly rather than silently dropping the diffusive limit.
@@ -200,14 +208,16 @@ function _cfl_diffusivity_domain(cfl::CFL, entry::CFLDiffusivity)
 end
 
 """Global Laplacian spectral-radius bound used by the diffusion CFL limit."""
-function _cfl_diffusion_spectral_radius(domain::Domain)
-    spacings = grid_spacing(domain)
+function _cfl_diffusion_spectral_radius(domain::Domain, scales)
+    spacings = grid_spacing(domain; scales)
     radius = 0.0
     for (i, basis) in enumerate(domain.bases)
         if basis isa FourierBasis
             # Global basis modes are independent of the local MPI slab and of
             # real/complex coefficient storage, including odd sizes and Nyquist.
-            radius += maximum(abs2, wavenumbers(basis); init=0.0)
+            scale = scales === nothing ? 1 : scales[i]
+            n = ceil(Int, basis.meta.size * scale)
+            radius += abs2(fld(n, 2) * 2π / (basis.meta.bounds[2] - basis.meta.bounds[1]))
         else
             # Keep the near-wall spacing estimate for Chebyshev and other axes.
             dx = spacings[i]
@@ -297,7 +307,7 @@ function compute_timestep(cfl::CFL)
     for (k, velocity) in enumerate(cfl.velocities)
         # Get domain and grid spacing
         domain = velocity.domain
-        spacings = grid_spacing(domain)
+        spacings = grid_spacing(domain; scales=first(velocity.components).scales)
 
         cfl_frequency = nothing
 
@@ -322,20 +332,21 @@ function compute_timestep(cfl::CFL)
             # LOCAL max via `parent` (matches global_max: maximum(::PencilArray)
             # is itself collective; we want only the per-rank max here).
             pf = parent(cfl_frequency)
-            local_maxes[k] = isempty(pf) ? 0.0 : Float64(maximum(pf))
+            local_maxes[k] = isempty(pf) ? 0.0 : Float64(maximum(_cfl_checked_frequency, pf))
         end
     end
 
     # Forward-Euler diffusion limit: dt ≤ 2 / (ν times Laplacian spectral radius).
     for (k, entry) in enumerate(cfl.diffusivities)
-        radius = _cfl_diffusion_spectral_radius(_cfl_diffusivity_domain(cfl, entry))
+        domain, scales = _cfl_diffusivity_grid(cfl, entry)
+        radius = _cfl_diffusion_spectral_radius(domain, scales)
 
         # LOCAL max only (arrays are this rank's slab); the Allreduce below makes
         # it global. The spectral radius comes from the GLOBAL bases, so it is
         # rank-independent and may be applied before the reduction.
         # Clamp at 0: a negative coefficient is anti-diffusion, not a dt limit.
         ν_local = max(0.0, _cfl_local_max_diffusivity(entry.value))
-        local_maxes[n_vel + k] = 0.5 * ν_local * radius
+        local_maxes[n_vel + k] = _cfl_checked_frequency(0.5 * ν_local * radius)
     end
 
     # Single collective for ALL velocities AND diffusivities (was K separate
@@ -344,6 +355,8 @@ function compute_timestep(cfl::CFL)
 
     for k in eachindex(local_maxes)
         max_frequency = local_maxes[k]
+        isfinite(max_frequency) || throw(DomainError(max_frequency,
+            "CFL timestep is undefined for a nonfinite velocity or diffusivity"))
         if max_frequency > 0
             # Advective CFL: dt < 1 / max(sum_i |u_i| / dx_i).
             # Diffusive limit: dt < 2 / (ν_max times Laplacian spectral radius).

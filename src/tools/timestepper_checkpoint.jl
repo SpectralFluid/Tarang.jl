@@ -48,6 +48,7 @@ end
 # The global mesh alone does not describe rank reordering or the order of
 # Fourier groups inside a coupled solve. Compare the rank-local ownership too.
 function _history_local_geometry(solver)
+    haskey(_MULTISTEP_RESEED_STEPS, string(nameof(typeof(solver.timestepper)))) || return nothing
     io = IOBuffer()
     for f in solver.state
         isempty(f.bases) && continue
@@ -63,7 +64,85 @@ function _history_local_geometry(solver)
             print(io, sp.group, isnothing(sp.M_min) ? nothing : size(sp.M_min), '\n')
         end
     end
+    # These bytes are rank-local. An older checkpoint without a fingerprint
+    # can still restore fields, but cannot establish that its tendencies match.
+    problem = solver.problem
+    evolving = Base.IdSet{Any}()
+    for var in problem.variables
+        union!(evolving, scalar_components(var))
+    end
+    for (source, params) in ((:namespace, problem.namespace), (:parameters, problem.parameters))
+        for name in sort!(collect(keys(params)))
+            name == "t" && continue
+            source === :parameters && name in ("L_matrix", "M_matrix", "F_vector", "subproblems") && continue
+            _history_parameter!(io, (source, name), params[name], evolving, solver.checkpoint_workspace)
+        end
+    end
     return string(Base._crc32c(take!(io)))
+end
+
+function _history_parameter!(io, path, value, evolving, workspace)
+    if value isa Union{ScalarField,VectorField,TensorField}
+        for (component, field) in enumerate(scalar_components(value))
+            if field in evolving
+                # Its current values are checkpoint state. A reference inside
+                # an expression still distinguishes which unknown it reads.
+                length(path) > 2 && println(io, (path, :state, field.name))
+                continue
+            end
+            # Canonical coefficients compare a freshly initialized grid with
+            # the same parameter left in spectral space by a solve.
+            data = if isempty(field.bases)
+                get_grid_data(field)
+            elseif field.current_layout === :c
+                get_coeff_data(field)
+            else
+                coeff_data!(copy(field))
+            end
+            print(io, (path, component, field.dtype, field.fft_mode, field.scales,
+                       map(_output_basis_signature, field.bases)))
+            _history_parameter_checksum!(io, get_local_data(data), workspace)
+        end
+    elseif value isa ArrayOperator
+        _history_parameter!(io, path, value.value, evolving, workspace)
+    elseif value isa AbstractArray{<:Number} && isbitstype(eltype(value))
+        print(io, path)
+        _history_parameter_checksum!(io, get_local_data(value), workspace)
+    elseif value isa Operator
+        kind = nameof(typeof(value))
+        println(io, (path, kind))
+        for name in fieldnames(typeof(value))
+            _history_parameter!(io, (path, kind, name), getfield(value, name), evolving, workspace)
+        end
+    elseif value isa Union{Future,Tuple}
+        children = value isa Future ? future_args(value) : value
+        println(io, (path, nameof(typeof(value)), length(children)))
+        for (i, child) in enumerate(children)
+            _history_parameter!(io, (path, :arg, i), child, evolving, workspace)
+        end
+    elseif length(path) > 2
+        if value isa Union{Number,Symbol,AbstractString,Nothing}
+            println(io, (path, typeof(value), value))
+        elseif value isa Basis
+            println(io, (path, _output_basis_signature(value)))
+        elseif value isa Coordinate
+            println(io, (path, :coordinate, value.name))
+        elseif value isa CoordinateSystem
+            println(io, (path, nameof(typeof(value)), map(c -> c.name, value.coords)))
+        elseif value isa Function
+            println(io, (path, typeof(value)))
+            for name in fieldnames(typeof(value))
+                _history_parameter!(io, (path, :capture, name), getfield(value, name), evolving, workspace)
+            end
+        end
+    end
+    return nothing
+end
+
+function _history_parameter_checksum!(io, data, workspace)
+    host = _checkpoint_host_slab!(workspace, data)
+    crc = Base._crc32c(IOBuffer(reinterpret(UInt8, vec(host))))
+    println(io, (size(host), eltype(host), crc))
 end
 
 function _history_write_array(io, data, ws)
@@ -221,8 +300,8 @@ function _history_read_cache(io, key, solver, state)
     return key in (:ddi_sbdf2_F_history, :dd_imex_Fhist) ? Vector{ScalarField}[v for v in values] : values
 end
 
-function _timestepper_checkpoint_payload(solver)
-    haskey(_MULTISTEP_RESEED_STEPS, string(nameof(typeof(solver.timestepper)))) || return nothing
+function _timestepper_checkpoint_payload(solver, geometry)
+    geometry === nothing && return nothing
     any(f -> f.name == _HISTORY_VAR, solver.state) && error("Reserved checkpoint field name $_HISTORY_VAR")
     ws = solver.checkpoint_workspace
     io = IOBuffer(ws.history_bytes; write=true, truncate=true)
@@ -242,7 +321,7 @@ function _timestepper_checkpoint_payload(solver)
     end
     bytes = take!(io)
     solver.checkpoint_workspace.history_bytes = bytes
-    return (; context=_history_context(solver), geometry=_history_local_geometry(solver),
+    return (; context=_history_context(solver), geometry,
             bytes, rank=first(solver.state).dist.rank)
 end
 
@@ -264,8 +343,8 @@ function _write_timestepper_checkpoint!(path, record)
         "history_crc32c" => crc, "history_header_crc32c" => checksum))
 end
 
-function _prepare_timestepper_restart(solver, src, clock)
-    haskey(_MULTISTEP_RESEED_STEPS, string(nameof(typeof(solver.timestepper)))) || return nothing, nothing
+function _prepare_timestepper_restart(solver, src, clock, geometry)
+    geometry === nothing && return nothing, nothing
     reference = nothing
     ranked = Dict{Int,String}()
     for path in src.files
@@ -293,8 +372,8 @@ function _prepare_timestepper_restart(solver, src, clock)
     rank = first(solver.state).dist.rank
     path = ranked[rank]
     attrs = netcdf_file_info(path).gatts
-    attrs["history_geometry"] == _history_local_geometry(solver) ||
-        return nothing, "the rank-local decomposition or subproblem ordering changed"
+    attrs["history_geometry"] == geometry ||
+        return nothing, "rank-local ownership, subproblem ordering, or model parameter values changed"
     payload = _with_netcdf_read_path(file -> ncread(file, _HISTORY_VAR), path)
     bytes = reinterpret(UInt8, payload::Vector{Int8})
     io = IOBuffer(bytes)

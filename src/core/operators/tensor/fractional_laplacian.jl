@@ -185,14 +185,22 @@ Build the sparse matrix representation of fractional Laplacian for implicit solv
 function subproblem_matrix(op::FractionalLaplacian, subproblem)
     operand = op.operand
     alpha = op.α
-
-    if isa(operand, ScalarField)
-        n = prod(size(get_coeff_data(operand)))
-    else
-        throw(ArgumentError("subproblem_matrix for FractionalLaplacian only implemented for ScalarField"))
+    if subproblem isa Subproblem
+        source = _resolve_operand_field(operand)
+        source === nothing && throw(ArgumentError("Fractional Laplacian requires a field operand"))
+        field = first(scalar_components(source))
+        all(is_fourier_axis, field.bases) || throw(ArgumentError(
+            "An implicit fractional Laplacian requires Fourier bases"))
+        n = _expression_subproblem_dofs(subproblem, operand)
+        k2 = zeros(Float64, n)
+        for basis in field.bases
+            D2 = _subproblem_fourier_diff_matrix(subproblem, field, basis, basis.meta.element_label, 2, n)
+            k2 .-= real.(diag(D2))
+        end
+        return spdiagm(0 => _fractional_multiplier.(k2, alpha))
     end
-
-    # Compute wavenumber squared grid
+    operand isa ScalarField || throw(ArgumentError(
+        "subproblem_matrix for FractionalLaplacian requires a scalar field without a subproblem"))
     k_squared = compute_wavenumber_squared_grid(operand)
 
     # Convert to CPU if on GPU

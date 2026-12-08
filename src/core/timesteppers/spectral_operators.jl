@@ -96,10 +96,11 @@ L_hyper4 = SpectralLinearOperator(dist, bases, :hyperviscosity; ν=1e-10, order=
 L_hyper8 = SpectralLinearOperator(dist, bases, :hyperviscosity; ν=1e-16, order=4)
 ```
 """
-function SpectralLinearOperator(
-    dist::Distributor,
-    bases::Tuple,
-    operator_type::Symbol;
+function SpectralLinearOperator(dist::Distributor, bases::Tuple, operator_type::Symbol; kwargs...)
+    return _spectral_linear_operator(dist, bases, operator_type, map(b -> b.meta.size, bases); kwargs...)
+end
+
+function _spectral_linear_operator(dist, bases, operator_type, grid_shape;
     ν::Real=1.0,
     order::Int=1,
     coefficients::Union{Nothing, AbstractArray}=nothing,
@@ -132,8 +133,12 @@ function SpectralLinearOperator(
     # throw DimensionMismatch in the diagonal IMEX step.
     domain = get_or_build_domain(dist, bases)
     bundle = transform_plan_bundle(domain, field_dtype)
-    global_coeff_shape = get_coefficient_shape_for_context(domain, dist, field_dtype)
-    local_ranges = coefficient_local_ranges(domain, field_dtype)
+    _, global_coeff_shape, _ = forward_layout(bases, grid_shape, field_dtype)
+    local_ranges = if dist.size == 1
+        map(n -> 1:n, global_coeff_shape)
+    else
+        coefficient_local_ranges(domain, field_dtype)
+    end
     coeff_shape = Tuple(length.(local_ranges))
 
     # Per-axis 1-based range of GLOBAL coefficient modes this rank owns. Under MPI a
@@ -148,7 +153,7 @@ function SpectralLinearOperator(
         # Build wavenumber-based operator on CPU first
         L_coeffs_cpu = _build_spectral_operator(
             bases, coeff_shape, operator_type, ν, order, T, local_ranges,
-            global_coeff_shape, Tuple(bundle.forward_ops))
+            global_coeff_shape, Tuple(bundle.forward_ops), grid_shape)
         # Move to target architecture
         L_coeffs = on_architecture(arch, L_coeffs_cpu)
     end
@@ -175,8 +180,8 @@ function SpectralLinearOperator(
     dtype::Type{T}=typeof(real(zero(field.dtype))),
     kwargs...
 ) where {T<:AbstractFloat}
-    SpectralLinearOperator(
-        field.dist, field.bases, operator_type;
+    _spectral_linear_operator(
+        field.dist, field.bases, operator_type, get_scaled_shape(field);
         dtype=dtype, field_dtype=field.dtype, kwargs...)
 end
 
@@ -192,7 +197,8 @@ function _build_spectral_operator(
     dtype::Type{T},
     local_ranges::Tuple = ntuple(d -> 1:coeff_shape[d], length(bases)),
     global_coeff_shape::Tuple = coeff_shape,
-    forward_ops::Tuple = ()
+    forward_ops::Tuple = (),
+    grid_shape::Tuple = map(b -> b.meta.size, bases)
 ) where {T}
 
     N = length(bases)
@@ -205,24 +211,16 @@ function _build_spectral_operator(
     # full-length Fourier axes use the fft layout [0,…,N/2-1,-N/2,…,-1].
     k_arrays = ntuple(N) do d
         basis = bases[d]
-        # `bases` here is a field's `Tuple{Vararg{Basis}}`, so `meta.size` is
-        # always there. The old `hasfield ? … : coeff_shape[d]` silently swapped
-        # in the LOCAL coefficient length — a different quantity, and on a
-        # decomposed axis not even the same on every rank.
-        Nb = basis.meta.size
-        if basis isa RealFourier
+        Nb = grid_shape[d]
+        if basis isa FourierBasis
             uses_rfft = !isempty(forward_ops) ? forward_ops[d].op === :rfft :
-                        global_coeff_shape[d] == rfft_len(Nb)
+                        basis isa RealFourier && global_coeff_shape[d] == rfft_len(Nb)
             expected_global = uses_rfft ? rfft_len(Nb) : Nb
             operation_name = uses_rfft ? "RFFT" : "FFT"
             global_coeff_shape[d] == expected_global || throw(DimensionMismatch(
                 "coefficient axis $d has global length $(global_coeff_shape[d]); " *
                 "the selected $operation_name operation requires $expected_global"))
-            full = uses_rfft ? T.(wavenumbers_rfft(basis)) :
-                               T.(wavenumbers_fft(basis))
-            full[local_ranges[d]]                       # this rank's owned global modes
-        elseif basis isa ComplexFourier
-            T.(wavenumbers(basis))[local_ranges[d]]
+            T.(_fourier_grid_wavenumbers(basis, Nb, uses_rfft)[local_ranges[d]])
         else
             # Non-spectral basis (e.g., Chebyshev): no wavenumber damping.
             zeros(T, coeff_shape[d])

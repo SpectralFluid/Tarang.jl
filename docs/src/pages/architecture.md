@@ -1,10 +1,7 @@
 # Architecture and Codebase Structure
 
-This page maps source ownership, dependencies, and solver execution in Tarang.jl.
-
-Use the website's **dev** version for the structure on `main`; **stable**
-describes the latest tagged release. The published manual is built from
-`docs/src/`, with navigation and deployment configured in `docs/make.jl`.
+This map follows a problem from its definition to a solver step and identifies
+the files that own each stage. The development manual follows `main`.
 
 ## Package layout
 
@@ -70,9 +67,7 @@ docs/
 └── src/                     published manual, tutorials, API pages, and assets
 ```
 
-`src/load_order.jl` is the whole include order, as twelve manifests. Each one
-is a flat list of `include`s owning one slice; add implementation files to the
-owning manifest and never as a one-off include in `src/Tarang.jl`:
+`src/load_order.jl` loads twelve include manifests in dependency order.
 
 | Order | Manifest | Owns |
 |---|---|---|
@@ -133,8 +128,6 @@ appropriate, in a facade such as `Tarang.Fields` or `Tarang.Solvers`.
 
 ## Problem compilation lifecycle
 
-Problem construction has three distinct kinds of state:
-
 | State | Owner | Purpose |
 |---|---|---|
 | User configuration | `problem.parameters` | coefficients and user-supplied objects |
@@ -153,7 +146,7 @@ leak through user parameters or be reused by an unrelated solver run.
 
 ## Solver build and step path
 
-For an InitialValueProblem, trace these files:
+For an initial value problem, construction and stepping use these files.
 
 1. `core/solvers/types.jl` resets compiled state, parses equations,
    assembles global compatibility matrices, builds subproblems, and compiles
@@ -172,8 +165,6 @@ For an InitialValueProblem, trace these files:
    checks stochastic-forcing and single-GPU implicit-operator compatibility.
 7. `core/timesteppers/step_selection.jl` chooses the runtime path; the
    per-scheme `step_*!` functions then run one of the paths below.
-
-The resulting flow is:
 
 ```text
 equation strings
@@ -201,19 +192,15 @@ Unsupported configurations raise an error.
 | serial diagonal IMEX | `step_diagonal_imex.jl` | Selected internally by `RK222`, `RK443`, or `SBDF2` on GPU Fourier problems or serial problems with an attached diagonal operator: per-mode division by `1 + a·dt·L̂(k)` |
 | distributed diagonal IMEX / ETD | `step_diagonal_imex.jl` | MPI pure-Fourier with an implicit operator: RK family, ETD family, SBDF2 |
 
-The user-facing consequences (which scheme runs where, and what refuses) are
-tabulated in [Time Steppers](timesteppers.md#Where-each-scheme-runs).
+See [Time Steppers](timesteppers.md#Where-each-scheme-runs) for the public backend support table.
 
-`core/timesteppers/types.jl` declares `const RK443_IMEX = RK443`.
-Both names therefore use the same dispatch, workspace allocation, and backend
-capability traits. Changes to RK443 belong in the shared implementation.
-`core/timesteppers/state.jl` owns reusable stage fields and timestepper buffers;
-per-mode solve buffers and factorizations belong to subsystem caches.
+`RK443_IMEX` aliases `RK443` in `core/timesteppers/types.jl`.
+`core/timesteppers/state.jl` owns reusable stage fields. Subsystem caches
+own per-mode solve buffers and factorizations.
 
 ## Output and checkpoint ownership
 
-Persistence is layered under `src/tools/` so the field and solver core does not
-depend on file formats:
+`src/tools/` owns file formats, output, and checkpoint persistence.
 
 | Layer | Files | Responsibility |
 |---|---|---|
@@ -267,8 +254,6 @@ NetCDF output is an explicit host I/O boundary, not a computational fallback.
 
 ## GPU ownership
 
-The core/extension split is:
-
 | Concern | Core | GPU extensions |
 |---|---|---|
 | Architecture contract | `AbstractArchitecture`, `GPU`, dispatch hooks | CUDA, ROCm and Metal device and array methods |
@@ -297,25 +282,21 @@ issue them in the same order.
 
 ### Which axes are decomposed
 
-One function answers this for the whole codebase:
+Query the distributor for the axes split in its grid layout.
 
 ```julia
 decomposed_axes(dist, ndim)   # global axis indices that are split, ascending
 mesh_axis_for(dist, ndim, axis)   # which mesh dimension splits `axis`, or nothing
 ```
 
-The two conventions it encodes differ: with PencilArrays the **last**
-`length(mesh)` axes are decomposed, and with `TransposableField` (GPU+MPI) the
-**first** ones are. Both live in `src/core/distributor/core.jl` and
-nowhere else.
+PencilArrays splits the last `length(mesh)` axes. `TransposableField` splits
+the first. Both conventions are defined in `src/core/distributor/core.jl`.
 
 Use these helpers at call sites; `test_decomposition_convention.jl` detects
 independent copies of the axis arithmetic. Pass the field's dimensionality as
 `ndim`, which can differ from `dist.dim`.
 
 ## Extension checklist
-
-When adding a feature:
 
 1. Put implementation in the owning core/tool/extension directory.
 2. Keep dependency direction downward; do not make core depend on an API

@@ -30,42 +30,20 @@ function _subproblem_kx(sp, coord_name::AbstractString; derivative_order::Int=0)
 
     # Find the FourierBasis whose label matches coord_name, and its axis position
     # in the field's basis list (needed to decide rfft vs fft wavenumber layout).
-    fourier_basis = nothing
-    fb_axis = 0
-    fb_bases = ()
-    fb_dtype = Float64
-    for var in sp.problem.variables
-        hasfield(typeof(var), :bases) || continue
-        for (axis, basis) in enumerate(var.bases)
-            if basis !== nothing && isa(basis, FourierBasis) &&
-               basis.meta.element_label == coord_name
-                fourier_basis = basis
-                fb_axis = axis
-                fb_bases = var.bases
-                fb_dtype = var.dtype
-                break
+    for var in sp.problem.variables, field in scalar_components(var)
+        for (axis, basis) in enumerate(field.bases)
+            basis isa FourierBasis && basis.meta.element_label == coord_name || continue
+            grid_size = get_scaled_shape(field)[axis]
+            half = basis isa RealFourier && _is_first_real_fourier_axis(field.bases, axis, field.dtype)
+            count = half ? rfft_len(grid_size) : grid_size
+            0 <= n < count || return 0.0
+            if field.dtype <: Real && isodd(derivative_order) && iseven(grid_size) && n == grid_size ÷ 2
+                return 0.0
             end
+            return _fourier_grid_mode(n, grid_size, half) * 2π / (basis.meta.bounds[2] - basis.meta.bounds[1])
         end
-        fourier_basis !== nothing && break
     end
-
-    fourier_basis === nothing && return 0.0
-    N = fourier_basis.meta.size
-    if fb_dtype <: Real && isodd(derivative_order) && iseven(N) && n == N ÷ 2
-        return 0.0
-    end
-    # `n` is the 0-based COEFFICIENT index along this axis; its physical wavenumber
-    # depends on the storage layout. Only the first RealFourier axis is rfft (modes
-    # 0..N/2, all non-negative); every other Fourier axis is full fft (index n>N/2
-    # wraps to the NEGATIVE wavenumber n-N). The old `n·2π/L` was correct only for
-    # the first axis — on a 2nd Fourier axis it gave e.g. ky=6 instead of -2 for
-    # index 6 (N=8), so that mode's implicit operator used k²=36 instead of 4.
-    # Reuse the same wavenumber arrays the spectral derivatives use, so the matrix
-    # and the coefficient layout agree exactly.
-    karr = (isa(fourier_basis, RealFourier) &&
-            _is_first_real_fourier_axis(fb_bases, fb_axis, fb_dtype)) ?
-           wavenumbers_rfft(fourier_basis) : wavenumbers_fft(fourier_basis)
-    return (n + 1) <= length(karr) ? Float64(real(karr[n + 1])) : 0.0
+    return 0.0
 end
 
 """
@@ -111,7 +89,7 @@ function _subproblem_fourier_diff_matrix(sp, field, basis, coord_name, order, bl
     count = shape[axis]
     is_rfft = basis isa RealFourier && _axis_uses_rfft(_field_transform_bundle(field), axis)
     factors = _cached_fourier_derivative_factors!(basis, axis, order, is_rfft, 1:count,
-                                                  count, field.dtype <: Real)
+                                                  count, field.dtype <: Real, get_scaled_shape(field)[axis])
     stride = 1
     for i in 1:axis-1
         haskey(sp.group_dict, "n" * field.bases[i].meta.element_label) || (stride *= shape[i])

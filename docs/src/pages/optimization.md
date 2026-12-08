@@ -1,6 +1,7 @@
 # Performance Optimization
 
-Guide to optimizing Tarang.jl simulations.
+Profile a representative timestep after compilation. Measure allocation,
+transform counts, and MPI time before changing the grid or solver.
 
 ## Profiling
 
@@ -31,15 +32,12 @@ end
 println("time per step: $(elapsed/50 * 1000) ms")
 ```
 
-`@btime` from BenchmarkTools works too, but BenchmarkTools is not a dependency of
-Tarang — add it to your own environment first.
+To use `@btime`, add BenchmarkTools to the active environment.
 
 ### Counting Spectral Transforms
 
-Spectral transforms dominate the cost of a step, and a *redundant* one is invisible to an
-allocation profiler: `mul!`/`ldiv!` are in-place, so a wasted FFT allocates nothing.
-Tarang ships an opt-in counter for exactly this. The three functions are not exported, so
-they need the `Tarang.` prefix:
+Allocation profiles can miss redundant transforms because the solver reuses
+FFT buffers. Count transforms around the operation you want to measure.
 
 ```julia
 Tarang.enable_transform_counts!(true)   # off by default (one Ref load when off)
@@ -67,8 +65,7 @@ refreshing one boundary cannot overwrite another boundary or an older result.
 
 ### Minimize Allocations
 
-Broadcast assignment (`.=` with a dotted right-hand side) is fused and allocates nothing.
-The trap is an **undotted** operator, which materializes a temporary array:
+Use dotted operations throughout a broadcast assignment to avoid an intermediate array.
 
 ```julia
 # Bad: `+` builds a whole temporary array
@@ -100,8 +97,7 @@ function loop!(field, other, work, dt, nsteps)
 end
 ```
 
-Hoisting `get_grid_data` out of the loop and reusing `work` makes the loop body allocation
-free (measured: 0 bytes for 100 iterations).
+Reading the grid array once and reusing `work` eliminates allocations in the loop.
 
 ### Reuse Output Staging
 
@@ -122,8 +118,7 @@ every rank makes the same cache decisions.
 
 ### Minimize Transforms
 
-Every `ensure_layout!` that actually changes layout is an FFT. Batch all grid-space work
-between one pair of transforms:
+Group grid-space work between layout changes to avoid repeated transforms.
 
 ```julia
 # Bad: a transform for every operation
@@ -158,8 +153,8 @@ FFT cost is very sensitive to the factorization of `N`. Measured here for a 2D r
 | 250 (2·5³) | 0.14 ms |
 | 251 (prime) | 1.09 ms |
 
-Prefer powers of two; small-prime factorizations (2, 3, 5) cost a little more but are
-perfectly acceptable; a large prime factor is a factor-of-ten cliff.
+FFT sizes with small prime factors (2, 3, and 5) generally perform well.
+Benchmark candidate resolutions on your hardware.
 
 ### FFTW Planning
 
@@ -169,7 +164,7 @@ with `flags=FFTW.MEASURE` (`src/core/transforms/planning.jl`). The
 is no `FFTW_PLANNING_RIGOR` knob at all. Do not expect to change planning rigor from
 outside the code.
 
-What *is* tunable is the FFTW thread count — see [Threading](#Threading) below.
+Set the FFTW thread count as described under [Threading](#Threading).
 
 ### FFTW Wisdom
 
@@ -184,8 +179,7 @@ FFTW.import_wisdom("fftw_wisdom.txt")    # at startup, if the file exists
 FFTW.export_wisdom("fftw_wisdom.txt")    # after the run
 ```
 
-Tarang does not load or save wisdom for you; the `WISDOM_FILE` config key is currently
-inert.
+Import and export FFTW wisdom explicitly. The `WISDOM_FILE` key has no effect.
 
 ## MPI Optimization
 
@@ -212,8 +206,8 @@ dist = Distributor(coords; mesh=(4,))
 On four ranks, building a 2D spectral domain with `mesh=(2, 2)` raises an
 `ArgumentError` because PencilFFTs requires at least one local axis.
 
-Unless you have a specific reason, **omit `mesh=`**: the auto mesh is `(nprocs,)` for a 2D
-domain and a balanced 2D mesh for a 3D domain (at np=4: `(2, 2)`).
+Omit `mesh` to let the distributor choose. Set it explicitly to benchmark
+alternative slab or pencil layouts.
 
 ### Load Balance
 
@@ -350,7 +344,7 @@ The current step is `cfl.current_dt` (there is no `min_dt` field).
 
 ### Implicit Methods
 
-For stiff problems, IMEX methods allow larger timesteps:
+IMEX schemes treat stiff linear terms implicitly.
 
 ```julia
 # Explicit-ish (small dt for diffusion)

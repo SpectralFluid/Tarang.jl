@@ -1,52 +1,25 @@
 # Problems
 
-Problems define the PDE system to be solved, including equations and boundary conditions.
+Choose a problem from the solution you need, then register its equations and constraints.
 
 ## Problem Types
 
-Choose a guide by the result you need. Each includes a complete example,
-validation checks, and links to the relevant solver and boundary-condition APIs.
+| Result | Problem guide | Solver |
+|:---|:---|:---|
+| Time evolution | [`InitialValueProblem`](../problems/initial_value.md) | `InitialValueSolver` with a timestepper |
+| Steady linear solution | [`LinearBoundaryValueProblem`](../problems/linear_boundary_value.md) | `BoundaryValueSolver` |
+| Nonlinear steady state from an initial guess | [`NonlinearBoundaryValueProblem`](../problems/nonlinear_boundary_value.md) | `BoundaryValueSolver` with Newton iteration |
+| Growth rates and modes | [`EigenvalueProblem`](../problems/eigenvalue.md) | `EigenvalueSolver` |
 
-| Result | Problem | Guide |
-|---|---|---|
-| Evolve a known initial state | `InitialValueProblem` | [Initial value problems](../problems/initial_value.md) |
-| Solve a steady linear equation | `LinearBoundaryValueProblem` | [Linear boundary value problems](../problems/linear_boundary_value.md) |
-| Find a nonlinear steady state from a guess | `NonlinearBoundaryValueProblem` | [Nonlinear boundary value problems](../problems/nonlinear_boundary_value.md) |
-| Compute linear growth rates and modes | `EigenvalueProblem` | [Eigenvalue problems](../problems/eigenvalue.md) |
-
-The sections below describe shared equation syntax and constraints. Backend
-support depends on the problem and solver; see each guide before selecting a GPU
-or MPI configuration.
-
-### InitialValueProblem - Initial Value Problem
-
-Use `InitialValueSolver` with a timestepper. The [IVP guide](../problems/initial_value.md)
-covers initialization, time evolution, and output.
-
-### LinearBoundaryValueProblem - Linear Boundary Value Problem
-
-Use `BoundaryValueSolver` for a linear solve. The [linear BVP guide](../problems/linear_boundary_value.md)
-shows a Poisson problem with explicit tau unknowns and boundary checks.
-
-### NonlinearBoundaryValueProblem - Nonlinear Boundary Value Problem
-
-Use `BoundaryValueSolver` with an initial guess and Newton controls. The
-[nonlinear BVP guide](../problems/nonlinear_boundary_value.md) explains residuals
-and checks a manufactured solution.
-
-### EigenvalueProblem - Eigenvalue Problem
-
-Use `EigenvalueSolver` for a linearized system. The [EVP guide](../problems/eigenvalue.md)
-explains the growth-rate convention, algebraic constraints, and returned modes.
+Each guide lists backend support and checks the result against a known solution.
 
 ## Adding Equations
 
 ### Equation Syntax
 
-An equation is a `"LHS = RHS"` string. For IMEX initial-value problems, put
-implicitly treated linear terms on the LHS and explicit terms on the RHS. In a
-nonlinear BVP the RHS is linearized during Newton iteration; it is not time-stepped.
-See the problem-specific guides above for the appropriate formulation.
+Write equations as `"LHS = RHS"`. For an IMEX IVP, place implicit linear terms
+on the left and explicit terms on the right. A nonlinear BVP linearizes the
+residual during Newton iteration.
 
 ```julia
 # scalar advection-diffusion: diffusion implicit, advection explicit
@@ -58,7 +31,8 @@ add_equation!(problem, "∂t(s) - nu*Δ(s) + ∂x(s) = -u⋅∇(s)")
 
 ### Equation Sizing
 
-The solver automatically determines each equation's row count in the system matrix from the expression's output type (scalar, vector, tensor, etc.). Equations can be added in any order — no specific ordering is required.
+The expression's output type determines the number of matrix rows. Equations
+can appear in any order.
 
 ```julia
 # q, ψ: ScalarFields;  u: VectorField;  tau_ψ = ScalarField(dist, "tau_ψ", (), Float64)
@@ -84,9 +58,8 @@ add_bc!(problem, "integ(ψ) = 0")                           # constraint → 1 r
 
 ### Parameters
 
-Equation strings resolve names against `problem.namespace`. They cannot see plain Julia
-globals, so every constant, field or operator an equation refers to must be registered
-first — with `add_parameters!` (preferred) or by writing into the namespace directly.
+Register constants, fields, and substitutions with `add_parameters!` before
+using them in an equation string. Names resolve against `problem.namespace`.
 
 ```julia
 add_parameters!(problem; nu=0.01, Ra=1e6, Pr=1.0)   # preferred
@@ -121,33 +94,17 @@ add_equation!(problem, "trace(grad_u) + tau_p = 0")
 add_equation!(problem, "∂t(b) - kappa*div(grad_b) + τ_lift(tau_b2) = -u⋅∇(b)")
 ```
 
-Balance scalar tau DOFs with independent scalar constraints, counting vector
-components and gauge conditions. The taus enforce the constraints jointly; their
-names do not assign them to individual walls. The Rayleigh-Bénard pattern below
-shows this formulation.
+Count scalar tau unknowns and independent constraints, including vector
+components and gauges. The solve determines all tau values jointly.
 
-The advection operator `u⋅∇(f)` is automatically expanded component-wise to `Σᵢ uᵢ ∂ᵢf`, so it works for both scalar and vector fields without manual expansion.
+The parser expands `u⋅∇(f)` componentwise for scalar or vector `f`.
 
 ## Boundary Conditions
 
-Boundary conditions are declared with **`add_bc!`**, not `add_equation!`. The syntax
-`field(coord=value)` is auto-detected and converted to the appropriate condition.
-
-Two rules govern every BC:
-
-1. **Each boundary condition needs its own `tau` variable.** A BC adds one row to the
-   system, and the solver requires as many equations (PDEs + BCs) as variables. A wall
-   problem with two conditions per field carries two tau variables per field, lifted into
-   the bulk equation (see the [tau method](tau_method.md)); without them, solver
-   construction throws `Problem validation failed: Number of equations ... does not match
-   number of variables`.
-2. **The value must be a literal or a registered parameter.** BC strings resolve names
-   against `problem.namespace`, so a plain Julia global warns `Unknown variable` and is
-   silently enforced as `0`. Use a literal, or register the name with `add_parameters!`.
-
-Declaring a BC with `add_equation!` also registers it as an equation row, but it never
-reaches the BC manager, so a space- or time-dependent value is never refreshed and is
-enforced as zero. Always use `add_bc!`.
+Use `add_bc!` to register each constraint and refresh moving or spatial wall
+data. The parser recognizes `field(coord=value)`. Supply boundary values as
+literals, interpolated values, or registered parameters. An unknown value
+can be enforced as zero after a warning. [Tau method](tau_method.md)
 
 ### Dirichlet (Value)
 
@@ -194,8 +151,7 @@ insulating!(problem, "T", "z", 1.0)         # ∂T/∂z = 0    at z = 1
 
 ### Gauge Constraints
 
-A pressure-like field defined only up to a constant needs a gauge condition, which is
-also declared with `add_bc!` and also consumes a tau variable:
+Fix the constant in pressure with a gauge condition and a matching tau unknown.
 
 ```julia
 add_bc!(problem, "integ(p) = 0")
@@ -203,26 +159,19 @@ add_bc!(problem, "integ(p) = 0")
 
 ## Problem Validation
 
-`validate_problem` returns `true` for a well-posed system and otherwise throws an
-`ArgumentError` listing every problem it found (missing variables or equations, a
-mismatched equation count, invalid boundary conditions). It runs automatically inside
-every solver constructor, so a badly-posed problem fails at solver construction — you
-rarely need to call it yourself.
+Solver construction calls `validate_problem`. It returns `true` on success
+and raises `ArgumentError` with the detected issues otherwise.
 
 ```julia
 validate_problem(problem)   # true, or throws ArgumentError
 ```
 
-The equation count check is exact for IVPs and EVPs (`#equations + #BCs == #variables`)
-and a lower bound for BVPs (`#equations + #BCs >= #variables`). Boundary conditions are
-merged into the equation list when the solver is built, which is why every BC must be
-paired with a tau variable.
+Counting bulk equations and BCs, IVPs and EVPs require exactly as many
+equations as variables. BVP validation checks a lower bound.
 
 ## Common Problem Patterns
 
-All three wall-bounded patterns below share one skeleton: a periodic Fourier direction
-`x`, a bounded Chebyshev direction `z`, one tau variable per boundary condition, and BCs
-declared with `add_bc!`.
+The wall-bounded examples use Fourier in `x` and Chebyshev in `z`.
 
 ### Heat Equation
 
@@ -254,10 +203,8 @@ run!(solver; stop_iteration=10, progress=false)
 
 ### Incompressible Navier-Stokes
 
-Velocity is a single `VectorField` (not per-component scalars), and the equations use the
-first-order tau form: `div(grad_u)` in place of `Δ(u)`, with `tau_u1` inside `grad_u` and
-`tau_u2` lifted into the momentum equation. `tau_p` is the gauge unknown that pays for
-`integ(p) = 0`.
+Lift `tau_u1` into the velocity gradient and `tau_u2` into momentum.
+`tau_p` pairs with the pressure gauge `integ(p) = 0`.
 
 ```julia
 coords = CartesianCoordinates("x", "z")
@@ -326,9 +273,7 @@ solver = InitialValueSolver(problem, RK222(); dt=1e-4)
 
 ### Poisson Equation (BVP)
 
-A steady BVP needs the tau method. The 2D form below (`Δu = -2`, `u = 0` on both
-`z` walls) is shown; a pure 1D Chebyshev Poisson works the same way — drop the `x`
-axis and put the `tau` variables on `()`.
+For a 1D Chebyshev Poisson solve, drop the Fourier axis and use `()` for both tau fields.
 
 ```julia
 coords = CartesianCoordinates("x", "z")

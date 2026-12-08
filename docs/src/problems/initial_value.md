@@ -1,18 +1,16 @@
 # Initial Value Problems
 
-Use `InitialValueProblem` to evolve fields from an initial state. Construct an
-`InitialValueSolver` with a timestepper, then advance it with `step!` or `run!`.
+Evolve an initial state with `InitialValueProblem` and `InitialValueSolver`.
+Use `step!` for one timestep or `run!` for a time loop.
 
 ## Formulation
 
-Write the semidiscrete system as ``M\partial_t X+LX=F(X,t)``. For IMEX stepping,
-put the time derivative and the linear terms to be treated implicitly on the
-left; put the explicit terms on the right. Register coefficients and expression
-substitutions with `add_parameters!` before naming them in equations.
+For ``M\partial_t X+LX=F(X,t)``, put the time derivative and implicit linear
+terms on the left. Register coefficients and substitutions with `add_parameters!`
+before naming them in equations.
 
-A bounded direction also needs boundary conditions and appropriate tau unknowns.
-Those constraints make the system a DAE; an initial condition should satisfy
-them. Fully periodic diffusion, as below, needs no wall BCs or boundary taus.
+On a bounded axis, add wall conditions and tau unknowns. The initial state
+should satisfy these algebraic constraints. Periodic diffusion needs no wall data.
 
 ## Example: periodic diffusion
 
@@ -44,10 +42,15 @@ expected = exp(-0.1 * solver.sim_time) .* sin.(x)
 
 ## Stepping and output
 
-`step!(solver)` uses `solver.dt`; `step!(solver, dt)` also updates the stored
-step size. `run!` manages stopping conditions, CFL control, callbacks, and
-registered output handlers. The updated solution remains in the original fields;
-`solver.sim_time` and `solver.iteration` record progress.
+`step!(solver)` uses `solver.dt`. `step!(solver, dt)` also stores the new step
+size. `run!` handles stopping criteria, CFL updates, callbacks, and output.
+Read the updated fields, `solver.sim_time`, and `solver.iteration` after the run.
+
+On a serial solver, changing an evolved field's resolution with `set_scales!`
+rebuilds the operators at the next step, output, or checkpoint. Multistep methods
+restart from the resized solution at the current simulation time. If the field has
+an attached spectral operator, stochastic forcing, or temporal filter, construct
+the solver and that attachment on the desired grid.
 
 Choose the timestepper and backend together using the
 [execution-support table](../pages/timesteppers.md#Where-each-scheme-runs).

@@ -66,14 +66,10 @@ end
     Uses fill!() which works on both CPU and GPU arrays.
     """
 function _constant_field_from_template(template::ScalarField, value::Number; layout::Symbol=:g)
-    field = ScalarField(template.dist, "const_$(template.name)", template.bases, template.dtype)
+    field = _allocate_field_arithmetic_result(template, template.dtype, "const_$(template.name)")
+    data = grid_data!(field)
+    data === nothing || fill!(data, convert(eltype(data), value))
     ensure_layout!(field, layout)
-    if layout == :g && get_grid_data(field) !== nothing
-        # fill!() works on both CPU and GPU
-        fill!(get_grid_data(field), convert(eltype(get_grid_data(field)), value))
-    elseif layout == :c && get_coeff_data(field) !== nothing
-        fill!(get_coeff_data(field), convert(eltype(get_coeff_data(field)), value))
-    end
     return field
 end
 
@@ -210,18 +206,6 @@ _rhs_negate(operand::VectorField) = _scale_vector_field(operand, -1)
 _rhs_negate(operand) =
     throw(ArgumentError("Unsupported negation operand: $(typeof(operand))"))
 
-function _rhs_index(array_val::ScalarField, indices, layout::Symbol)
-    ensure_layout!(array_val, layout)
-    data = layout == :g ? get_grid_data(array_val) : get_coeff_data(array_val)
-    if data === nothing
-        throw(ArgumentError("Field $(array_val.name) has no data in layout $layout"))
-    end
-    return data[indices...]
-end
-_rhs_index(array_val::AbstractArray, indices, ::Symbol) = array_val[indices...]
-_rhs_index(array_val, _indices, ::Symbol) =
-    throw(ArgumentError("Unsupported indexed operand: $(typeof(array_val))"))
-
 """Evaluate both operands of a binary node and coerce them onto a shared template.
 
 Add/Subtract/Multiply/Divide share this preamble exactly; only the combination step
@@ -233,6 +217,14 @@ function _eval_binary_operands(expr, variables, layout::Symbol, template)
     op_template = _binary_template(left, right, template)
     return (_coerce_numeric_operand(left, op_template; layout=layout),
             _coerce_numeric_operand(right, op_template; layout=layout))
+end
+
+# A scalar or grid parameter takes its storage type and transform convention
+# from the equation's unknowns. Boundary equations can also contain scalar taus.
+function _equation_forcing_template(equation, variables)
+    involved = get(equation, "equation_variables", variables)
+    components = (c for v in involved for c in scalar_components(v))
+    return argmax(c -> (length(c.bases), _coeff_space_dofs(c)), components)
 end
 
 # --- node types ----------------------------------------------------------------
@@ -259,14 +251,31 @@ evaluate_solver_expression(expr::ConstantOperator, _variables; layout::Symbol=:g
     template === nothing ? expr.value :
         _constant_field_from_template(template, expr.value; layout=layout)
 
-function evaluate_solver_expression(expr::ArrayOperator, _variables;
+evaluate_solver_expression(expr::ArrayOperator, variables; layout::Symbol=:g,
+                           template::Union{Nothing, ScalarField}=nothing) =
+    evaluate_solver_expression(expr.value, variables; layout, template)
+
+function evaluate_solver_expression(values::AbstractArray, _variables;
                                     layout::Symbol=:g,
                                     template::Union{Nothing, ScalarField}=nothing)
-    template === nothing && return expr.value
+    template === nothing && return values
     result = create_zero_field(template)
+    grid = grid_data!(result)
+    target = _logical_local_grid(grid)
+    _collectively(template.dist, "copy grid-valued equation parameter") do
+        samples = _logical_local_grid(values)
+        if size(samples) != size(target) && size(samples) == get_scaled_shape(template)
+            ranges = grid isa PencilArrays.PencilArray ?
+                PencilArrays.range_local(grid, PencilArrays.LogicalOrder()) :
+                ntuple(d -> size(target, d) == size(samples, d) ? axes(samples, d) :
+                       local_indices(template.dist, d, size(samples, d)), ndims(target))
+            samples = view(samples, ranges...)
+        end
+        size(samples) == size(target) || throw(DimensionMismatch(
+            "Grid parameter has shape $(size(samples)), expected $(size(target)) for $(template.name)"))
+        copyto!(target, samples)
+    end
     ensure_layout!(result, layout)
-    target = layout == :g ? get_grid_data(result) : get_coeff_data(result)
-    copyto!(target, expr.value)
     return result
 end
 
@@ -301,7 +310,7 @@ function evaluate_solver_expression(expr::PowerOperator, variables;
                                     layout::Symbol=:g,
                                     template::Union{Nothing, ScalarField}=nothing)
     base = evaluate_solver_expression(expr.left, variables; layout=layout, template=template)
-    exponent = evaluate_solver_expression(expr.right, variables; layout=layout, template=template)
+    exponent = evaluate_solver_expression(expr.right, variables; layout=layout)
     exponent isa Number ||
         throw(ArgumentError("Power operator requires numeric exponent, got $(typeof(exponent))"))
     return power_operands(base, exponent)
@@ -317,11 +326,11 @@ end
 function evaluate_solver_expression(expr::IndexOperator, variables;
                                     layout::Symbol=:g,
                                     template::Union{Nothing, ScalarField}=nothing)
-    array_val = evaluate_solver_expression(expr.array, variables; layout=layout, template=template)
-    indices = Any[evaluate_solver_expression(idx, variables; layout=layout, template=template)
+    array_val = evaluate_solver_expression(expr.array, variables; layout=:g)
+    indices = Any[evaluate_solver_expression(idx, variables; layout=:g)
                   for idx in expr.indices]
     indices = map(idx -> idx isa Number ? Int(idx) : idx, indices)
-    return _rhs_index(array_val, indices, layout)
+    return _coerce_numeric_operand(_rhs_index(array_val, indices, layout), template; layout)
 end
 
 # The generic operator case, deliberately: the 45 `Operator` subtypes without a
@@ -494,7 +503,7 @@ GPU-aware: The field is allocated on the same architecture as the template.
 Uses fill!() which works on both CPU and GPU arrays.
 """
 function create_zero_field(template::ScalarField)
-    result = ScalarField(template.dist, "zero_field", template.bases, template.dtype)
+    result = _allocate_field_arithmetic_result(template, template.dtype, "zero_field")
     if coeff_data!(result) !== nothing
         # fill!() works on both CPU and GPU arrays
         fill!(get_coeff_data(result), zero(eltype(get_coeff_data(result))))
@@ -521,15 +530,8 @@ function create_constant_field(expr, variables)
         throw(ArgumentError("No variables available"))
     end
 
-    result = ScalarField(variables[1].dist, "constant_field", variables[1].bases, variables[1].dtype)
-
-    if coeff_data!(result) !== nothing
-        value = hasfield(typeof(expr), :value) ? expr.value : zero(eltype(get_coeff_data(result)))
-        # fill!() works on both CPU and GPU arrays
-        fill!(get_coeff_data(result), convert(eltype(get_coeff_data(result)), value))
-    end
-
-    return result
+    value = hasfield(typeof(expr), :value) ? expr.value : 0
+    return _constant_field_from_template(first(variables), value; layout=:c)
 end
 
 """

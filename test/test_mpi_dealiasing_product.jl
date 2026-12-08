@@ -135,4 +135,33 @@ end
     end
 end
 
+@testset "A Fourier square drops its unresolved harmonic on every rank" begin
+    domain = PeriodicDomain(12, 12; dealias=1.5)
+    u = ScalarField(domain, "u")
+    set!(u, (x, y) -> cos(5x + 5y))
+    initial = copy(_local(u))
+    problem = InitialValueProblem([u])
+    add_equation!(problem, "dt(u) = u^2")
+    solver = InitialValueSolver(problem, RK111(); dt=0.01)
+    step!(solver)
+    ensure_layout!(u, :g)
+    @test _local(u) ≈ initial .+ solver.dt / 2 atol=1e-12
+end
+
+@testset "Independent forcing retains its identity on every rank" begin
+    u = ScalarField(PeriodicDomain(8, 8), "u")
+    set!(u, 2)
+    source = copy(u)
+    set!(u, 0)
+    p = InitialValueProblem([u])
+    add_parameters!(p; source)
+    add_equation!(p, "dt(u) = source")
+    solver = InitialValueSolver(p, RK111(); dt=0.1)
+    @test solver.rhs_plan.is_compiled
+    step!(solver)
+    ensure_layout!(u, :g)
+    @test all(x -> isapprox(x, 0.2), _local(u))
+    @test all(==(2), _local(source))
+end
+
 rank == 0 && println("MPI dealiasing product tests completed")

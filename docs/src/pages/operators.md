@@ -1,14 +1,12 @@
 # Operators
 
-Operators perform mathematical operations on fields, including differentiation and vector calculus.
+Build operators in Julia to evaluate fields, or use operator names in equation strings.
 
 ## Differential Operators
 
 ### First Derivatives
 
-`∂x`, `∂y`, `∂z` are **equation-string syntax**: the parser reads `∂<name>` as a derivative
-along the coordinate named `<name>`. They are not Julia functions — a bare `∂x(field)` in
-Julia code raises `UndefVarError`.
+In an equation string, `∂<name>` differentiates along the named coordinate.
 
 ```julia
 # Syntax in equations: ∂<coordinate name>
@@ -100,7 +98,7 @@ hyperlap(field, 8)   # 16th-order: (-Δ)⁸ = |k|¹⁶
 Δ⁸(field)   # 16th-order derivative
 ```
 
-**In spectral space**: Multiplication by `|k|^(2n)` - very efficient for Fourier bases.
+For Fourier modes the multiplier is `|k|^(2n)`.
 
 **Usage in equations**:
 
@@ -119,8 +117,6 @@ add_equation!(problem, "div(u) = 0")
     fails to build and the hyperviscosity term is **silently dropped** from the equation.
     Use `Δ²`/`Δ⁴`/`Δ⁶`/`Δ⁸` in equation strings, and reserve `hyperlap(f, n)` for direct
     Julia calls.
-
-**Why use hyperviscosity?**
 
 | Order | Operator | Spectral | Use Case |
 |-------|----------|----------|----------|
@@ -142,7 +138,7 @@ Higher orders concentrate dissipation at the smallest resolved scales, extending
 
 ## Tau Method Operators
 
-These operators support the first-order formulation (tau method) for problems with Chebyshev bases, where explicit tau lifting is required for correct boundary condition enforcement.
+Use lifts to impose boundary constraints on a Chebyshev axis.
 
 ### `trace(expr)`
 
@@ -161,8 +157,6 @@ Returns the `order`-th derivative basis associated with `basis`. For Chebyshev p
 # Get the first-derivative basis for the vertical Chebyshev basis
 lift_basis = derivative_basis(zbasis, 1)
 ```
-
-This basis is then passed to `lift` to construct the tau lifting operator.
 
 ### `lift(operand, basis, n)`
 
@@ -254,8 +248,6 @@ add_equation!(problem, "∂t(T) - kappa*Δ(T) = -u⋅∇(T)")
 ```
 
 ## Unicode Operators
-
-Tarang supports Unicode mathematical notation for cleaner, more readable code:
 
 | Unicode | ASCII Equivalent | Description |
 |---------|------------------|-------------|
@@ -350,7 +342,7 @@ The `u⋅∇(f)` notation is automatically expanded component-wise by the parser
 u⋅∇(f)  →  u₁∂₁f + u₂∂₂f + ... + uₙ∂ₙf
 ```
 
-This works for both scalar fields `f` and vector fields. No manual expansion is needed:
+The same expansion applies to scalar and vector fields.
 
 ```julia
 # Scalar advection — automatically expands to Σᵢ uᵢ ∂ᵢf
@@ -362,7 +354,7 @@ add_equation!(problem, "∂t(ω) + ν₄*Δ²(ω) = -u⋅∇(ω)")
 
 ### VectorField Differentiation
 
-Applying `Differentiate` to a `VectorField` operates component-wise — each component is differentiated with respect to the given coordinate independently:
+`Differentiate` acts on each component of a vector field.
 
 ```julia
 # Differentiate(VectorField, coord) works component-wise
@@ -407,9 +399,8 @@ Implemented as sparse matrix operations.
 
 ### Helper Functions
 
-Build operator trees in Julia with `d(field, coord, order)` — the coordinates come from the
-field's distributor, so the same helper works in any dimension. (Remember that `∂x`/`∂z` are
-equation-string syntax, not Julia functions.)
+Use `d(field, coord, order)` to build a derivative expression with the
+coordinates from the field's distributor.
 
 ```julia
 function advection(u::VectorField, field)
@@ -423,17 +414,15 @@ function advection(u::VectorField, field)
 end
 ```
 
-The helper returns a deferred expression tree, not a field. Give it to the problem with
-`add_parameters!` and refer to it by name in the equation — the same mechanism the tau method
-uses for `grad_u`:
+Register the resulting expression with `add_parameters!` and refer to it by
+name inside the equation.
 
 ```julia
 add_parameters!(problem, kappa=0.05, adv=advection(u, T))
 add_equation!(problem, "∂t(T) - kappa*Δ(T) = -adv")
 ```
 
-This produces bit-identical results to writing `-u⋅∇(T)` directly, which is what you would
-normally do — the parser performs exactly this expansion for you.
+The parser performs the same expansion for `-u⋅∇(T)`.
 
 ### Using Built-in Operators in Equations
 

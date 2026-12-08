@@ -449,29 +449,16 @@ end
 Get the number of modes in a separable dimension from problem structure.
 """
 function get_separable_dim_size(problem::Problem, dim::Int)
-    if problem.domain !== nothing
-        coeff_shape = coefficient_shape(problem.domain, infer_problem_dtype(problem))
-        if dim <= length(coeff_shape)
-            return coeff_shape[dim]
-        end
+    domain = problem.domain
+    for var in problem.variables, comp in scalar_components(var)
+        domain === nothing || comp.bases == domain.bases || continue
+        dim <= length(comp.bases) || continue
+        comp.domain === nothing && return comp.bases[dim].meta.size
+        return _coeff_shape(comp)[dim]
     end
-
-    # Fallback: reconstruct the per-axis size from variables.
-    # Applies the same rule as `_coefficient_shape_impl` — only the FIRST
-    # Fourier axis gets halved by rfft; subsequent Fourier axes see
-    # complex input and use fft (full size). Previously this branch
-    # hardcoded `div(N, 2) + 1` for every RealFourier, which was wrong
-    # for multi-Fourier layouts and only worked because the primary path
-    # through `coefficient_shape` was also wrong (both bugs cancelled).
-    for var in problem.variables
-        for comp in scalar_components(var)
-            if dim <= length(comp.bases) && comp.bases[dim] !== nothing
-                comp.domain === nothing && return comp.bases[dim].meta.size
-                return coefficient_shape(comp.domain, comp.dtype)[dim]
-            end
-        end
+    if domain !== nothing && dim <= length(domain.bases)
+        return coefficient_shape(domain, infer_problem_dtype(problem))[dim]
     end
-
     return 1
 end
 

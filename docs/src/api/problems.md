@@ -1,10 +1,7 @@
 # Problems API
 
-Problems define the PDE systems to be solved, including equations, parameters, and boundary conditions. Tarang.jl provides `InitialValueProblem`, `LinearBoundaryValueProblem`, `NonlinearBoundaryValueProblem`, and `EigenvalueProblem`.
-
-These names are exported by both `Tarang` and `Tarang.Problems`. The abbreviated
-names have been removed. Update existing constructors, imports, and type
-annotations using this mapping:
+Use the full constructor names below from `Tarang` or `Tarang.Problems`.
+The [problem guides](../pages/problems.md#Problem-Types) give a worked example for each.
 
 | Removed name | Replacement |
 | --- | --- |
@@ -17,7 +14,7 @@ annotations using this mapping:
 
 ### Initial Value Problems (InitialValueProblem)
 
-Time-evolution problems where PDEs are integrated forward in time from initial conditions.
+Evolve fields from an initial state.
 
 **Constructor**:
 ```julia
@@ -51,12 +48,6 @@ solver = InitialValueSolver(problem, RK222(); dt=1e-3)
 run!(solver; stop_iteration=20, progress=false)
 ```
 
-**Use cases**:
-- Fluid dynamics (Navier-Stokes)
-- Heat/mass diffusion
-- Reaction-diffusion systems
-- Turbulence simulations
-
 ---
 
 ### Linear Boundary Value Problems (LinearBoundaryValueProblem)
@@ -71,11 +62,8 @@ LinearBoundaryValueProblem(variables::Vector{<:Operand})
 **Arguments**:
 - `variables`: Vector of unknowns (fields plus the `tau` variables)
 
-**Boundary conditions (tau method)**: a bounded (Chebyshev/Jacobi) direction
-needs explicit `tau` variables, one per boundary condition, lifted into the bulk
-equation via `lift(tau, derivative_basis(basis, 2), -k)`. Boundary conditions are
-declared with `add_bc!` (not `add_equation!`). The solver builds one square tau
-subproblem per separable Fourier mode.
+For a bounded axis, add independent tau unknowns to the state, lift them into
+the equations, and prescribe wall constraints with `add_bc!`.
 
 **Example** (2D Poisson `Δu = -2`, `u = 0` on both `z` walls; solution
 `u = z(Lz - z)`, verified to machine precision):
@@ -103,16 +91,7 @@ solve!(solver)
 ensure_layout!(u, :g)            # scatter writes coefficients; switch to grid
 ```
 
-!!! note "1D pure-Chebyshev BVP"
-    A pure single-axis Chebyshev BVP (no Fourier direction) works too — just drop
-    the `x` axis and put the `tau` variables on `()`. The solver builds a single
-    coupled tau subproblem over the Chebyshev spectrum.
-
-**Use cases**:
-- Steady heat conduction
-- Poisson/Laplace equations
-- Stokes flow
-- Electrostatics
+In a 1D Chebyshev BVP, use `()` for the tau bases. The solve has one coupled subproblem.
 
 ---
 
@@ -155,11 +134,6 @@ solve!(solver)
 ensure_layout!(u, :g)
 ```
 
-**Use cases**:
-- Steady nonlinear flows
-- Bifurcation analysis
-- Multiple steady states
-
 **Solution method**: per-Fourier-mode Newton iteration with a symbolic (Frechet)
 Jacobian.
 
@@ -178,13 +152,9 @@ EigenvalueProblem(variables::Vector{<:Operand}; eigenvalue::Symbol)
 - `variables`: Vector of unknowns (plus the `tau` variables for BCs)
 - `eigenvalue`: Symbol naming the eigenvalue (declarative; e.g. `:σ`, `:λ`)
 
-**Eigenvalue convention**: the generalized problem is `L x = λ M x`, where the
-mass matrix `M` is assembled from the **time-derivative terms** `dt(·)`. The
-eigenvalue *replaces* the time derivative (`dt(u) → λ u`), so a normal-mode
-ansatz `u ~ e^{λ t}` is written by keeping the `dt(u)` term in the equation. Do
-**not** multiply the eigenvalue symbol into the equation (`σ*u = …` builds an
-empty `M` and returns no eigenvalues). Boundary conditions use the same tau
-method as the BVP (`tau` vars + `lift` + `add_bc!`).
+Keep `dt(u)` in a linearized equation to assemble its mass matrix. For
+`M ∂t X + L X = 0` and `X ∝ exp(σt)`, the solver returns growth rates satisfying
+`σ M X + L X = 0`. Use homogeneous tau boundary constraints on bounded axes.
 
 **Example** (1D diffusion eigenproblem `λu = Δu`, Dirichlet; eigenvalues are the
 Dirichlet-Laplacian values `λ_n = -(nπ/Lz)²`, verified to ~1e-13):
@@ -211,16 +181,8 @@ eigenvalues, eigenvectors = solve!(solver)
 # |eigenvalues| ≈ (nπ)² = 9.8696, 39.4784, 88.8264, ...
 ```
 
-The solver solves `eigen(L, M)` per Fourier mode on the square tau matrices and
-filters spurious eigenvalues from the singular mass matrix (the BC/tau rows).
-`which` accepts `:LM` `:SM` `:LR` `:SR` `:LI` `:SI`, or pass `target=…` to order
-by proximity to a shift.
-
-**Use cases**:
-- Linear stability analysis
-- Growth rates and frequencies
-- Normal mode decomposition
-- Critical parameter values
+The solver filters nonfinite constraint modes. Select eigenvalues with `which`
+(`:LM`, `:SM`, `:LR`, `:SR`, `:LI`, `:SI`) or specify a `target`.
 
 ---
 
@@ -239,18 +201,12 @@ add_equation!(problem, equation_string::String)
 - `problem`: Problem object (InitialValueProblem, LinearBoundaryValueProblem, NonlinearBoundaryValueProblem, or EigenvalueProblem)
 - `equation_string`: String equation using symbolic syntax
 
-The parser reads the string against the problem namespace: the problem's own
-variables, everything registered with [`add_parameters!`](#Parameters), the
-coordinate names taken from the bases, the time variable `t`, and the operator
-registry (`Δ`/`lap`, `∇`/`grad`, `div`, `curl`, `∂x`/`∂z`/…, `∂t`/`dt`, `lift`,
-`trace`, `integ`, …). A name that is none of these is not an error: the parser
-warns `Unknown variable: …` and substitutes an opaque placeholder, so watch for
-that warning.
+Equation strings resolve problem variables, [registered parameters](#Parameters),
+coordinate names, `t`, and built-in operators. Resolve any `Unknown variable`
+warning before building the solver.
 
-**Split convention**: linear terms that should be treated implicitly go on the
-**left**; the explicit (nonlinear, forcing) terms go on the **right**. Putting a
-linear operator on the RHS is legal but triggers a warning, because IMEX
-timesteppers only apply the implicit solve to the LHS.
+In an IMEX IVP, put implicit linear terms on the left and explicit terms on
+the right. A linear term on the right is stepped explicitly and triggers a warning.
 
 Initial-value equation compilation rejects nonlinear LHS terms and time
 derivatives on the RHS with an `ArgumentError`, on both CPU and GPU. Equations
@@ -281,7 +237,7 @@ add_equation!(problem, "Δ(phi) + l1 + l2 = rho")
     add_equation!(problem, "∂t(v) - c2*Δ(u) = 0")
     ```
 
-    (RUN: 1D, 32 modes, RK222, dt=1e-3 to t=1 — matches `cos(x)cos(t)` to 3e-8.)
+At `t = 1`, the 32-mode RK222 solution with `dt = 1e-3` matches `cos(x)cos(t)` to `3e-8`.
 
 #### Coupled equations
 
@@ -331,10 +287,8 @@ the tau machinery and a pressure gauge — see the
 
 ### Setting parameters
 
-Use `add_parameters!`. Every name registered this way becomes visible to the
-equation parser, and to *constant* boundary-condition values — but **not** to
-space- or time-dependent BC values (see
-[Boundary Conditions](#Boundary-Conditions) below).
+Register coefficients, fields, and substitutions with `add_parameters!`
+before using them in equation or boundary strings.
 
 ```julia
 problem = InitialValueProblem([u, w, T])
@@ -384,7 +338,7 @@ add_parameters!(problem, Ra=1e7)      # overwrite (before InitialValueSolver)
 
 ## Boundary Conditions
 
-Tarang has a dedicated `add_bc!` function for boundary conditions. It's the preferred API — use it instead of `add_equation!` for anything that's `field(coord=value) = ...`.
+Use `add_bc!` for walls and integral constraints.
 
 ### `add_bc!`
 
@@ -392,18 +346,16 @@ Tarang has a dedicated `add_bc!` function for boundary conditions. It's the pref
 add_bc!(problem::Problem, bc::String)
 ```
 
-Adds a boundary condition to a problem. The BC string must match one of these forms:
+Common boundary forms include
 
-- **Dirichlet**: `"field(coord=position) = value"` (e.g. `"T(z=0) = 1"`)
-- **Neumann**: `"∂coord(field)(coord=position) = value"` (e.g. `"∂z(T)(z=0) = 0"`)
-- **Integral constraint**: `"integ(field) = value"` (e.g. `"integ(p) = 0"` as a pressure gauge)
+- A prescribed value, e.g. `"T(z=0) = 1"`.
+- A coordinate derivative, e.g. `"∂z(T)(z=0) = 0"`.
+- A Robin combination of value and coordinate derivative.
+- An integral constraint, e.g. `"integ(p) = 0"`.
 
-`add_bc!` does two things:
-
-1. Pushes the raw string into `problem.boundary_conditions` (so that `_merge_boundary_conditions!` adds it as an equation at solver-build time for the parser to see).
-2. Parses the string via `parse_bc_string` / `parse_neumann_bc_string` and registers a concrete `DirichletBC` or `NeumannBC` object in `problem.bc_manager.conditions`, with `is_time_dependent` / `is_space_dependent` flags auto-detected from the value expression. This second step is what enables time- and space-dependent BC refresh — without it, the BC is treated as a plain algebraic constraint with no runtime value updates.
-
-Integral constraints like `"integ(p) = 0"` don't match the `field(coord=pos)` pattern; they flow through as raw strings to the equation parser and are handled by valid-mode filtering in `subsystems.jl`.
+The solver includes each constraint in its equations. The boundary manager
+also registers wall data for time and space updates. Integral constraints
+enter as algebraic rows.
 
 ### Dirichlet (fixed value)
 
@@ -432,7 +384,7 @@ add_bc!(problem, "T(z=0) = Tbot")     # 3.0, exactly
 add_bc!(problem, "T(z=0) = 1.0 + 0.1*cos(2*pi*t)")
 ```
 
-The BC value is re-evaluated at every RK stage time `t + c[i]·dt`, so multi-stage methods retain full formal order of accuracy. No extra configuration required — `t` is the default time variable and is recognized automatically.
+RK steppers evaluate moving data at each stage time `t + c[i]·dt`.
 
 ### Space-dependent BC
 
@@ -440,7 +392,8 @@ The BC value is re-evaluated at every RK stage time `t + c[i]·dt`, so multi-sta
 add_bc!(problem, "T(z=0) = 1.0 + 0.1*sin(2*pi*x/4)")
 ```
 
-The BC expression is evaluated against the global `x` coordinate grid at solver-build time, producing a 1D array. At each stepper call, the array is projected onto each subproblem's Fourier mode via an unnormalized RFFT. Coordinate names (`x`, `y`, `z`, ...) are auto-registered from the problem's bases — no `add_coordinate_field!` call needed.
+At setup the solver transforms the global wall profile into Fourier
+coefficients. Each subproblem uses its own mode.
 
 ### Space + time dependent BC
 
@@ -448,24 +401,13 @@ The BC expression is evaluated against the global `x` coordinate grid at solver-
 add_bc!(problem, "T(z=0) = 1.0 + 0.1*sin(2*pi*x/4)*cos(2*pi*t)")
 ```
 
-The spatial pattern is projected onto Fourier modes and re-evaluated at each stage time, combining both refresh paths.
+A space- and time-dependent profile is projected at each stage. Register
+parameters used in the expression, or interpolate their Julia values into the string.
 
-!!! warning "Non-constant BC values take literals only — not parameter names"
-    The refresh evaluator for space- and time-dependent BC values has its own
-    scope: `t`, `pi`, `e`, and the coordinate grids. Names you registered with
-    `add_parameters!` are **not** in it. `add_parameters!(problem, Lx=4.0)` +
-    `"T(z=0) = 1.0 + 0.1*sin(2*pi*x/Lx)"` warns
-    *"BC expression evaluation failed … Unknown variable: Lx"* and the boundary
-    value comes out wrong (measured error 1.1 on an O(1) BC). Bake the number in
-    with a literal or with Julia string interpolation:
-
-    ```julia
-    Lx = 4.0
-    add_bc!(problem, "T(z=0) = 1.0 + 0.1*sin(2*pi*x/$Lx)*cos(2*pi*t)")   # exact
-    ```
-
-    (RUN: literal and `$`-interpolated forms enforce the BC to 1e-16; the
-    parameter-name form is off by 1.1.)
+```julia
+add_parameters!(problem, Lx=4.0)
+add_bc!(problem, "T(z=0) = 1.0 + 0.1*sin(2*pi*x/Lx)*cos(2*pi*t)")
+```
 
 ### Neumann (fixed derivative)
 
@@ -484,20 +426,18 @@ Neumann BCs detect space/time dependency in exactly the same way as Dirichlet. T
 
 ### Robin (mixed)
 
-Robin conditions `α·f + β·∂f/∂n = value` are written as a single BC string mixing
-the interpolated field and its interpolated derivative:
+A Robin condition combines the field and its derivative in the positive
+coordinate direction. At the lower wall, reverse the derivative sign when
+converting an outward-normal flux.
 
 ```julia
 add_bc!(problem, "u(z=1.0) + 2*∂z(u)(z=1.0) = -2")
 ```
 
-(RUN: `Δu = -2` on `z ∈ [0,1]` with `u(z=0) = 0` and the Robin condition above
-recovers `u = z(1-z)` to 8e-17.)
+For `Δu = -2` on `[0,1]` with `u(0) = 0`, this condition gives `u = z(1-z)`.
 
-A Robin string does not match the Dirichlet/Neumann patterns, so it is *not*
-registered in `bc_manager.conditions` — it goes through the raw-string equation
-path. That is fine for a constant right-hand side, but a time- or
-space-dependent Robin value will **not** be refreshed during the run.
+Robin strings and `robin_bc` support spatial and moving right-hand sides.
+The coefficients on the left must remain constant.
 
 ### Stress-free / free-slip
 
@@ -539,7 +479,7 @@ add_equation!(problem, "trace(grad_u) + tau_p = 0")
 add_bc!(problem, "integ(p) = 0")
 ```
 
-The `integ(p) = 0` constraint is trivially zero at non-DC Fourier modes and is filtered by valid-mode filtering in the subproblem builder — it's only active at the DC mode, where it fixes the pressure gauge.
+Only the zero Fourier mode retains the integral row that fixes mean pressure.
 
 ### Custom boundary conditions
 
@@ -634,8 +574,8 @@ for bc in problem.bc_manager.conditions
 end
 ```
 
-Only BCs matching the Dirichlet/Neumann patterns appear in `bc_manager.conditions`;
-integral constraints and Robin combinations exist only as raw strings.
+Inspect registered wall conditions through `bc_manager.conditions`.
+Integral gauges enter the assembled equations directly.
 
 ---
 
@@ -727,9 +667,8 @@ Julia function may be registered and called from an equation string
 
 ### Tau method for boundary conditions
 
-Tau variables are **not** created automatically. In a bounded (Chebyshev/Jacobi)
-direction you declare one tau variable per boundary condition, include it in the
-problem's variable list, and lift it into the bulk equation:
+On a bounded axis, include the boundary taus among the unknowns and lift
+them into the implicit equations.
 
 ```julia
 tau1 = ScalarField(dist, "tau1", (xb,), Float64)   # per-Fourier-mode tau (serial)
@@ -740,11 +679,6 @@ problem = LinearBoundaryValueProblem([u, tau1, tau2])
 add_parameters!(problem; l1=lift(tau1, lb2, -1), l2=lift(tau2, lb2, -2))
 add_equation!(problem, "Δ(u) + l1 + l2 = -2")
 ```
-
-The lifted taus add the extra degrees of freedom that make each per-mode
-subproblem square, so the boundary conditions can be enforced exactly. See
-[Tau Method](../pages/tau_method.md) for the full treatment, and the LinearBoundaryValueProblem example
-above for a complete run.
 
 ### Constraints
 

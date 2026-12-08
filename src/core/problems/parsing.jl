@@ -574,8 +574,8 @@ end
     _problem_variable_operands(variables) -> Vector{Operand}
 
 The problem's variables, plus the scalar components of every vector/tensor
-variable. `_detect_equation_variables` matches by NAME, so the component `u_x`
-produced by expanding `u⋅∇(q)` does not match the `VectorField` `u` it came from —
+variable. The scalar component `u_x` produced by expanding `u⋅∇(q)` is a
+different operand from the `VectorField` `u` it came from —
 without the components in the list, `u_x` looks like an innocent coefficient field
 and `u⋅∇(q)` is mistaken for a linear term.
 """
@@ -1595,6 +1595,10 @@ struct UnknownOperator <: Operator
 end
 
 _ivp_expression_children(::Union{ZeroOperator, ConstantOperator, ArrayOperator, UnknownOperator}) = ()
+
+evaluate(::ZeroOperator, ::Symbol=:g) = 0
+evaluate(op::ConstantOperator, ::Symbol=:g) = op.value
+evaluate(op::ArrayOperator, ::Symbol=:g) = op.value
 
 # has() definitions for ZeroOperator, ConstantOperator, ArrayOperator, UnknownOperator
 # These types never contain problem variables (following spectral pattern)

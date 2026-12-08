@@ -48,9 +48,8 @@ mean_sgs_dissipation(model, model.strain_magnitude)   # 0.00643…
 
 ## Usage under MPI
 
-The models hold **plain per-rank arrays**, so size the model to *this rank's slab*, not to the
-global grid. Under MPI `get_grid_data` returns a `PencilArray` whose `size` is already the local
-shape; `parent` gives the raw local storage:
+Size each model to the local grid slab. Under MPI, pass the underlying local
+arrays from `parent(get_grid_data(field))` to the gradient routines.
 
 ```julia
 G = evaluate(grad(u))
@@ -66,11 +65,9 @@ mean_eddy_viscosity(model)      # 0.00352… — global, Allreduced across ranks
 max_eddy_viscosity(model)       # 0.00891… — global
 ```
 
-`mean_eddy_viscosity`, `max_eddy_viscosity` and `mean_sgs_dissipation` each perform their own
-reduction over `MPI.COMM_WORLD`, so they return domain-global values: for the 16×16 case above
-they give the same numbers at np = 1, 2 and 4. Being collectives, they must be called on **every**
-rank — reaching for one inside an `if rank == 0` block deadlocks. Pass `global_reduce=false` to
-skip the reduction and get this rank's slab value, which is safe to call from a subset of ranks:
+`mean_eddy_viscosity`, `max_eddy_viscosity`, and `mean_sgs_dissipation` reduce
+over `MPI.COMM_WORLD`. Call them on every rank. Pass `global_reduce=false` for
+a local result that can be computed on a subset of ranks.
 
 ```julia
 # Deadlocks at np > 1 — only rank 0 enters the collective.
@@ -84,10 +81,9 @@ rank == 0 && @info "mean νₑ" ν̄
 rank == 0 && @info "local νₑ" mean_eddy_viscosity(model; global_reduce=false)
 ```
 
-`get_eddy_viscosity(model)` is, by contrast, this rank's slab — broadcast it against the other
-`parent(...)` arrays to build the stress locally.
+`get_eddy_viscosity(model)` returns this rank's slab for local array operations.
 
-Sizing the model to the global grid is a loud error rather than a silent wrong answer:
+A model sized to the global grid rejects mismatched local gradients.
 
 ```
 DimensionMismatch: Gradient array 1 has size (16, 8), expected (16, 16)
@@ -227,8 +223,8 @@ direction *k* **and** every velocity component *i*:
 
     κₑ† = -C · [ Σₖ Δₖ² (∂ₖuᵢ)(∂ₖb)(∂ᵢb) ] / [ (∂ₗb)(∂ₗb) ]
 
-so the method needs the **complete velocity-gradient tensor** (2D: 4 components, 3D: 9),
-not just the gradient of one velocity component. The scalar gradients follow.
+Supply the full velocity gradient tensor (four components in 2D, nine in 3D)
+and every component of the scalar gradient.
 
 **2D Signature:**
 ```julia
@@ -354,9 +350,7 @@ sgs_dissipation
 
 Compute the SGS dissipation rate field: εₛₛ = νₑ |S̄|²
 
-There is **no** extra factor of 2 here. The exact dissipation is
-εₛₛ = -τᵢⱼ S̄ᵢⱼ = 2 νₑ S̄ᵢⱼS̄ᵢⱼ, and the `|S̄| = √(2 S̄ᵢⱼS̄ᵢⱼ)` convention used by
-`compute_eddy_viscosity!` already carries it, so εₛₛ = νₑ |S̄|².
+With `|S̄|² = 2 S̄ᵢⱼS̄ᵢⱼ` the factor of two is already included.
 
 ```julia
 sgs_dissipation(model::EddyViscosityModel, strain_magnitude) -> A <: AbstractArray{T, N}

@@ -1,24 +1,9 @@
 # Generalized Quasi-Linear (GQL) Approximation
 
-Wavenumber-based scale separation for turbulence modeling and wave-mean flow interactions.
+The generalized quasi-linear (GQL) approximation splits Fourier modes at
+wavenumber Λ. The cutoff determines which nonlinear interactions are retained.
 
 **Reference:** Marston, Chini & Tobias (2016). ["Generalized Quasilinear Approximation: Application to Zonal Jets"](https://doi.org/10.1103/PhysRevLett.116.214501). *Phys. Rev. Lett.* 116, 214501.
-
----
-
-## TL;DR - Quick Summary
-
-> **What:** Splits fields into large-scale (|k| ≤ Λ) and small-scale (|k| > Λ) components in Fourier space
->
-> **Why:** Enables systematic approximations between full nonlinear (NL) and quasi-linear (QL) dynamics
->
-> **Key insight:** By varying Λ from 0 to k_max, you interpolate between QL (cheap) and NL (expensive)
->
-> **Which system to use:**
-> - `GQLDecomposition` - Pure spectral decomposition (you handle FFTs)
-> - `GQLWaveMeanSystem` - Combined GQL + temporal filtering for complete wave-mean analysis
-
----
 
 ## Quick Start
 
@@ -86,7 +71,7 @@ println("f ≈ f_L + f_S: ", maximum(abs.(f - f_large - f_small)))  # ≈ 0
 
 ### Scale Separation in Fourier Space
 
-The GQL approximation splits any field `f` into two parts based on wavenumber magnitude:
+Decompose the field into large- and small-scale parts.
 
 ```
 f = f_L + f_S
@@ -119,7 +104,7 @@ Wavenumber space (2D example):
 
 ### The GQL Hierarchy
 
-By varying the cutoff Λ, you get different approximations:
+The cutoff controls the approximation.
 
 | Λ Value | Name | Nonlinear Terms | Cost | Accuracy |
 |---------|------|-----------------|------|----------|
@@ -145,7 +130,7 @@ For a generic nonlinear PDE `∂f/∂t = NL(f, f) + L(f)`:
           ↑ linear in f_S (no f_S self-interaction!)
 ```
 
-**Key simplification:** The NL(f_S, f_S) term is **dropped** from the small-scale equation!
+The small-scale equation omits small–small interactions that would feed small scales.
 
 ---
 
@@ -484,9 +469,7 @@ end
 
 ### Computational Cost
 
-- **Mask application**: O(N) per field, very fast
-- **FFT/IFFT**: O(N log N), dominates cost
-- **GQL vs NL**: Similar cost per step, but GQL may allow larger Λ (fewer modes in expensive nonlinear terms)
+Applying the mask costs O(N) per field. FFTs dominate at O(N log N).
 
 ### Optimization Tips
 
@@ -524,7 +507,7 @@ GQL may not capture:
 - Intermittency and extreme events
 - Small-scale instabilities
 
-Always validate against full NL for your specific problem!
+Compare GQL results with a fully nonlinear run at the same resolution.
 
 ---
 

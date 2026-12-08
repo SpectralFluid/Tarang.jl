@@ -297,7 +297,10 @@ function evaluate_basis(basis::ChebyshevT, coords, modes)
         elseif n == 1
             result[:, i] .= mapped_coords
         else
-            result[:, i] .= cos.(n * acos.(clamp.(mapped_coords, -1, 1)))
+            for (j, x) in enumerate(mapped_coords)
+                result[j, i] = abs(x) <= 1 ? cos(n * acos(x)) :
+                               sign(x)^n * cosh(n * acosh(abs(x)))
+            end
         end
     end
 
@@ -333,7 +336,11 @@ function evaluate_basis(basis::ChebyshevU, coords, modes)
         sin_theta = sin.(theta)
         # Handle x = ±1 (theta = 0 or π) where sin(theta) = 0
         for j in eachindex(mapped_coords)
-            if abs(sin_theta[j]) < 1e-14
+            if abs(mapped_coords[j]) > 1
+                x = mapped_coords[j]
+                t = acosh(abs(x))
+                result[j, i] = sign(x)^n * sinh((n + 1) * t) / sinh(t)
+            elseif abs(sin_theta[j]) < 1e-14
                 # L'Hôpital: U_n(±1) = (±1)^n * (n+1)
                 result[j, i] = mapped_coords[j]^n * (n + 1)
             else

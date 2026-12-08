@@ -1,6 +1,25 @@
 using Test
 using Tarang
 
+@testset "CFL rejects nonfinite inputs before updating the timestep" begin
+    domain = PeriodicDomain(8)
+    u = VectorField(domain, "u")
+    problem = InitialValueProblem([u])
+    add_equation!(problem, "dt(u) = 0")
+    solver = InitialValueSolver(problem, RK111())
+    for value in (NaN, Inf, -Inf)
+        cfl = CFL(solver; initial_dt=0.1)
+        add_velocity!(cfl, u)
+        set!(u[1], 1.)
+        grid_data!(u[1])[2] = value
+        @test_throws DomainError compute_timestep(cfl)
+        @test cfl.current_dt == 0.1
+        diffusion = CFL(solver; initial_dt=0.1)
+        add_diffusivity!(diffusion, [0.1, value]; domain)
+        @test_throws DomainError compute_timestep(diffusion)
+    end
+end
+
 @testset "CFL Fourier domain" begin
     for N in (16, 32), L in (1.0, 2.0), safety in (0.2, 0.4), velocity_mag in (0.5, 3.0)
         coords = CartesianCoordinates("x")
@@ -78,5 +97,22 @@ end
             @test grid_data!(frequency) ≈ fill(inv(spacing), 32)
         end
         @test compute_timestep(cfl) ≈ 0.5 * spacing
+    end
+end
+
+@testset "CFL tracks anisotropic changes to the velocity grid" begin
+    domain = PeriodicDomain(8, 8)
+    u = ScalarField(domain, "u")
+    v = VectorField(domain, "v")
+    set!(v[1], 1)
+    set!(v[2], 2)
+    p = InitialValueProblem([u])
+    add_equation!(p, "dt(u) = 0")
+    cfl = CFL(InitialValueSolver(p, RK111()); safety=1.0, threshold=0.0)
+    add_velocity!(cfl, v)
+    for scales in ((1., 1.), (2., 1.5), (0.75, 1.))
+        set_scales!(v, scales)
+        nx, ny = size(v[1]["g"])
+        @test compute_timestep(cfl) ≈ 2π / (nx + 2ny)
     end
 end

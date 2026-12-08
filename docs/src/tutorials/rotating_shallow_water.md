@@ -1,6 +1,7 @@
 # Rotating Shallow Water with Lagrangian Averaging
 
-This tutorial demonstrates how to use **temporal filters** to separate fast inertia-gravity waves from slow geostrophic flow in a rotating shallow water model.
+Separate fast inertia–gravity waves from a slow geostrophic jet in a rotating
+shallow-water model.
 
 ---
 
@@ -31,17 +32,15 @@ This system supports two types of motion:
 1. **Slow geostrophic flow** - balanced flow satisfying $fv = g\partial\eta/\partial x$
 2. **Fast inertia-gravity waves** - oscillations with frequency $\omega^2 = f^2 + c^2(k_x^2 + k_y^2)$
 
-The challenge: **How do we separate these efficiently?**
-
 ---
 
-## Solution: Temporal Filtering
+## Temporal filtering
 
-Instead of explicit trajectory tracking, we use **exponential temporal filters** that run alongside the simulation. The Butterworth filter provides sharp frequency separation with only two state arrays (the mean $\bar{h}$ and the auxiliary $\tilde{h}$) per filtered field.
+Update a Butterworth filter alongside the flow. Each filtered field requires
+two arrays, one for the mean and one auxiliary state.
 
 ### Wave-Mean Decomposition
 
-After filtering:
 ```
 u = ū + u'     (mean + wave fluctuation)
 ```
@@ -52,10 +51,8 @@ The mean $\bar{u}$ captures the slow geostrophic motion, while $u'$ contains the
 
 ## Complete Example Code
 
-The filters below are the only Tarang machinery this tutorial needs; the shallow water
-dynamics are a plain FFTW pseudo-spectral RK4 solver, so the example is self-contained.
-The main loop is 10,000 RK4 steps at 64², which takes roughly half a minute — shorten
-`T_final` if you only want to see the filter machinery work.
+The example advances the shallow-water equations with a pseudospectral FFTW
+solver and RK4, and updates the mean with Tarang's temporal filters.
 
 ```julia
 using Tarang
@@ -387,9 +384,7 @@ println("  Wave KE:      ", round(ke_final_wave, digits=6),
 
 ### Filter spin-up
 
-The filters start from zero, so the mean grows in over roughly one filter timescale
-$1/\alpha \approx 14$. What you see in the diagnostic stream is the wave energy being
-handed over to the mean:
+The filters start from zero. Their timescale is ``1/\alpha \approx 14``.
 
 ```
 t =  10.00 | KE_total = 6.8060e-02 | KE_mean = 2.0311e-03 | KE_wave = 4.7654e-02
@@ -404,13 +399,10 @@ t =  90.00 | KE_total = 5.4004e-02 | KE_mean = 5.6644e-02 | KE_wave = 7.8581e-04
 t = 100.00 | KE_total = 5.2820e-02 | KE_mean = 5.4660e-02 | KE_wave = 5.8412e-04
 ```
 
-Early on, "KE_wave" is large simply because $\bar{u}$ is still near zero, so
-$u' = u - \bar{u}$ is the *whole* flow. Only after $t \gtrsim 3/\alpha \approx 40$ is the
-decomposition meaningful.
+Before spin-up, the wave diagnostic includes part of the mean jet. Interpret
+the residual as wave energy after about ``3/\alpha \approx 40`` time units.
 
 ### Energy partition
-
-The final block prints:
 
 ```
 Energy partition:
@@ -419,15 +411,9 @@ Energy partition:
   Wave KE:      0.000584 (1.1%)
 ```
 
-Two things are worth reading carefully:
-
-- The mean flow holds essentially all the kinetic energy and the residual wave energy is
-  ~1% of it — the filter has done its job.
-- The percentages do **not** add to 100%, and the mean flow can even exceed the
-  instantaneous total. That is expected, not a bug: the filtered mean is a weighted average
-  over the *past*, and viscosity is slowly draining the jet, so $\bar{u}$ lags a slightly
-  stronger flow than the one at time $t$. There is also no orthogonality that would force
-  $\overline{|u|^2} = |\bar{u}|^2 + |u'|^2$; the cross term $\bar{u}\cdot u'$ is not zero.
+The residual wave energy is about 1% of the total. The reported mean and
+wave percentages need not sum to 100% because their cross term can be
+nonzero. The filtered mean also lags the viscously decaying jet.
 
 ### Wave-mean decomposition
 
@@ -445,23 +431,22 @@ Final state statistics:
     max|η'| = 0.0109
 ```
 
-Comparing $\bar{u}$ with the analytic jet gives `max|ū − 0.5 sin(y)| ≈ 0.031`, i.e. the mean
-profile is the jet to ~6%, the deficit being the viscous decay accumulated over 100 time
-units.
+At `t = 100`, viscous decay accounts for most of the difference from the
+initial jet, `max|ū − 0.5 sin(y)| ≈ 0.031`.
 
 ---
 
 ## Time Integration Methods
 
-### Method 1: Explicit Euler (not recommended)
+### Explicit Euler
 
 ```julia
 update!(u_filter, u, dt)   # Forward Euler
 ```
-**Stability limit**: $\Delta t \leq \sqrt{2}/\alpha$. `update!` *throws* an `ArgumentError`
-above it rather than silently producing garbage.
+`update!` raises an `ArgumentError` above the Butterworth stability limit
+``\Delta t=\sqrt{2}/\alpha``.
 
-### Method 2: RK2 (moderate stability)
+### RK2
 
 ```julia
 update!(u_filter, u, dt, Val(:RK2))
@@ -469,22 +454,24 @@ update!(u_filter, u, dt, Val(:RK2))
 **Stability limit**: $\Delta t \approx 2.183/\alpha$ for the Butterworth filter. Query it
 with `max_stable_timestep(u_filter; method=:RK2)` (and `method=:euler` for Method 1).
 
-### Method 3: ETD (recommended - unconditionally stable)
+### Exponential time differencing
 
 ```julia
 coeffs = precompute_etd_coefficients(u_filter, dt)
 update_etd!(u_filter, u, coeffs)
 ```
-**No stability limit!** Can use any timestep.
 
-### Method 4: IMEX/SBDF (for implicit PDE solvers)
+The filter integrates linear decay exactly. Choose `dt` to resolve the
+shallow-water dynamics and the filter input.
+
+### IMEX/SBDF
 
 ```julia
 coeffs = precompute_imex_coefficients(η_filter, dt; scheme=:SBDF2)
 update_imex!(η_filter, (h_n, h_nm1), coeffs)
 ```
-**No stability limit!** Integrates naturally with SBDF timestepping. Pass a 1-tuple
-`(h_n,)` for `:SBDF1` and a 2-tuple `(h_n, h_nm1)` for `:SBDF2`.
+
+Pass `(h_n,)` for `:SBDF1` or `(h_n, h_nm1)` for `:SBDF2`.
 
 ---
 
@@ -518,8 +505,7 @@ long averaging window costs you a long transient.
 
 ### Adding Lagrangian Averaging
 
-For a true Lagrangian mean (following particle motion), `LagrangianFilter` carries a
-displacement field $\xi$ alongside the flow. Two API details matter:
+`LagrangianFilter` tracks particle displacement ``\xi`` alongside the flow.
 
 - `update_displacement!` takes the velocity as **one array of shape `(field_size..., ndim)`**,
   not a tuple of components. Pack `u`, `v` into a `(Nx, Ny, 2)` array.
@@ -562,10 +548,8 @@ println("max|η_L| = ", round(maximum(abs.(η_L)), digits=4))            # 0.042
 
 `get_displacement(lag_filter)` returns $\xi$ itself, also shaped `(Nx, Ny, 2)`.
 
-Note that `get_mean`, `get_mean_velocity` and `get_displacement` all hand back the filter's
-*live* state array rather than a copy. The loop above keeps stepping `u_filter`, so the `ū`
-bound back in the final-analysis block changes underneath you as it runs. `copy` the array if
-you want a snapshot to keep.
+`get_mean`, `get_mean_velocity`, and `get_displacement` return live arrays that
+change as the filter advances. Use `copy` to keep a snapshot.
 
 ### Computing Stokes Drift
 
@@ -580,15 +564,10 @@ println("max|u_stokes| = ", round(maximum(abs.(u_stokes)), digits=5))  # 0.00166
 println("max|v_stokes| = ", round(maximum(abs.(v_stokes)), digits=5))  # 0.0
 ```
 
-Here the drift is small (~0.3% of the jet) because the wave amplitude is small; it is the
-wave-induced transport that matters for:
-- Pollutant dispersion
-- Larval transport in oceans
-- Sea ice drift
+The Stokes drift is about 0.3% of the jet speed for this wave amplitude.
 
-Note that `update_displacement!` and `lagrangian_mean!` use the small-displacement
-approximation unless you supply an `interpolate_fn` keyword that evaluates a field at the
-displaced positions $x + \xi$.
+`update_displacement!` and `lagrangian_mean!` use the small-displacement
+approximation by default. Pass `interpolate_fn` to evaluate a field at $x + \xi$.
 
 ---
 
@@ -607,7 +586,3 @@ displaced positions $x + \xi$.
 - [Temporal Filters Reference](../pages/temporal_filters.md) - Complete API documentation
 - [LES Models](../pages/les_models.md) - Subgrid-scale modeling for turbulence
 - [Surface Dynamics](surface_dynamics.md) - SQG and other surface-confined flows
-
----
-
-*Tutorial version 1.0 | December 2024 | Tarang.jl*

@@ -1,17 +1,14 @@
 # Timesteppers API
 
-Time integration schemes for evolving PDEs in time.
-
-Tarang's timesteppers are **IMEX** schemes: the linear operator `L` (everything on the
-left-hand side of an equation) is advanced implicitly, and the nonlinear right-hand side
-is advanced explicitly.
+IMEX steppers advance the left-hand linear operator implicitly and the
+right-hand forcing explicitly. ETD steppers propagate the linear operator
+with an exponential.
 
 ## TimeStepper Types
 
 ### Abstract Type
 
-All timesteppers inherit from the abstract type `Tarang.TimeStepper`. It is **not
-exported** — write it qualified if you need to refer to it (e.g. in a type annotation):
+All schemes subtype `Tarang.TimeStepper`. Use the qualified name in type annotations.
 
 ```julia
 using Tarang
@@ -19,8 +16,6 @@ using Tarang
 supertype(RK222)                  # Tarang.TimeStepper
 RK222() isa Tarang.TimeStepper    # true
 ```
-
-The concrete schemes below **are** exported, unless the section says otherwise.
 
 ## IMEX Runge-Kutta
 
@@ -60,8 +55,6 @@ RK222()
 - Explicit part: matched three-row explicit tableau
 - Workspace field sets: 4 (one stage state plus one retained RHS per stage)
 
-**Recommended for**: General purpose problems.
-
 ### RK443
 
 3rd-order IMEX Runge-Kutta using the Ascher-Ruuth-Spiteri (4,4,3) pair.
@@ -79,8 +72,6 @@ RK443()
 - Explicit part: four explicit evaluations for nonlinear terms (the fifth row's
   `F` has zero weight everywhere and is not evaluated)
 - Workspace field sets: 6 (one stage state plus one retained RHS per stage)
-
-**Recommended for**: High accuracy requirements.
 
 ## IMEX Multistep Methods
 
@@ -120,17 +111,14 @@ SBDF4()  # 4th order
 | SBDF3 | 3 | 3 | A(α)-stable |
 | SBDF4 | 4 | 4 | A(α)-stable |
 
-Multistep schemes start from a single state, so the history has to be seeded. `CNAB2` and
-`SBDF2` bootstrap with their own 1st-order member (`CNAB1` / `SBDF1`), so their first step
-is reduced order. `SBDF3` / `SBDF4` use the lower-order SBDF sequence on every
-architecture. Starting from a single state can therefore limit overall convergence
-to order two, despite the higher formal order once history is established. Only SBDF1/SBDF2 are A-stable: the higher-order members trade stability angle for
-formal order, so they suit *smooth, accuracy-limited* integration rather than the stiffest
-linear terms.
+`CNAB2` starts with `CNAB1`. SBDF schemes build history through successive
+lower-order members on all backends. From a single initial state, startup can
+limit SBDF3/4 convergence to order two. SBDF1/2 are A-stable. The higher-order
+schemes trade stability angle for accuracy on smooth solutions.
 
 ### MCNAB2 / CNLF2
 
-Additional two-step multistep schemes. **Neither is exported** — they must be qualified:
+Qualify these two-step schemes with `Tarang`.
 
 ```julia
 Tarang.MCNAB2()   # Three-level modified CNAB2
@@ -201,11 +189,8 @@ method is not L-stable and does not rapidly damp unresolved stiff modes.
 
 ### RK443_IMEX
 
-`Tarang.RK443_IMEX` is a `const` alias for `RK443` — the same type, not a
-copy of its tableau. It was a separate type until it was found to diverge: the
-per-mode diagonal implicit solve is selected by the scheme's type, so the twin
-lost that path and a single-GPU run with an implicit `L` that `RK443()` completed
-was *refused* under the other name.
+`RK443_IMEX` is a compatibility alias for `RK443`. Both use the same tableau,
+workspace, and backend dispatch.
 
 ### Diagonal IMEX
 
@@ -216,28 +201,18 @@ SBDF2()  # 2nd order multistep
 RK111(), RKSMR(), RKGFY()  # the other IMEX RK tableaux take the same path
 ```
 
-For GPU `RK111()`, `RK222()`, `RK443()`, `RKSMR()`, `RKGFY()`, and `SBDF2()`, diagonal
-implementations are internal; no GPU-specific timestepper constructors are exported.
-CPU and boundary-value problems retain the appropriate matrix or subproblem solve. An
-attached spectral linear operator also selects the internal diagonal path on serial CPU.
+Use the same constructors on CPU and GPU. When the implicit operator is
+diagonal in Fourier space, the diagonal solver applies `(I + γ·dt·L̂)⁻¹` at
+each wavenumber. On a GPU, the division runs on the device. Equations such
+as `∂t(u) - nu*lap(u) = 0` and `dt(u) - lap(u)/2 = 0` supply the operator
+directly.
 
-The implicit solve is **diagonal in spectral space** — the linear operator is applied per
-Fourier mode (`(I + γ·dt·L̂)⁻¹` per wavenumber) rather than through a global matrix solve.
-Much cheaper for pure-Fourier / diagonalizable linear terms, and because the solve is an
-element-wise division there is no sparse factorization to move off-device on GPU. It
-requires the implicit operator to be diagonal in the chosen basis.
-
-These schemes read the implicit operator from your equation's `L` and diagonalize it
-automatically, so `∂t(u) - nu*lap(u) = 0` is treated implicitly with no extra setup. You can
-still attach an explicit `SpectralLinearOperator` with `set_spectral_linear_operator!` on
-serial CPU or a single GPU to override that — an attached operator takes precedence
-and is applied to every spatial field. Only these six schemes read an attached operator,
-and only on a problem whose axes are all Fourier: every other scheme (CNAB1/2, SBDF1/3/4,
-MCNAB2, CNLF2, the ETD family), a problem with a Chebyshev/Jacobi axis, and MPI reject
-it with `ArgumentError` when it is attached (or at the first `step!`) instead of silently
-integrating without it; write the linear term on the equation's LHS instead. Scalar
-division such as `dt(u) - lap(u)/2 = 0` is supported by the diagonal parser on all three
-paths.
+On serial CPU or a single GPU with all-Fourier axes, these six schemes also
+accept `set_spectral_linear_operator!`. The attached operator overrides the
+equation's linear term for every spatial field. Other schemes, mixed bases,
+and MPI raise `ArgumentError` on attachment or at the first `step!`. For those
+configurations, put the linear term on the left and choose a
+[supported scheme](../pages/timesteppers.md#Where-each-scheme-runs).
 
 Serial attachment example:
 
@@ -280,10 +255,6 @@ maximum(abs, get_grid_data(u))   # 0.13533 ≈ exp(-ν k² t) = exp(-2) = 0.1353
     implicit part through a global matrix. A fully explicit RK step is used only when the
     equation genuinely has no implicit term, and that is announced once at `@info`.
 
-    Earlier versions silently fell back to a fully explicit step whenever no
-    `SpectralLinearOperator` was attached, so `∂t(u) - nu*lap(u) = 0` ran undiffused with no
-    diagnostic. That no longer happens.
-
 ## Usage with Solver
 
 ```julia
@@ -324,10 +295,8 @@ end
 
 ### TimestepperState
 
-`Tarang.TimestepperState` holds everything a scheme needs between steps: the state history,
-the timestep history (for variable-`dt` multistep schemes), pre-allocated workspace fields,
-and any forcing. It is **not exported** and is managed automatically by the solver — you
-reach it as `solver.timestepper_state` and normally never touch it.
+`Tarang.TimestepperState` stores step history and the reusable workspaces
+needed by the selected scheme.
 
 ```julia
 fieldnames(Tarang.TimestepperState)
@@ -372,11 +341,9 @@ solver.dt   # updated by the controller
 
 ### Implicit (diffusive) restriction
 
-Because the linear operator is advanced implicitly, the *diffusive* stability restriction
-(`Δt ≲ Δx²/ν`) is removed. Implicit linear treatment removes the explicit diffusive limit,
-but it does **not** remove the advective CFL limit above: only advective CFL constrains
-`dt`. That is the whole point of the IMEX splitting, and it is why all of Tarang's schemes
-are IMEX.
+Treating diffusion implicitly removes its explicit timestep bound
+(`Δt ≲ Δx²/ν`). Advection and any diffusion on the explicit side, such as a
+spatially varying eddy viscosity, still limit the step.
 
 ## Method Selection Guide
 

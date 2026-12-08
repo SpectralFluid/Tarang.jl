@@ -170,9 +170,6 @@ field architecture, without host staging.
 Only Fourier axes may be shortened to real-FFT half spectra when the forcing is
 added to a field. The Chebyshev coefficient count must match exactly.
 
-For Fourier--Fourier domains, continue to use `StochasticForcing`; for
-Fourier--Chebyshev domains, use `SeparableStochasticForcing`.
-
 ### DeterministicForcing
 
 ```@docs
@@ -199,17 +196,13 @@ mutable struct DeterministicForcing{T<:AbstractFloat, N, A<:AbstractArray{T, N}}
 
 `forcing.is_gpu` is available as a property alias.
 
-**Registering on a problem.** `add_stochastic_forcing!(problem, :u, forcing)` accepts a
-`DeterministicForcing` too. The stepper then evaluates `forcing_function` on the target
-field's **local** grid at each right-hand-side evaluation time, including Runge-Kutta
-stage times (so `field_size` must be the local grid shape under MPI), transforms the
-result with the target field's own transform, and adds it
-to the right-hand side in coefficient space; `dt(u) = 0` with `F(x, y) = cos x cos y`
-integrates exactly to `u = t·cos x cos y` on every scheme. Deterministic forcing is not
-white noise, so the multistep schemes accept it. Time-dependent deterministic forcing
-uses the scheme's stage or history time; only stochastic realizations stay fixed
-across a timestep. As for stochastic forcing, construct it with the target field's
-`architecture` — registration refuses a mismatch.
+Register deterministic forcing with `add_stochastic_forcing!(problem, :u, forcing)`.
+Match the target field's architecture and local grid shape, including under MPI.
+The stepper evaluates `forcing_function` at each Runge–Kutta stage or multistep
+history time, transforms it with the field's transform, and adds the result
+to the coefficient-space RHS. A stochastic realization stays fixed during a
+step. For a field initially at zero, a constant-in-time forcing
+`F(x, y) = cos(x)*cos(y)` gives `u = t·cos(x)·cos(y)`.
 
 **Constructor:**
 
@@ -223,8 +216,7 @@ DeterministicForcing(
 ) where {T<:AbstractFloat, N}
 ```
 
-`parameters` may be any `Dict` keyed by `Symbol` (e.g. `Dict(:A => 1.0, :k => 4.0)`); it is
-copied into a `Dict{Symbol, Any}`.
+The constructor copies symbol-keyed parameters into a `Dict{Symbol, Any}`.
 
 The forcing function is called as `forcing_function(grid..., t, parameters)` and **must return an
 array whose size is exactly `field_size`** — a scalar-valued function raises
@@ -254,7 +246,7 @@ F = generate_forcing!(forcing, (x, y), 0.0)         # 16×16 Matrix{Float64}
 generate_forcing!
 ```
 
-Generate forcing realization. Returns cached value for substeps > 1.
+Generate a forcing draw or reuse it for a later substep.
 
 **Signatures:**
 
@@ -523,8 +515,6 @@ get_forcing_real(forcing::StochasticForcing)   -> real part of F̂(k)
 
 ## Spectrum Building Utilities
 
-These are exported so that you can inspect or build custom forcing spectra.
-
 ### build_wavenumbers
 
 ```@docs
@@ -575,7 +565,7 @@ the constructor obtains those wavenumbers from `domain_size` before calling it.
 
 ## Worked Example
 
-A complete stochastically forced integration in Fourier space, with the work diagnostics.
+This example estimates the injection rate from a forced Fourier field.
 
 ```julia
 using Tarang, Random
@@ -620,9 +610,8 @@ W / (1000 * forcing.dt) = 0.11453581797243557
 forcing_enstrophy_injection_rate(forcing) = 3.937500006838822
 ```
 
-The realized rate scatters around the target ε: a single 1000-step realization is a random
-variable, not the ensemble mean, so expect it to land within a few tens of percent of ε and to
-tighten as the run gets longer.
+The measured rate fluctuates around the ensemble target `ε`. Increase the
+sampling time or average independent runs to reduce uncertainty.
 
 Inside a multi-stage timestepper, pass the substep index so the realization is held fixed across
 the stages, and call `set_dt!` whenever the timestep changes:

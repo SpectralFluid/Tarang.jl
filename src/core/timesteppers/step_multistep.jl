@@ -25,7 +25,7 @@ function _global_multistep_zero_rhs!(state::TimestepperState, n::Int)
     return rhs
 end
 
-function _global_multistep_solve!(state::TimestepperState,
+function _global_multistep_solve!(state::TimestepperState, samples,
                                   M_matrix::AbstractMatrix, L_matrix::AbstractMatrix,
                                   a0, b0, rhs::Vector{ComplexF64})
     cache_key = (a0, b0, M_matrix, L_matrix)
@@ -37,6 +37,7 @@ function _global_multistep_solve!(state::TimestepperState,
 
     solution = _timestep_vector_buffer!(state, :multistep_X_new_vec, length(rhs))
     _timestep_ldiv!(solution, state.timestepper_data[:lhs_cache], rhs)
+    _complete_global_samples!(solution, state.timestepper_data[:lhs_cache], state, samples, b0)
     return solution
 end
 
@@ -120,15 +121,13 @@ function _global_multistep_core!(state::TimestepperState, solver::InitialValueSo
                                  iter_key::Symbol, name::String,
                                  use_lx::Bool=true, lx_depth::Int=mx_depth,
                                  warn_short_f::Bool=false)
-    # Step 1: current state as a vector
+    # The RHS refreshes diagnostic fields needed by the explicit L*X term.
+    F_current_vec = _timestep_global_rhs_vector!(state, :multistep_F_current_vec,
+                                                 solver, current_state, solver.sim_time)
     X_current = _timestep_fields_vector!(state, :multistep_X_current_vec, current_state)
 
     # Step 2: M.X[0] and (when the scheme uses it) L.X[0]
     MX_current = _timestep_matvec!(state, :multistep_MX_current_vec, M_matrix, X_current)
-
-    # Step 3: F(X[0]) at the current time
-    F_current_vec = _timestep_global_rhs_vector!(state, :multistep_F_current_vec,
-                                                   solver, current_state, solver.sim_time)
 
     MX_history = state.timestepper_data[:MX_history]::Vector{Vector{ComplexF64}}
     F_history  = state.timestepper_data[:F_history]::Vector{Vector{ComplexF64}}
@@ -149,10 +148,10 @@ function _global_multistep_core!(state::TimestepperState, solver::InitialValueSo
         linear_value
     end
     zero_rows = _global_zero_mass_rows!(state, M_matrix)
-    _apply_global_algebraic_rhs!(rhs, state, solver.problem, zero_rows, b[1])
+    samples = _apply_global_algebraic_rhs!(rhs, state, solver.problem, zero_rows, b[1])
 
     # Step 5: solve (a[0] M + b[0] L) X = RHS
-    X_new = _global_multistep_solve!(state, M_matrix, L_matrix, a[1], b[1], rhs)
+    X_new = _global_multistep_solve!(state, samples, M_matrix, L_matrix, a[1], b[1], rhs)
 
     # Step 6: commit the new state and its accepted histories
     _push_vector_state!(state.history, X_new, current_state, state_cap)

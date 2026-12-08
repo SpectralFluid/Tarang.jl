@@ -1,6 +1,25 @@
 using Test
 using Tarang
 
+@testset "Field squares honor Fourier dealiasing" begin
+    for dealias in (1.0, 1.5)
+        domain = PeriodicDomain(12; dealias)
+        u = ScalarField(domain, "u")
+        set!(u, x -> cos(5x))
+        initial = copy(u["g"])
+        # The square has only modes 0 and 10. On the base grid mode 10 folds to 2.
+        expected = dealias == 1 ? initial.^2 : fill(0.5, 12)
+        @test evaluate(Power(u, 2))["g"] ≈ expected atol=1e-12
+
+        problem = InitialValueProblem([u])
+        add_equation!(problem, "dt(u) = u^2")
+        solver = InitialValueSolver(problem, RK111(); dt=0.01)
+        @test solver.rhs_plan.is_compiled
+        step!(solver)
+        @test u["g"] ≈ initial .+ solver.dt .* expected atol=1e-12
+    end
+end
+
 @testset "Lazy RHS preserves complex singleton parameters" begin
     coords = CartesianCoordinates("x")
     dist = Distributor(coords; dtype=ComplexF64, device=CPU())
@@ -107,4 +126,74 @@ end
         ensure_layout!(rhs, :g)
         @test get_grid_data(rhs) ≈ .-sin.(x) atol=1e-9 rtol=1e-10
     end
+end
+
+@testset "Copied fields and indexed parameters in explicit equations" begin
+    u = ScalarField(PeriodicDomain(8), "u")
+    set!(u, 2)
+    source = copy(u)
+    set!(u, 0)
+    p = InitialValueProblem([u])
+    add_parameters!(p; source)
+    add_equation!(p, "dt(u) = source")
+    s = InitialValueSolver(p, RK111(); dt=0.1)
+    @test s.rhs_plan.is_compiled
+    step!(s)
+    @test u["g"] ≈ fill(0.2, 8)
+    @test source["g"] == fill(2.0, 8)
+
+    for forcing in (source, [3.0, 2.0])
+        set!(u, 0)
+        p = InitialValueProblem([u])
+        add_parameters!(p; f=forcing)
+        add_equation!(p, "dt(u) = f[2]")
+        s = InitialValueSolver(p, RK111(); dt=0.1)
+        step!(s)
+        @test u["g"] ≈ fill(0.2, 8)
+    end
+end
+
+@testset "RHS fields and timestep matrices use the working grid" begin
+    for layout in (:g, :c)
+        u = ScalarField(PeriodicDomain(8), "u")
+        set!(u, 2)
+        ensure_layout!(u, layout)
+        set_scales!(u, 1.5)
+        p = InitialValueProblem([u])
+        add_equation!(p, "dt(u) = u^2")
+        solver = InitialValueSolver(p, RK111(); dt=0.1)
+        rhs = only(Tarang.evaluate_rhs(solver, solver.state, 0.0))
+        @test rhs["g"] ≈ fill(4.0, 12)
+        step!(solver)
+        @test u["g"] ≈ fill(2.4, 12)
+        step!(solver)
+        @test u["g"] ≈ fill(2.976, 12)
+        @test u.scales == (1.5,)
+    end
+
+    for ts in (RK111(), SBDF1())
+        domain = ChannelDomain(8, 8; Lx=2π, Lz=2)
+        u = ScalarField(domain, "u")
+        set_scales!(u, (1.5, 1.25))
+        set!(u, (x, z) -> sin(5x))
+        initial = copy(u["g"])
+        p = InitialValueProblem([u])
+        equation = ts isa RK111 ? "dt(u) = u" : "dt(u) - d(d(u,x),x) = 0"
+        add_equation!(p, equation)
+        solver = InitialValueSolver(p, ts; dt=0.01)
+        step!(solver)
+        factor = ts isa RK111 ? 1.01 : inv(1 + 0.01 * 5^2)
+        @test u["g"] ≈ factor .* initial atol=1e-12
+    end
+
+    # Mode five exists only on the refined grid of this base-eight field.
+    u = ScalarField(PeriodicDomain(8), "u")
+    set_scales!(u, 1.5)
+    set!(u, x -> sin(5x))
+    p = InitialValueProblem([u])
+    add_equation!(p, "dt(u) = d(u,x)")
+    solver = InitialValueSolver(p, RK111(); dt=0.01)
+    x = (0:11) .* (2π/12)
+    step!(solver)
+    @test u["g"] ≈ sin.(5x) .+ 0.05 .* cos.(5x) atol=1e-12
 end

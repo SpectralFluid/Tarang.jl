@@ -1,10 +1,11 @@
 # Coordinates
 
-Coordinates define the spatial dimensions and geometry of your simulation domain.
+Name the spatial axes before constructing bases and a distributor.
 
 ## Cartesian Coordinates
 
-For rectangular domains with uniform grid spacing in grid space.
+`CartesianCoordinates` defines the axes of a rectangular domain. The basis
+on each axis determines its grid spacing.
 
 ```julia
 using Tarang
@@ -40,9 +41,7 @@ for coord in get_coords(coords)
 end
 ```
 
-A `CartesianCoordinates` is not itself iterable — `for coord in coords` and
-`length(coords)` throw a `MethodError`. Use `get_coords(coords)` to get the
-`Vector{Coordinate}`, and `coords.dim` for the dimension count.
+Iterate over `get_coords(coords)` and use `coords.dim` for the dimension count.
 
 ### Coordinate Properties
 
@@ -74,8 +73,7 @@ dist = Distributor(coords; dtype=Float64, device=CPU())
 
 ### MPI Process Mesh
 
-The product of the mesh dimensions must equal the number of MPI processes; anything else
-is an `ArgumentError` ("Mesh size 4 does not match number of processes 1").
+The product of the mesh dimensions must equal the number of MPI ranks.
 
 CPU PencilFFTs needs at least one whole axis on each rank. A 2D domain
 uses a 1D slab mesh. A 3D domain accepts a 1D slab or a 2D pencil mesh.
@@ -94,13 +92,10 @@ dist = Distributor(coords_3d; mesh=(2, 4))
 dist = Distributor(coords_2d; mesh=(1,))
 ```
 
-(Each of those lines is only valid when the job is launched with that many ranks.)
-
 On four ranks, building a 2D spectral domain with `mesh=(2, 2)` raises
 an `ArgumentError` because the mesh leaves no local axis for the FFT.
 
-The defaults are the safe choice. Omitting `mesh` gives `(2,)`, `(4,)`, `(8,)` at 2, 4 and
-8 ranks for a 2D domain, and `(1, 2)`, `(2, 2)`, `(2, 4)` for a 3D domain.
+Omitting `mesh` selects a valid layout for the communicator.
 
 ### Distributor Properties
 
@@ -119,8 +114,8 @@ dist.dtype      # Float64
 
 ### Local vs Global Indices
 
-Tarang decomposes the **trailing** axes and keeps the leading axis whole on every rank.
-On a 2D domain the first axis is therefore always local, and only the second is split:
+The default CPU grid layout distributes trailing axes. A 2D slab keeps the
+first axis local and splits the second.
 
 ```julia
 # 2D domain, 32×32 grid, 4 processes (mesh (4,))
@@ -199,9 +194,7 @@ run!(solver; stop_iteration=5, progress=false)
 
 ### Grid Access
 
-Grids come from the basis plus the distributor, never from the basis alone — that is what
-makes the same code correct in serial and under MPI, since each rank gets only its own
-slice.
+Pass the bases and distributor to `local_grids` to get this rank's coordinates.
 
 ```julia
 # All local grid vectors at once, in axis order
@@ -234,9 +227,8 @@ Each rank writes its own slab. The equivalent function form is
 
 ### Choosing Mesh Dimensions
 
-Omit `mesh` unless you have a specific reason to set it. When you do set it, the mesh rank
-is fixed by the domain — one less than the domain dimension — and only the split is yours
-to choose:
+A 2D FFT requires a slab mesh. A 3D domain accepts a slab or a pencil. The
+default mesh uses the available ranks.
 
 | Domain | Processes | Valid mesh | Notes |
 |--------|-----------|------------|-------|
@@ -246,9 +238,8 @@ to choose:
 
 ### Memory Considerations
 
-- Each process holds `global_size / num_processes` data
-- Communication overhead scales with surface area between processes
-- Balance process count with per-process work
+A rank holds its local grid block and transform workspace. Match the mesh to
+the distributed axis lengths to balance work.
 
 ## See Also
 

@@ -29,7 +29,7 @@ function _coeff_axis_global_size(field::ScalarField, axis::Int)
     if bundle.pencil_fft_output !== nothing
         return PencilArrays.size_global(bundle.pencil_fft_output)[axis]
     end
-    return get_coefficient_shape_for_context(domain, field.dist, field.dtype)[axis]
+    return _coeff_shape(field)[axis]
 end
 
 """

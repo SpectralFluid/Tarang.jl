@@ -316,43 +316,20 @@ Find the state field index corresponding to an operand (variable or field).
 Returns nothing if not found.
 """
 function _find_state_index_for_operand(operand, state::Vector{<:ScalarField}, variables::Vector)
-    # Direct ScalarField match
-    if isa(operand, ScalarField)
-        for (i, s) in enumerate(state)
-            if s === operand || s.name == operand.name
-                return i
+    operand isa AbstractString && return findfirst(s -> s.name == operand, state)
+    first_slot = 1
+    for var in variables
+        var === operand && return first_slot
+        if var isa ScalarField
+            first_slot += 1
+        elseif var isa Union{VectorField, TensorField}
+            for component in var.components
+                component === operand && return first_slot
+                first_slot += 1
             end
         end
     end
-
-    # VectorField component - need to find which component and map to state
-    if isa(operand, VectorField)
-        # VectorField components are expanded in state, return first component index
-        state_idx = 1
-        for var in variables
-            if var === operand || (isa(var, VectorField) && var.name == operand.name)
-                return state_idx
-            end
-            if isa(var, ScalarField)
-                state_idx += 1
-            elseif isa(var, VectorField)
-                state_idx += length(var.components)
-            elseif isa(var, TensorField)
-                state_idx += length(vec(var.components))
-            end
-        end
-    end
-
-    # String name lookup
-    if isa(operand, AbstractString)
-        for (i, s) in enumerate(state)
-            if s.name == operand
-                return i
-            end
-        end
-    end
-
-    return nothing
+    return findfirst(s -> s === operand, state)
 end
 
 """
@@ -396,6 +373,10 @@ function create_rhs_zero_field(template_field::ScalarField)
     # Skip 0D fields (tau variables) which have no spatial data
     if isempty(template_field.bases)
         return ScalarField(template_field.dist, "rhs_$(template_field.name)", template_field.bases, template_field.dtype)
+    end
+
+    if _has_nonunit_arithmetic_scale(template_field)
+        return create_zero_field(template_field)
     end
 
     # Check out (or allocate) a field from the pool
@@ -853,8 +834,10 @@ _matched_forcing_view(::Nothing, target) = nothing
 # are left to the stage solve: "not mine to refresh" is an explicit outcome of
 # the plan, not an exception swallowed along the way.
 
+const _ConstraintCoefficient = Union{Float64, ComplexF64}
+
 """One contribution `weight ⊙ x̂` to a constraint's right-hand side, where
-`x = state[index]`. `weight` is a real scalar or a complex multiplier array on
+`x = state[index]`. `weight` is a scalar or a complex multiplier array on
 the target's local coefficient grid."""
 struct _ConstraintInput
     index::Int
@@ -871,7 +854,7 @@ struct _ConstraintSolve
     pin::Any                              # `nothing`, or the gauge-pinned k = 0 coefficients
     inputs::Vector{_ConstraintInput}
     constant::Any                         # `nothing`, or the coefficients of the constant terms
-    generic::Vector{Tuple{Float64, Any}}  # (coefficient, term) evaluated at every refresh
+    generic::Vector{Tuple{_ConstraintCoefficient, Any}}  # (coefficient, term) evaluated at every refresh
     vector_expr::Any                      # vector target: its value, or `nothing` for zero
 end
 
@@ -893,7 +876,7 @@ end
 """A linear term `coefficient * term` of a constraint, with the problem variables
 `term` references."""
 struct _ConstraintTerm
-    coefficient::Float64
+    coefficient::_ConstraintCoefficient
     term::Any
     variables::Vector{Operand}
 end
@@ -976,7 +959,7 @@ _is_tau_variable(x) = x isa ScalarField && isempty(x.bases)
 """Flatten `expr` into `(coefficient, term)` pairs. Sums, differences, negation
 and products/quotients with a literal scalar are distributed; every other node
 is a term."""
-function _flatten_constraint_terms!(terms::Vector{Tuple{Float64, Any}}, expr, coefficient::Float64)
+function _flatten_constraint_terms!(terms::Vector{Tuple{_ConstraintCoefficient, Any}}, expr, coefficient::Number)
     (expr === nothing || expr isa ZeroOperator) && return terms
     if expr isa AddOperator
         _flatten_constraint_terms!(terms, expr.left, coefficient)
@@ -1003,7 +986,7 @@ end
 
 """Terms of `L - F = 0` for one parsed equation."""
 function _constraint_equation_terms(eq::EquationIR, variables::Vector{<:Operand})
-    flat = Tuple{Float64, Any}[]
+    flat = Tuple{_ConstraintCoefficient, Any}[]
     _flatten_constraint_terms!(flat, eq.linear, 1.0)
     rhs = eq.forcing_expr === nothing ? eq.forcing : eq.forcing_expr
     _flatten_constraint_terms!(flat, rhs, -1.0)
@@ -1063,20 +1046,20 @@ end
 """Scratch field shaped and NAMED like `variable`, so the diagonal symbolization
 matches operands by name without touching (and transforming) the live field."""
 _constraint_template(variable::ScalarField) =
-    ScalarField(variable.dist, variable.name, variable.bases, variable.dtype)
+    _allocate_field_arithmetic_result(variable, variable.dtype, variable.name)
 
-_add_constraint_weights(a::Real, b::Real) = a + b
+_add_constraint_weights(a::Number, b::Number) = a + b
 _add_constraint_weights(a, b) = a .+ b
 
 """Build the exact per-mode solve of equation `e` for the scalar target `v`, or
 return the reason it cannot be built."""
 function _scalar_constraint_solve(e::Int, label::String, terms::Vector{_ConstraintTerm},
                                   v::ScalarField, first_index::IdDict{Any, Int},
-                                  gauges::IdDict{Any, Tuple{Int, Float64}},
+                                  gauges::IdDict{Any, Tuple{Int, _ConstraintCoefficient}},
                                   consumed::Set{Int})
-    target_terms = Tuple{Float64, Any}[]
-    inputs = Tuple{Float64, Any, ScalarField}[]
-    generic = Tuple{Float64, Any}[]
+    target_terms = Tuple{_ConstraintCoefficient, Any}[]
+    inputs = Tuple{_ConstraintCoefficient, Any, ScalarField}[]
+    generic = Tuple{_ConstraintCoefficient, Any}[]
     constant = 0.0
     has_tau = false
     for t in terms
@@ -1172,7 +1155,7 @@ function _scalar_constraint_solve(e::Int, label::String, terms::Vector{_Constrai
         inverse .= ifelse.(k0, zero(C), C(-1 / m))
         inverse
     else
-        T(-1 / m)
+        v.dtype(-1 / m)
     end
 
     pin = nothing
@@ -1180,11 +1163,11 @@ function _scalar_constraint_solve(e::Int, label::String, terms::Vector{_Constrai
         volume = prod(b.meta.bounds[2] - b.meta.bounds[1] for b in v.bases)
         unit = _unit_constant_coefficients(v)
         pin = similar_zeros(k2, C, size(k2)...)
-        pin .= ifelse.(k0, T(pin_value / volume) .* unit, zero(C))
+        pin .= ifelse.(k0, v.dtype(pin_value / volume) .* unit, zero(C))
     end
 
     constant_coefficients = iszero(constant) ? nothing :
-                            T(constant) .* _unit_constant_coefficients(v)
+                            v.dtype(constant) .* _unit_constant_coefficients(v)
 
     # Inputs: a field with the target's layout enters with a scalar weight, or a
     # multiplier when its operator is diagonal; anything else is evaluated.
@@ -1194,7 +1177,7 @@ function _scalar_constraint_solve(e::Int, label::String, terms::Vector{_Constrai
         weight = nothing
         if x.dist === v.dist && x.bases == v.bases
             if term isa ScalarField
-                weight = T(c)
+                weight = v.dtype(c)
             elseif fourier
                 input_template = _constraint_template(x)
                 coeff_data!(input_template)
@@ -1219,7 +1202,7 @@ function _scalar_constraint_solve(e::Int, label::String, terms::Vector{_Constrai
 end
 
 """`coefficient * term`, without a multiplication node for ±1."""
-_scaled_constraint_term(coefficient::Float64, term) =
+_scaled_constraint_term(coefficient::Number, term) =
     coefficient == 1 ? term :
     coefficient == -1 ? NegateOperator(term) :
     MultiplyOperator(ConstantOperator(coefficient), term)
@@ -1230,7 +1213,7 @@ it contains, e.g. `skew(grad(ψ))`). Returns the reason when that form does not 
 function _vector_constraint_solve(e::Int, label::String, terms::Vector{_ConstraintTerm},
                                   v::VectorField, first_index::IdDict{Any, Int})
     a = 0.0
-    rest = Tuple{Float64, Any}[]
+    rest = Tuple{_ConstraintCoefficient, Any}[]
     for t in terms
         vars = t.variables
         if any(x -> x === v, vars)
@@ -1253,7 +1236,7 @@ function _vector_constraint_solve(e::Int, label::String, terms::Vector{_Constrai
     expr = isempty(rest) ? nothing :
            combine_operators(Any[_scaled_constraint_term(-c / a, term) for (c, term) in rest])
     return _ConstraintSolve(e, label, first_index[v], v, nothing, nothing, _ConstraintInput[],
-                            nothing, Tuple{Float64, Any}[], expr)
+                            nothing, Tuple{_ConstraintCoefficient, Any}[], expr)
 end
 
 """Classify every algebraic equation of `problem`: the exact solves, in dependency
@@ -1288,7 +1271,7 @@ function _build_constraint_refresh_plan(problem::Problem, state::Vector{<:Scalar
     terms = Dict{Int, Vector{_ConstraintTerm}}(
         e => _constraint_equation_terms(equations[e], variables) for e in algebraic)
 
-    gauges = IdDict{Any, Tuple{Int, Float64}}()
+    gauges = IdDict{Any, Tuple{Int, _ConstraintCoefficient}}()
     gauge_rows = Int[]
     unusable_gauges = Dict{Int, String}()
     for e in algebraic
@@ -1445,7 +1428,7 @@ function _apply_scalar_constraint!(solve::_ConstraintSolve, problem::Problem,
                 "constraint refresh of `$(solve.label)`: the term " *
                 "`$(expression_to_string(term))` evaluated to $(typeof(value)), not a " *
                 "scalar field"))
-            _constraint_accumulate!(dest, real(eltype(dest))(c), _local_coeff(coeff_data!(value)), first)
+            _constraint_accumulate!(dest, target.dtype(c), _local_coeff(coeff_data!(value)), first)
             first = false
         end
         if solve.constant !== nothing

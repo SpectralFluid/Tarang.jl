@@ -273,6 +273,21 @@ end
     # =======================================================================
     # Jacobi linearization helpers (used internally by _jacobi_product_matrix)
     # =======================================================================
+    @testset "Mixed Jacobi NCC, argument and output families" begin
+        z = CartesianCoordinates("z")["z"]
+        ncc = Jacobi(z; size=4, a=0., b=0.)
+        arg = Jacobi(z; size=5, a=0.25, b=0.75)
+        out = Jacobi(z; size=7, a=1., b=1., bounds=(-0.5, 0.75))
+        x = collect(range(-0.5, 0.75; length=21))
+        f = [2., -1., 0.5, 0.]
+        u = [0., 1., 0.25, -0.2, 0.]
+        A = ncc_matrix(ncc, arg, out, f)
+        @test size(A) == (7, 5)
+        @test evaluate_basis(out, x, 0:6) * (A * u) ≈
+              (evaluate_basis(ncc, x, 0:3) * f) .* (evaluate_basis(arg, x, 0:4) * u)
+        @test evaluate_basis(out, x, 0:6) * vec(product_matrix(ncc, nothing, out, 1)) ≈ x
+    end
+
     @testset "_jacobi_linearization_coefficients" begin
         # Multiplication by P_0 (m=0) is the identity in coefficient space:
         # P_0·P_n = P_n.
@@ -328,6 +343,17 @@ end
         nt, wt = Tarang._gauss_jacobi_quadrature(8, -0.5, -0.5)
         @test sum(wt) ≈ π
         @test sum(wt .* nt.^2) ≈ π/2
+
+        for (a, b) in ((0.5, -0.5), (-0.75, -0.25), (-0.75, -0.75))
+            jac = Jacobi(CartesianCoordinates("z")["z"]; a, b, size=6)
+            x, weights = Tarang.gauss_jacobi_quadrature(6, a, b)
+            μ = (b - a) / (a + b + 2)
+            variance = 4 * (1 + a) * (1 + b) / ((a + b + 2)^2 * (a + b + 3))
+            @test sum(weights .* x) / sum(weights) ≈ μ atol=1e-13
+            @test sum(weights .* (x .- μ).^2) / sum(weights) ≈ variance
+            B = evaluate_basis(jac, [-0.8, 0.0, 0.8], 0:5)
+            @test B * product_matrix(jac, jac, jac, 1)[:, 2] ≈ B[:, 2].^2 atol=1e-12
+        end
     end
 
     # =======================================================================

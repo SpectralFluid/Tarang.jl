@@ -39,6 +39,23 @@ function _bin_containing(ps, k)
 end
 
 @testset "Spectra (power_spectrum)" begin
+    @testset "1D bins average power over distinct absolute wavenumbers" begin
+        coords = CartesianCoordinates("x")
+        dist = Distributor(coords)
+        for n in (15, 16), (basis, dtype) in ((RealFourier, Float64), (ComplexFourier, ComplexF64))
+            xb = basis(coords["x"]; size=n, bounds=(0.0, 2π))
+            u = ScalarField(dist, "u", (xb,), dtype)
+            kmax = n ÷ 2
+            set!(u, x -> 1 + cos(x) + cos(3x) + cos(kmax*x))
+            spectrum = power_spectrum(u)
+            highest_power = iseven(n) ? n^2 : n^2 / 2
+            @test spectrum.power[[1, 2, 4, end]] ≈ [n^2, n^2 / 2, n^2 / 2, highest_power]
+            wide = power_spectrum(u; binning=CustomBinning([0.0, kmax + 0.5]))
+            @test only(wide.bin_counts) == n
+            @test only(wide.power) ≈ (2n^2 + highest_power) / (kmax + 1)
+        end
+    end
+
     @testset "returns a well-formed binned spectrum" begin
         ps = Tarang.power_spectrum(_mode_field((x, y) -> cos(3x)))
         @test ps.k isa AbstractVector
@@ -276,4 +293,16 @@ end
         @test real_fft.bin_counts == full_fft.bin_counts
         @test real_fft.power ≈ full_fft.power
     end
+end
+
+@testset "Float32 Fourier coefficients are squared at the power accumulator's precision" begin
+    domain = PeriodicDomain(8; dtype=Float32)
+    u = ScalarField(domain, "u")
+    set!(u, 1f19)
+    dc_power = abs2(8 * Float64(1f19))
+    @test first(power_spectrum(u).power) ≈ dc_power
+    @test first(Tarang.calculate_spectral_power(u)) ≈ dc_power
+    v = VectorField(domain, "v")
+    set!(v[1], 1f19)
+    @test first(Tarang.calculate_spectral_kinetic_energy(v; apply_half=false)) ≈ dc_power
 end

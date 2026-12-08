@@ -1,13 +1,11 @@
 # Analysis
 
-Analysis tools for computing diagnostics, statistics, and derived quantities.
+Monitor a simulation with adaptive timesteps, global reductions, and spectral diagnostics.
 
 ## CFL Condition
 
-Compute stable timesteps based on flow velocity.
-
-The controller wraps the **solver**, not the problem — it needs the solver's
-communicator for the global reduction that makes the step agree across ranks.
+Construct `CFL` from the solver so the MPI reduction uses its communicator
+and every rank advances by the same step.
 
 ```julia
 using Tarang
@@ -50,14 +48,11 @@ dt = compute_timestep(cfl)   # 0.0491 = safety * Δx / max|u| here
 # run!(solver; cfl=cfl, stop_iteration=1000)
 ```
 
-Every keyword is also a mutable field, so `cfl.max_dt = 0.05` between steps
-works. There is **no** `min_dt`: `dt` has no floor, and the `safety`,
-`min_change` and `threshold` knobs are what keep it from collapsing.
+Adjust live settings through fields such as `cfl.max_dt`. The controller has
+no absolute minimum timestep.
 
-`threshold` is sticky-`dt` hysteresis. Changing `dt` invalidates the cached LHS
-factorization in the implicit solve, so a proposed step within `threshold`
-(relative) of the current one is discarded and the current `dt` reused. Default
-`0.1`; set `0.0` to commit every change.
+`threshold` keeps the current `dt` when a proposed relative change is small,
+allowing the implicit solver to reuse its factorization.
 
 !!! warning "Advection only by default"
     With just `add_velocity!`, the returned `dt` accounts for **advection only**.
@@ -74,8 +69,6 @@ factorization in the implicit solve, so a proposed step within `threshold`
     [Diffusive Limit](solvers.md#Diffusive-Limit-for-Explicit-Diffusion).
 
 ## Global Reductions
-
-Compute global statistics across MPI processes.
 
 ```julia
 using MPI

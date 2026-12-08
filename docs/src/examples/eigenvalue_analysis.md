@@ -1,6 +1,7 @@
 # Eigenvalue Analysis Examples
 
-Collection of linear stability and eigenvalue problem examples with Tarang.jl.
+Find critical parameters and eigenmodes for Rayleigh–Bénard convection and
+plane Poiseuille flow.
 
 ## Linear Stability Overview
 
@@ -12,11 +13,8 @@ A \mathbf{x} = \sigma B \mathbf{x}
 
 where σ is the eigenvalue (growth rate + frequency).
 
-In Tarang the eigenvalue **replaces the time derivative**: you write the linearised
-equation exactly as you would for an InitialValueProblem, keeping the `dt(·)` term, and the solver
-assembles `σ M x + L x = 0`. You never multiply the eigenvalue symbol into the equation
-yourself. Every boundary condition is declared with `add_bc!` and paired with a `tau`
-variable lifted into the bulk equation.
+Keep `dt(u)` in the linearized equation. Tarang replaces it with ``\sigma u``
+in the generalized eigenproblem.
 
 !!! warning "Fold constant coefficients into a single parameter"
     A coefficient built from *several* constants multiplied together inside the equation
@@ -102,7 +100,7 @@ Ra =   500   σ_max = -1.894439
 Ra =   800   σ_max = +1.525506
 ```
 
-The sign of `σ_max` brackets the onset, so a bisection gives the critical Rayleigh number:
+Bisect in Rayleigh number where the leading growth rate changes sign.
 
 ```julia
 function critical_Ra(k; Pr=1.0, Nz=32, Ra_lo=100.0, Ra_hi=5000.0, tol=1e-4)
@@ -124,9 +122,8 @@ end
 Ra_c = 657.53   (exact: 657.51)
 ```
 
-The no-slip case (`slip=:noslip`) has no closed form, and its tau system throws off large
-spurious eigenvalues that `which=:LR` picks up first — see
-[Spurious Modes](#Spurious-Modes) for the filter that makes it usable.
+For no-slip walls, filter spurious modes before using `which=:LR` to identify
+onset. [Spurious Modes](#Spurious-Modes)
 
 ## Orr-Sommerfeld (Plane Poiseuille)
 
@@ -211,8 +208,7 @@ This is Orszag's (1971) benchmark value for `Re = 10000`, `k = 1`, to all eight 
 
 ## Neutral Curves
 
-The stability boundary in parameter space is one bisection per wavenumber, reusing
-`critical_Ra` from the Rayleigh-Bénard example:
+Bisect in Rayleigh number at each wavenumber to trace the stability boundary.
 
 ```julia
 ks   = [1.5, 2.0, 2.2214, 2.5, 3.0]
@@ -273,8 +269,7 @@ z      = local_grid(ChebyshevT(coords["z"]; size=Nz, bounds=(0.0, 1.0)), dist, 1
 max | |w| - |sin(πz)| | = 3.16e-03
 ```
 
-The stress-free eigenfunction is `sin(πz)`, recovered here to three digits. `z` and
-`w_profile` are plain vectors — plot them with the package of your choice.
+The computed stress-free mode agrees with ``\sin(\pi z)`` to three digits.
 
 ## Solver Options
 
@@ -332,9 +327,7 @@ are not small. The no-slip Rayleigh-Bénard problem above returns modes near `+8
 solver's internal `|λ| < 1e10` cut, and picked first by `which=:LR`, which would report a
 comfortably stable state as violently unstable.
 
-The tell is in those numbers — a spurious eigenvalue **moves with the resolution**, a
-physical one does not. Solve at two resolutions and keep the modes that agree (this is the
-`converged_eigenvalues` used in the Orr-Sommerfeld example):
+Repeat the solve at a higher resolution and retain eigenvalues that converge.
 
 ```julia
 function critical_Ra_filtered(k; N1=24, N2=32, Ra_lo=500.0, Ra_hi=4000.0, tol=1e-4)

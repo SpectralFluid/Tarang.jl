@@ -72,6 +72,29 @@ function _f32_rayleigh_benard(arch, T; Nx, Nz=12, ts, steps=4)
 end
 
 function check_scaled_field_diagnostics(arch)
+    @testset "Scaled device IMEX, physical indexing, and nonfinite CFL" begin
+        domain = PeriodicDomain(8; device=arch, dtype=Float32)
+        try
+            u = ScalarField(domain, "u")
+            set_scales!(u, 9/8)
+            set!(u, x -> sin(4x))
+            problem = InitialValueProblem([u])
+            add_equation!(problem, "dt(u) + d(u,x) = 0")
+            solver = InitialValueSolver(problem, Tarang.DiagonalIMEX_RK222(); dt=0.001)
+            step!(solver)
+            expected = sin.(4 .* ((0:8) .* (2π/9) .- 0.001))
+            @test maximum(abs.(Array(grid_data!(u)) .- expected)) < 3f-5
+            sample = Tarang.parse_expression("u[2]", problem.namespace)
+            @test evaluate(sample, :c) ≈ expected[2] atol=3f-5
+            velocity = VectorField(domain, "velocity")
+            set!(velocity[1], Float32(NaN))
+            cfl = CFL(solver; initial_dt=0.1)
+            add_velocity!(cfl, velocity)
+            @test_throws DomainError compute_timestep(cfl)
+        finally
+            close(domain.dist)
+        end
+    end
     @testset "Scaled initialization, full spectra and complex velocity" begin
         dom = PeriodicDomain(16, 16; device=arch, dtype=Float32)
         try

@@ -19,9 +19,8 @@ use different Julia thread pools. Give each call its own input/output fields or
 arrays. This does not permit simultaneous mutation or stepping of the same field
 or solver.
 
-These paths are covered by the CPU concurrency regressions in the
-[default test suite](testing.md). MPI collectives still require matching calls
-from all ranks; adding Julia threads does not change that requirement.
+Issue MPI collectives in the same order on all participating ranks.
+[Concurrency tests](testing.md)
 
 Runge–Kutta and multistep subproblem steppers can also solve independent Fourier
 modes concurrently within each CPU rank. Each worker owns its mode's RHS, result,
@@ -111,8 +110,8 @@ coords = CartesianCoordinates("x", "y", "z")
 dist = Distributor(coords; mesh=(2, 2))        # 4 processes
 ```
 
-In practice, **omit `mesh=`**. The auto-generated mesh already follows the rule: a 2D domain
-gets `(nprocs,)`, a 3D domain gets a balanced 2D mesh (`(2,2)` at 4 processes, `(2,4)` at 8).
+Omit `mesh` for automatic selection. In 2D the default is a slab. In 3D it
+splits the trailing two grid axes.
 
 ```julia
 dist = Distributor(coords; dtype=Float64, device=CPU())   # mesh chosen for you
@@ -186,8 +185,7 @@ PencilArrays.range_local(local_data)    # rank 2 of 4 -> (1:32, 17:24)
 parent(local_data)                      # the raw local storage array
 ```
 
-Grid coordinates come from `local_grids`, which returns **this rank's** slice of each axis,
-so the same code is correct serially and in parallel:
+Initialize fields from this rank's coordinate vectors returned by `local_grids`.
 
 ```julia
 xg, yg = local_grids(dist, bx, by)
@@ -201,8 +199,6 @@ grid and copies the result to the field's device.
 
 ### Restrictions under MPI
 
-Distributed runs are more constrained than serial ones:
-
 1. **A Chebyshev axis must come first.** PencilArrays decomposes the trailing axes, and a
    Chebyshev axis cannot be split (its DCT needs the whole axis on each rank). Put the
    Chebyshev basis before the Fourier bases — and order the coordinates the same way.
@@ -214,8 +210,6 @@ Distributed runs are more constrained than serial ones:
    xb     = RealFourier(coords["x"]; size=16, bounds=(0.0, 2π))
    domain = Domain(dist, (zb, xb))       # Chebyshev FIRST
    ```
-
-   Chebyshev last raises a clear error rather than silently producing a wrong answer.
 
 2. **Use the appropriate RHS evaluator.** The default compiled MPI path
    handles explicit Fourier derivatives such as `-b*∂x(b)`. An explicit
@@ -239,7 +233,7 @@ Communication happens automatically during:
 
 ### Manual Communication
 
-Use the exported helpers — they already perform the collective correctly:
+For global diagnostics, call the field reduction on every rank.
 
 ```julia
 ensure_layout!(u, :g)
@@ -279,9 +273,8 @@ to keep a directory for each saved iteration. See [Checkpoint and restart](../ap
 
 ### NetCDF File Handler
 
-Under MPI, `add_file_handler` writes **one file per rank**, each holding that rank's local
-slab — there is no gather to rank 0. Passing the handler a solver auto-registers it, so
-`run!` processes it every step:
+Each MPI rank writes its own slab. Merge the per-rank files to reconstruct a
+global field.
 
 ```julia
 h = add_file_handler("snapshots", solver; iter=5, max_writes=10)
@@ -299,9 +292,6 @@ f = "snapshots/snapshots_s1/snapshots_s1_p0.nc"
 Tarang.group_variable_names(f, "vars")   # ["u"]
 Tarang.group_ncread(f, "vars", "u")      # (nwrites, 32, 16) at np=2
 ```
-
-**Pros**: scalable, no rank-0 memory limit
-**Cons**: post-processing needed to stitch the ranks together
 
 ### Virtual Mode
 
@@ -326,14 +316,9 @@ if rank == 0
 end
 ```
 
-**Pros**: scalable parallel I/O, reconstruction metadata included
-**Cons**: an extra merge step
-
 ## Performance Optimization
 
 ### Load Balance
-
-Ensure even distribution:
 
 ```julia
 # Good: Global size divisible by mesh
@@ -373,7 +358,7 @@ on every rank when finished to release its owned communicators before finalizing
 
 ### Common Issues
 
-**Deadlock**: All processes must call MPI functions together
+**Deadlock.** Every rank in the communicator must reach the same collective.
 
 ```julia
 # Bad - only rank 0 calls
@@ -388,10 +373,9 @@ if rank == 0
 end
 ```
 
-The same trap applies to the collective reductions above: `global_max(u)` and friends must be
-called on **every** rank, never inside an `if rank == 0` block.
+Call `global_max(u)` on every rank. Restrict only printing to rank zero.
 
-**Memory errors**: Each process memory limited
+**Memory per rank.** Budget for local field data and work arrays.
 
 ```julia
 # Estimate memory per process

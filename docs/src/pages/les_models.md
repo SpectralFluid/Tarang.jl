@@ -34,7 +34,7 @@ where the **subgrid-scale (SGS) stress tensor** appears:
 \tau_{ij} = \overline{u_i u_j} - \bar{u}_i \bar{u}_j
 ```
 
-This tensor represents the effect of unresolved turbulent motions on the resolved flow. Since we cannot compute $\tau_{ij}$ directly (it involves unresolved velocities), we must **model** it.
+A closure approximates the subgrid stress ``\tau_{ij}`` from the resolved flow.
 
 ---
 
@@ -87,16 +87,12 @@ The rate at which energy is transferred from resolved to unresolved scales is:
 
 where $|\bar{S}| = \sqrt{2\bar{S}_{ij}\bar{S}_{ij}}$ is the strain rate magnitude.
 
-There is **no** extra factor of 2 in the final expression: the $\sqrt{2}$ in the
-definition of $|\bar{S}|$ already carries it. This is what
-[`sgs_dissipation`](../api/les_models.md) returns — writing $2\nu_e|\bar{S}|^2$ would
-double-count the dissipation.
+`sgs_dissipation_rate` uses ``\nu_e|\bar S|^2``. The strain magnitude already
+includes the factor of two.
 
 ---
 
 ## Available Models in Tarang.jl
-
-Tarang.jl provides two eddy viscosity models:
 
 | Model | Year | Key Feature | Best For |
 |-------|------|-------------|----------|
@@ -109,7 +105,7 @@ Tarang.jl provides two eddy viscosity models:
 
 ### Physical Basis
 
-Joseph Smagorinsky (1963) proposed the first and most widely-used SGS model. It's based on dimensional analysis and mixing length theory.
+The Smagorinsky closure uses a mixing length proportional to grid spacing.
 
 **Key assumptions:**
 1. The subgrid scales are in equilibrium (production = dissipation)
@@ -186,11 +182,8 @@ The constant $C_s$ is not universal and depends on the flow:
 
 ### Motivation
 
-The AMD model (Rozema et al., 2015) addresses key limitations of Smagorinsky:
-
-1. **Automatic switch-off**: $\nu_e = 0$ in laminar/transitional regions
-2. **Anisotropic grids**: Properly handles $\Delta_x \neq \Delta_y \neq \Delta_z$
-3. **Minimum dissipation**: Adds only the dissipation needed for stability
+AMD weights gradients by the spacing in each direction and clips negative
+eddy viscosity by default.
 
 ### Mathematical Formulation
 
@@ -200,12 +193,8 @@ The AMD model computes eddy viscosity as:
 \nu_e = \max\left(0, -C \frac{\Delta_k^2 \frac{\partial \bar{u}_i}{\partial x_k} \frac{\partial \bar{u}_j}{\partial x_k} \bar{S}_{ij}}{\frac{\partial \bar{u}_m}{\partial x_n} \frac{\partial \bar{u}_m}{\partial x_n}}\right)
 ```
 
-with summation over $i$, $j$ and $k$. The filter width $\Delta_k$ is indexed by the
-**derivative direction** $k$, *not* by the velocity-component index — that is what makes
-the model anisotropy-aware, and it is the term most easily got wrong. Tying $\Delta$ to
-the component index instead (e.g. $\hat{\delta}_{ij} = \Delta_i \delta_{ij}$) leaves only
-the diagonal strain contributing, and gives a different sign as well as a different
-magnitude.
+Sum over ``i,j,k``. Each squared filter width ``\Delta_k^2`` weights derivatives
+along direction ``k``. This allows different spacings on each axis.
 
 **Simplified form:**
 
@@ -217,15 +206,8 @@ magnitude.
 - **Denominator**: Total velocity gradient magnitude squared
 - **max(0, ...)**: Ensures non-negative eddy viscosity
 
-### Physical Interpretation
-
-The numerator can be negative (giving $\nu_e > 0$) when:
-- Velocity gradients are aligned with the strain rate
-- Energy is being transferred to smaller scales
-
-The numerator is positive (giving $\nu_e = 0$) when:
-- Flow is laminar or transitional
-- No SGS dissipation is needed
+With clipping enabled, a negative gradient–strain contraction gives positive
+eddy viscosity. A nonnegative contraction contributes none.
 
 ### Usage in Tarang.jl
 
@@ -294,8 +276,6 @@ compute_eddy_diffusivity!(sgs_model,
 
 ## Choosing Between Models
 
-### Summary Comparison
-
 | Aspect | Smagorinsky | AMD |
 |--------|-------------|-----|
 | **Complexity** | Simple | Moderate |
@@ -309,8 +289,8 @@ compute_eddy_diffusivity!(sgs_model,
 
 ## Complete Example: LES of Decaying Turbulence
 
-This example builds a model, evaluates gradients, and refreshes νₑ for a
-Taylor–Green velocity field. Insert the momentum update in the indicated location.
+Refresh eddy viscosity for a Taylor–Green velocity field. Insert the momentum
+update where indicated to evolve the flow.
 
 ```julia
 using Tarang
@@ -398,8 +378,8 @@ end
 
 ## Complete Example: LES of Rayleigh-Bénard Convection
 
-For buoyancy-driven turbulence we need both momentum and scalar closures. As above, only
-the SGS update is shown — the momentum and temperature updates are yours to write.
+Rayleigh–Bénard convection needs both momentum and scalar closures. This
+example computes their subgrid updates for use in the evolution equations.
 
 ```julia
 using Tarang
@@ -475,8 +455,6 @@ end
 
 ### SGS Energy Dissipation
 
-The SGS dissipation rate tells you how much energy is being drained by the model:
-
 ```julia
 # Get strain magnitude (computed during eddy viscosity calculation)
 S_mag = sgs.strain_magnitude  # Only for Smagorinsky
@@ -513,9 +491,8 @@ println("Fraction with νₑ = 0: $(fraction_zero)")
 
 ## Tips for Successful LES
 
-Check grid and timestep convergence, monitor SGS dissipation, and use the actual
-axis spacings for filter widths. See [Troubleshooting](#Troubleshooting) for
-common symptoms; viscosity alone does not establish whether a run is resolved.
+Check grid and timestep convergence, monitor subgrid dissipation, and use
+each axis's physical spacing for its filter width. [Troubleshooting](#Troubleshooting)
 
 ### When LES May Not Be Appropriate
 

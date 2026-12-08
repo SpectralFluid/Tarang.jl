@@ -16,6 +16,58 @@
     return h
 end
 
+"""Reassemble grid-dependent operators and seed new history after a live resize."""
+function _sync_ivp_geometry!(solver::InitialValueSolver)
+    for (i, (public_field, scales)) in enumerate(solver.state_geometry)
+        (public_field.scales == scales && solver.state[i].scales == scales) && continue
+        return _rebuild_resized_ivp!(solver)
+    end
+    return nothing
+end
+
+function _rebuild_resized_ivp!(solver::InitialValueSolver)
+    problem = solver.problem
+    public_state = collect_state_fields(problem.variables)
+    for (i, (field, scales)) in enumerate(solver.state_geometry)
+        live = solver.state[i]
+        field.scales == scales && live.scales == scales && continue
+        if (!isempty(field.bases) && _get_spectral_linear_operator(solver) !== nothing) ||
+           haskey(problem.stochastic_forcings, i) ||
+           any(reg -> field in scalar_components(reg.source_field), values(problem.temporal_filters))
+            throw(ArgumentError("Field $(field.name) has a grid-dependent operator, forcing, or " *
+                                "filter. Construct the solver and its attachment at the new resolution."))
+        end
+        if field.scales == scales
+            field.scales = live.scales
+        elseif live.scales != scales && live.scales != field.scales
+            throw(ArgumentError("Conflicting grid scales for field $(field.name)"))
+        end
+    end
+
+    # Leave the old plan and its mirrors usable if assembly of the new grid fails.
+    old_compiled, old_equations = problem.compiled, problem.equation_data
+    old_state, old_plan, old_rhs = solver.state, solver.execution_plan, solver.rhs_plan
+    mirror_keys = ("L_matrix", "M_matrix", "F_vector", "subproblems")
+    old_mirrors = Dict(k => problem.parameters[k] for k in mirror_keys if haskey(problem.parameters, k))
+    try
+        problem.compiled, problem.equation_data = CompiledProblem(), EquationIR[]
+        reset_compiled_problem!(problem)
+        solver.state = public_state
+        _assemble_ivp_geometry!(solver)
+    catch err
+        problem.compiled, problem.equation_data = old_compiled, old_equations
+        solver.state, solver.execution_plan, solver.rhs_plan = old_state, old_plan, old_rhs
+        foreach(k -> pop!(problem.parameters, k, nothing), mirror_keys)
+        merge!(problem.parameters, old_mirrors)
+        rethrow(err)
+    end
+    solver.timestepper_state = nothing
+    for (i, field) in enumerate(public_state)
+        solver.state_geometry[i] = (field, field.scales)
+    end
+    return nothing
+end
+
 """
     _refresh_step_boundary_conditions!(solver, dt)
 

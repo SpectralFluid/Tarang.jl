@@ -141,6 +141,14 @@ function validate_merger_inputs!(merger::NetCDFMerger)
                 "Refusing to merge in place: output '$output_path' is a filesystem " *
                 "alias of processor source '$source_path'")
         end
+        # Older append handlers could put independent serial records at the
+        # default merge destination alongside processor records from another run.
+        set_name = "$(basename(merger.base_name))_s$(merger.set_number)"
+        if output_path == joinpath(dirname(first(source_paths)), set_name * ".nc")
+            attrs = netcdf_file_info(output_path).gatts
+            haskey(attrs, "source_files") || error(
+                "The merge destination '$output_path' contains independent output. Choose a separate output_name.")
+        end
     end
 
     ranks = _processor_rank_from_path.(merger.processor_files)
@@ -672,10 +680,30 @@ function ensure_processor_coordinate!(output_file::String, n_procs::Int)
     end
 end
 
+function _merged_variable_attributes(file_info, name; reconstructed=false)
+    vars = [only(v for v in info.vars if v.name == name) for info in file_info["source_metadata"]]
+    first_var = first(vars)
+    for var in Iterators.drop(vars, 1)
+        var.element_type == first_var.element_type || error("Processor files disagree on the precision of '$name'")
+        for key in ("layout", "grid_space", "complex_split", "source_geometry", "scales", "_FillValue")
+            isequal(get(var.atts, key, nothing), get(first_var.atts, key, nothing)) ||
+                error("Processor files disagree on '$key' for '$name'")
+        end
+    end
+    attrs = Dict{String,Any}(first_var.atts)
+    for key in ("start", "count", "local_shape", "domain_start", "domain_count")
+        delete!(attrs, key)
+    end
+    reconstructed || delete!(attrs, "global_shape")
+    get!(attrs, "long_name", name)
+    get!(attrs, "standard_name", name)
+    return attrs
+end
+
 function merge_variable_concat!(merger::NetCDFMerger, output_file::String, var_name::String, file_info::Dict)
     # Read data from all processor files
     all_data = Any[]
-    var_attrs = Dict{String, Any}()
+    var_attrs = _merged_variable_attributes(file_info, var_name)
     data_type = Float64
     dim_names = String[]
     
@@ -685,8 +713,6 @@ function merge_variable_concat!(merger::NetCDFMerger, output_file::String, var_n
 
         if i == 1
             # Get metadata from first file
-            var_attrs["long_name"] = var_name
-            var_attrs["standard_name"] = var_name
             var_attrs["merged_from"] = "$(length(merger.processor_files)) processors"
             data_type = eltype(data)
 
@@ -840,9 +866,9 @@ function merge_variable_reconstruct!(merger::NetCDFMerger, output_file::String, 
     shape = file_info["expected_output_shapes"][var_name]
     slabs, volume = _reconstruction_slabs(merger.processor_files, var_name, file_info, shape)
     first_var = first(slabs).var
-    attrs = Dict("long_name" => var_name, "standard_name" => var_name,
-                 "reconstruction_method" => "spatial_domain_decomposition",
-                 "reconstruction_coverage" => "$volume/$volume points covered")
+    attrs = _merged_variable_attributes(file_info, var_name; reconstructed=true)
+    attrs["reconstruction_method"] = "spatial_domain_decomposition"
+    attrs["reconstruction_coverage"] = "$volume/$volume points covered"
     dims = collect(Iterators.flatten(zip(first_var.dim_names, shape)))
     T = first_var.element_type
     group_nccreate(output_file, NETCDF_VARS_GROUP, var_name, dims...; t=T, atts=attrs)
@@ -875,7 +901,7 @@ function merge_variable_domain_decomp!(merger::NetCDFMerger, output_file::String
     
     # Analyze field layout and distribution pattern from processor files
     processor_data = Any[]
-    var_attrs = Dict{String, Any}()
+    var_attrs = _merged_variable_attributes(file_info, var_name)
     data_type = Float64
     grid_space_flags = nothing
     field_layout = :unknown
@@ -929,8 +955,6 @@ function merge_variable_domain_decomp!(merger::NetCDFMerger, output_file::String
             
             # Determine field layout from first file
             if i == 1
-                var_attrs["long_name"] = var_name
-                var_attrs["standard_name"] = var_name
                 data_type = eltype(data)
                 
                 # Analyze grid_space flags (Tarang layout indicator)

@@ -1,21 +1,8 @@
 # Custom Operators
 
-Creating custom differential and integral operators.
-
-## Overview
-
-Beyond built-in operators (grad, div, curl, lap), you can define custom operators for specialized
-physics. There is no plugin API to implement — a custom operator is just a Julia function that
-*composes* built-in operators into an expression. Such an expression is lazy: nothing is computed
-until you either
-
-- pass it to the solver as part of an equation, or
-- call `evaluate(expr, :g)` to get a field back.
-
-For diagnostics you can also skip the operator layer entirely and work directly on grid data with
-`get_grid_data`.
-
-All examples below share this setup:
+Compose built-in operators in a Julia function. Register the expression in
+a problem or call `evaluate(expr, :g)` for its grid values. For an array-level
+diagnostic, read the field with `get_grid_data`. The examples use this domain.
 
 ```julia
 using Tarang
@@ -45,8 +32,7 @@ ensure_layout!(u, :c)
 
 ### Simple Custom Operators
 
-An operator is a function returning an operator expression. Build the expression from the
-built-ins and let `evaluate` do the transforms:
+`advect` below constructs an expression. `evaluate` computes its result.
 
 ```julia
 # Advection operator: u·∇f
@@ -58,8 +44,7 @@ result = evaluate(adv, :g)     # ScalarField, in grid layout
 maximum(abs, get_grid_data(result))   # 0.5, matching sin(z)·cos(x)cos(z)
 ```
 
-Note that `u ⋅ grad(f)` is `dot(u, grad(f))`: `⋅` and `×` between two vector-valued operands build
-`DotProduct` / `CrossProduct` nodes, which `evaluate` understands.
+For vector-valued operands, `⋅` and `×` build dot and cross products.
 
 ### What `evaluate` accepts
 
@@ -83,9 +68,7 @@ get_grid_data(lapT) .*= 2.0
 
 ### Using in Equations
 
-A custom operator becomes usable inside an equation string once you register it as a parameter.
-Equation strings resolve names against the problem's variables and its registered parameters only —
-they cannot see Julia globals — so `add_parameters!` is what makes the name visible:
+Register the function with `add_parameters!` to use it by name in an equation.
 
 ```julia
 hyperdiff(f) = lap(lap(f))        # custom operator: ∇⁴
@@ -102,8 +85,7 @@ ensure_layout!(T, :g)
 maximum(abs, get_grid_data(T))    # 0.99600798934 ≈ exp(-nu4 * 4 * 0.1)
 ```
 
-The same trick works for operator *values*, not just functions: `add_parameters!(problem, gradT=grad(T))`
-registers the expression under the name `gradT`.
+Register a prebuilt expression the same way, e.g. `add_parameters!(problem, gradT=grad(T))`.
 
 !!! warning "An operator used in an equation must return an operator expression"
     The parser calls your function with the parsed operands and splices the result into the
@@ -185,8 +167,7 @@ ones that do.)
 
 ### Chebyshev Derivative
 
-There is no hand-rolled path worth writing here: `d(f, coord)` already applies the correct
-recurrence, in the correct basis, for Chebyshev and every other Jacobi basis.
+`d(f, coord)` applies the differentiation recurrence for Chebyshev and other Jacobi bases.
 
 ```julia
 zcoords = CartesianCoordinates("x", "z")
@@ -252,8 +233,7 @@ S = strain_rate(u)
 maximum(abs, get_grid_data(S.components[1,2]))   # 0.5, matching ½cos(z) for u = (sin z, 0)
 ```
 
-`TensorField` components live in a `dim × dim` matrix — `S.components[i,j]` — and are `ScalarField`s
-like any other. There is no `S[i,j] = …` setindex and no `symmetric=true` option.
+`S.components[i,j]` stores the scalar field for each tensor component.
 
 The velocity gradient itself is a single call, with the convention `(∇u)_ij = ∂u_j/∂x_i`:
 
@@ -273,7 +253,7 @@ omega = evaluate(curl(u), :g)                    # ω = ∂x u_z − ∂z u_x
 maximum(abs, get_grid_data(omega))               # 1.0, matching −cos(z)
 ```
 
-which is the same thing as writing it out by hand:
+Equivalently, differentiate the components directly.
 
 ```julia
 omega2 = evaluate(d(u.components[2], coords["x"]) - d(u.components[1], coords["z"]), :g)
@@ -308,8 +288,8 @@ integrate(H)                       # 744.15 — total helicity (= ∫|v|² for t
 
 ### Convective Derivative
 
-`u ⋅ grad(f)` is the one-liner (see above). When you want the loop — to reuse buffers, or to get at
-the individual terms — write it in grid space:
+For scalar advection use `u ⋅ grad(f)`. To reuse buffers or inspect terms
+individually, accumulate the products on the grid.
 
 ```julia
 function convective_derivative(u, f)
@@ -374,9 +354,9 @@ end
 fc = coriolis(v, 0.5)      # VectorField on the same bases as v
 ```
 
-Note that the `ez` from `unit_vector_fields` is a *basis-less* `VectorField`, so `cross(ez, u)`
-raises `ArgumentError: Cannot compute cross product of VectorFields with different bases`. Unit
-vectors are for equation strings (`buoy*T*ez`), not for `evaluate`.
+The `ez` from `unit_vector_fields` has no bases. Use it in equation strings
+such as `buoy*T*ez`. Evaluating `cross(ez, u)` raises `ArgumentError`
+because the fields have different bases.
 
 ### Lorentz Force (MHD)
 
