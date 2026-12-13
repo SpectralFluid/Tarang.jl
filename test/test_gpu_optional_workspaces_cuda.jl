@@ -57,6 +57,12 @@ else
         @test Array.(outputs) ≈ FFTW.fft.(Array.(inputs)) rtol=1e-6
     end
     @testset "CUDA iterative solve! parity and retained workspace" begin
+        # Cancellation in this SPD system defeats a recurrence-only check.
+        ill = sparse(ComplexF64[1+1e-12 -1; -1 1+1e-12])
+        cg = Tarang.CuIterativeCG(ill; preconditioner=:none, tol=1e-10, maxiter=10)
+        aliased = CUDA.CuArray(ComplexF64[π, exp(1)])
+        @test_throws "did not converge" Tarang.MatSolvers.solve!(aliased, cg, aliased)
+
         n = 64
         A = spdiagm(-1 => fill(-0.1,n-1), 0 => fill(2.0,n), 1 => fill(-0.1,n-1))
         rhs = CUDA.CuArray(ComplexF64.(sin.(1:n)))

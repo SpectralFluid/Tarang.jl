@@ -1,7 +1,7 @@
 # Example Gallery
 
-Run the scripts below from the repository root. The [tutorial directory](../tutorials/overview.md)
-links to worked solutions by problem type.
+Run the scripts below from the repository root. The [script index](index.md)
+lists the example files and their hardware requirements.
 
 ## Fluid Dynamics
 
@@ -73,63 +73,58 @@ solver = InitialValueSolver(problem, RK222(); dt=1e-5)
 
 ### Forced 2D Turbulence
 
-On a periodic square, white-in-time ring forcing drives energy toward large scales
-and enstrophy toward small scales. Eighth-order hyperviscosity dissipates the smallest
-scales. The forcing preserves Hermitian symmetry and sets the energy injection rate.
+The periodic vorticity field `ζ = Δψ` receives a random source `F` with a
+Gaussian spectrum centered at `k_forcing`. Linear drag removes energy at
+large scales and eighth-order hyperviscosity damps small scales. Use
+`:vorticity_kinetic` so that the requested rate measures kinetic-energy
+input. See [Stochastic Forcing](../pages/stochastic_forcing.md) for the
+metric, diagnostics, and a short run of `examples/ivp/forced_2d_turbulence.jl`.
 
-`examples/ivp/forced_2d_turbulence.jl`
-
+```math
+\partial_t \zeta + \boldsymbol{u}\cdot\nabla\zeta
+= -\mu\zeta - \nu\Delta^4\zeta + F.
 ```
-∂t(q) + u·∇(q) = -ν Δ⁴(q) + F
-```
 
-where q = Δ(ψ), u = skew(∇ψ), and F is a ring forcing injecting energy at
-|k| ∈ [k_f − dk_f, k_f + dk_f].
+This smaller version advances one step on a 64 × 64 grid.
 
 ```julia
-using Tarang
-using Printf
+using Tarang, Random
 
-# Parameters
-Nx, Ny  = 512, 512
-Lx, Ly  = 2π, 2π
-nu      = 1e-20          # Hyperviscosity coefficient (8th-order)
-k_f     = 8.0            # Central forcing wavenumber
-dk_f    = 2.0            # Forcing bandwidth
-ε       = 0.1            # Energy injection rate
+N, L, dt = 64, 2π, 0.001
+domain = PeriodicDomain(N, N; L=(L, L))
+ζ = ScalarField(domain, "ζ")
+ψ = ScalarField(domain, "ψ")
+u = VectorField(domain, "u")
+tau_ψ = ScalarField(domain.dist, "tau_ψ", (), Float64)
 
-domain = PeriodicDomain(Nx, Ny; L=(Lx, Ly))
-dist   = domain.dist
-
-q     = ScalarField(domain, "q")          # Vorticity
-ψ     = ScalarField(domain, "ψ")          # Streamfunction
-u     = VectorField(domain, "u")
-tau_ψ = ScalarField(dist, "tau_ψ", (), Float64)
-
-# Ring forcing in wavenumber space
-forcing = StochasticForcing(
-    field_size            = (Nx, Ny),
-    domain_size           = (Lx, Ly),
-    energy_injection_rate = ε,
-    k_forcing             = k_f,
-    dk_forcing            = dk_f,
-    dt                    = 5e-3,
-    spectrum_type         = :ring,
-    enforce_hermitian     = true,
-)
-
-problem = InitialValueProblem([q, ψ, u, tau_ψ])
-add_parameters!(problem, nu=nu)
-
-add_equation!(problem, "∂t(q) + nu*Δ⁴(q)  = -u⋅∇(q)")  # PV evolution
-add_equation!(problem, "Δ(ψ) + tau_ψ - q  = 0")          # Poisson equation
-add_equation!(problem, "u - skew(grad(ψ)) = 0")           # Velocity from ψ
+problem = InitialValueProblem([ζ, ψ, u, tau_ψ])
+add_parameters!(problem, nu=1e-20, drag=1e-3)
+add_equation!(problem, "∂t(ζ) = -u⋅∇(ζ) - drag*ζ - nu*Δ⁴(ζ)")
+add_equation!(problem, "Δ(ψ) + tau_ψ - ζ = 0")
+add_equation!(problem, "u - skew(grad(ψ)) = 0")
 add_bc!(problem, "integ(ψ) = 0")
 
-add_stochastic_forcing!(problem, :q, forcing)
-
-solver = InitialValueSolver(problem, RK222(); dt=5e-3)
+forcing = StochasticForcing(
+    field_size=(N, N), domain_size=(L, L), dt=dt,
+    energy_injection_rate=0.1, injection_metric=:vorticity_kinetic,
+    spectrum_type=:ring, k_forcing=8.0, dk_forcing=2.0,
+    rng=MersenneTwister(42),
+)
+add_stochastic_forcing!(problem, :ζ, forcing)
+solver = InitialValueSolver(problem, RK222(); dt)
+store_prevsol!(forcing, ζ)
+step!(solver)
+@show work_stratonovich(forcing, ζ) / dt
 ```
+
+The first step starts from rest and gives a rate close to 0.1. On a single
+CPU process, the solver can warn about explicit damping and the global
+matrix representation of `Gradient` and `Integrate`. When checking the
+flow, verify the streamfunction and velocity constraints as well as the
+forcing rate.
+
+The full script uses a 512 × 512 grid by default, initializes vorticity
+with noise, adapts the time step, and writes snapshots.
 
 ```bash
 julia --project=. examples/ivp/forced_2d_turbulence.jl

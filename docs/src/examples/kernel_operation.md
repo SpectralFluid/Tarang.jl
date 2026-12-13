@@ -21,7 +21,7 @@ scale_op = KernelOperation(scale_kernel!) do y, α, x
 end
 
 # Example data
-device = CPU()  # or GPU(), which requires CUDA.jl to be loaded
+device = CPU()  # For a GPU, first load the package for your backend.
 x = ones(device, Float64, 1024)
 y = zeros(device, Float64, 1024)
 
@@ -46,7 +46,7 @@ Y = zeros(device, Float64, 8, 4)
 op2(device, Y, 2.5, X)        # Y == fill(2.5, 8, 4)
 ```
 
-- Pass the target architecture as `device`. For example, `GPU(backend=:cuda, device_id=1)` selects the second CUDA device.
+- Pass the target architecture as `device`. For example, `GPU(backend=:cuda, device_id=1)` selects the second CUDA device. For [Metal](../pages/gpu_computing.md), use `Float32` arrays and scalars such as `2f0`.
 - `workgroup_size(device, ndrange)` selects the workgroup size.
 - Override the default range per call. `scale_op(device, y, 3.0, x; ndrange=512)` touches only the first 512 elements.
 - Launches wait by default. With `wait=false`, call `wait(handle)` before reading the result or pass `dependencies=handle` to a later launch.

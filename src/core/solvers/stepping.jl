@@ -334,6 +334,7 @@ so the single-mode operator matrices are correct. Falls back to the (legacy)
 global `L \\ F` solve only when no per-mode subproblems are available.
 """
 function solve_linear!(solver::BoundaryValueSolver; collect_scattered::Bool=true)
+    _sync_bvp_geometry!(solver)
     sps = solver.subproblems
     gpu_state = any(_field_uses_gpu, solver.state)
     if !isempty(sps) && any(sp -> sp.L_min !== nothing, sps)
@@ -431,6 +432,9 @@ function _bulk_forcing_fields(problem, state, equations, rhs_key)
         template = _equation_forcing_template(eq, state)
         value = evaluate_solver_expression(expr, problem.variables; layout=:g, template)
         components = scalar_components(value)
+        for component in components
+            _check_solver_grid(template, component, "Equation forcing")
+        end
         n = sum(_coeff_space_dofs, components)
         repetitions = value isa ScalarField && n > 0 ? div(eq.equation_size, n) : 1
         n * repetitions == eq.equation_size || throw(DimensionMismatch(
@@ -543,6 +547,7 @@ end
 #
 # Falls back to the legacy global Newton when no per-mode subproblems are present.
 function solve_nonlinear!(solver::BoundaryValueSolver)
+    _sync_bvp_geometry!(solver)
     sps = solver.subproblems
     if isempty(sps) || all(sp -> sp.L_min === nothing, sps)
         return _solve_nonlinear_global!(solver)

@@ -54,18 +54,23 @@ function benchmark_worker(output, config)
 
     # Compile on a small grid that still supports every transposed decomposition.
     warm_n = mesh === nothing ? 8 : max(8, 2 * maximum(mesh))
-    warm_solver, _ = benchmark_problem(ntuple(_ -> warm_n, length(shape)); mesh=mesh)
+    warm_solver, warm_q = benchmark_problem(ntuple(_ -> warm_n, length(shape)); mesh=mesh)
     advance_benchmark!(warm_solver, 5)
+    close(warm_q.dist)
     GC.gc()
     MPI.Barrier(comm)
+    baseline_bytes = Base.gc_live_bytes()
     setup = @timed benchmark_problem(shape; mesh=mesh)
     solver, q = setup.value
     setup_seconds = MPI.Allreduce(setup.time, MPI.MAX, comm)
     setup_bytes = MPI.Allreduce(setup.bytes, MPI.MAX, comm)
     advance_benchmark!(solver, 10)
+    GC.gc()
+    heap_delta = MPI.Allreduce(Base.gc_live_bytes() - baseline_bytes, MPI.SUM, comm)
 
     seconds = Float64[]
     bytes = Float64[]
+    total_bytes = Float64[]
     gc_seconds = Float64[]
     for _ in 1:samples
         GC.gc()
@@ -73,6 +78,7 @@ function benchmark_worker(output, config)
         measurement = @timed advance_benchmark!(solver, steps)
         push!(seconds, MPI.Allreduce(measurement.time, MPI.MAX, comm) / steps)
         push!(bytes, MPI.Allreduce(measurement.bytes, MPI.MAX, comm) / steps)
+        push!(total_bytes, MPI.Allreduce(measurement.bytes, MPI.SUM, comm) / steps)
         push!(gc_seconds, MPI.Allreduce(measurement.gctime, MPI.MAX, comm) / steps)
     end
     peak_rss = MPI.Allreduce(Sys.maxrss(), MPI.MAX, comm)
@@ -81,11 +87,21 @@ function benchmark_worker(output, config)
                    MPI.Allreduce(sum(abs2, local_grid), MPI.SUM, comm),
                    MPI.Allreduce(maximum(abs, local_grid), MPI.MAX, comm)]
     all(isfinite, diagnostics) || error("Non-finite final field diagnostics")
-    workspaces = [ws for (key, ws) in Tarang._PADDED_DIST_WS_CACHE if first(key) == objectid(q.dist)]
-    scratch_bytes = sum((sum(length(parent(b)) * sizeof(eltype(b)) for b in ws.buffers) for ws in workspaces); init=0)
+    workspaces = values(q.dist.padded_product_workspaces)
+    scratch_bytes = sum(Tarang._padded_dist_scratch_bytes, workspaces; init=0)
+    ev = q.dist.nonlinear_evaluator
+    if ranks == 1 && ev !== nothing
+        for ws in values(ev.pencil_transforms.padded_dealiasing)
+            ws isa Tarang.RealPaddedDealiasingWorkspace || continue
+            scratch_bytes += sum(sizeof, (ws.padded1, ws.padded2, ws.padded_spectrum, ws.spectrum))
+        end
+    end
     scratch_global = MPI.Allreduce(scratch_bytes, MPI.SUM, comm)
     scratch_max = MPI.Allreduce(scratch_bytes, MPI.MAX, comm)
-    final_grid = config.gather ? Tarang.gather_array(q.dist, grid_data!(q)) : nothing
+    pool_max = MPI.Allreduce(ev === nothing ? 0 : length(ev.nl_result_pool), MPI.MAX, comm)
+    final_grid = if config.gather
+        ranks == 1 ? local_grid : Tarang._gather_array_to_root(q.dist, grid_data!(q))
+    end
     if rank == 0
         result = Dict(
             "julia_version" => string(VERSION), "ranks" => ranks, "shape" => collect(shape),
@@ -95,10 +111,13 @@ function benchmark_worker(output, config)
             "blas_threads" => BLAS.get_num_threads(), "steps_per_sample" => steps, "samples" => samples,
             "setup_seconds" => setup_seconds, "setup_allocated_bytes_max_rank" => setup_bytes,
             "seconds_per_step_max_rank" => seconds, "allocated_bytes_per_step_max_rank" => bytes,
+            "allocated_bytes_per_step_global" => total_bytes,
             "gc_seconds_per_step_max_rank" => gc_seconds, "peak_rss_bytes_max_rank" => peak_rss,
             "assembled_global_matrices" => solver.execution_plan.assembled_global_matrices,
             "sim_time" => solver.sim_time, "field_diagnostics" => diagnostics,
             "gathered_field" => config.gather,
+            "live_heap_delta_bytes_global" => heap_delta,
+            "nonlinear_result_pool_fields_max_rank" => pool_max,
             "padded_scratch_bytes_global" => scratch_global,
             "padded_scratch_bytes_max_rank" => scratch_max,
             "padded_transposes_last_product" => sum((ws.transpose_count for ws in workspaces); init=0),
@@ -119,6 +138,7 @@ function benchmark_worker(output, config)
             Profile.print(io; format=:flat, sortedby=:count)
         end
     end
+    close(q.dist)
     MPI.Barrier(comm)
 end
 
@@ -158,9 +178,10 @@ function benchmark_driver(output, config)
         report["relative_core_time_proxy"] = report["core_seconds_per_step_proxy"] / baseline_cost
         report["parallel_efficiency_vs_baseline"] = 1 / report["relative_core_time_proxy"]
         push!(reports, report)
-        @printf("%d ranks: setup %.4f s; step %.3f ms; alloc %.1f KiB/step; peak RSS %.1f MiB/rank; speedup %.2fx; error %.3g\n",
+        @printf("%d ranks: setup %.4f s; step %.3f ms; alloc %.1f KiB/step/rank (max); live heap delta %.1f MiB total; peak RSS %.1f MiB/rank; speedup %.2fx; error %.3g\n",
                 ranks, report["setup_seconds"], 1e3 * median(report["seconds_per_step_max_rank"]),
                 median(report["allocated_bytes_per_step_max_rank"]) / 1024,
+                report["live_heap_delta_bytes_global"] / 2.0^20,
                 report["peak_rss_bytes_max_rank"] / 2.0^20, report["speedup_vs_baseline"], max_error)
         flush(stdout)
     end

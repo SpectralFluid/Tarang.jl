@@ -575,63 +575,6 @@ function add_equation!(problem::Problem, equation::String)
     validate_added_equation(problem, equation)
 end
 
-"""
-    add_stochastic_forcing!(problem::InitialValueProblem, variable::Symbol, forcing)
-
-Add stochastic forcing to a variable in the InitialValueProblem. The forcing will be automatically
-applied to the RHS during timestepping.
-
-## Why This Exists
-
-Stochastic forcing requires special handling for correct Stratonovich calculus:
-- Forcing must be generated ONCE at the beginning of each timestep
-- The SAME forcing value must be used across all RK substeps
-- This ensures correct statistical properties for white-in-time noise
-
-By registering forcing with `add_stochastic_forcing!`, the timestepper handles
-all of this automatically - you don't need to manually call `generate_forcing!`
-or `apply_forcing!` in your time loop.
-
-## Arguments
-
-- `problem::InitialValueProblem`: The initial value problem
-- `variable::Symbol`: The scalar field or flattened component name whose RHS receives
-  the forcing. For a vector or tensor, register a component such as `:u_x`; registering
-  the container name (for example `:u`) is ambiguous and raises `ArgumentError`.
-- `forcing`: The forcing configuration (`StochasticForcing`, `SeparableStochasticForcing` or
-  `DeterministicForcing`). It must be constructed for the target field's architecture —
-  `architecture = field.dist.architecture`; the constructors default to `CPU()` — and a
-  mismatch (e.g. a CPU forcing on a GPU field) raises `ArgumentError`.
-  Stochastic forcing must also match the target's global physical grid size.
-  Register before previewing the first draw to use the synchronized random stream.
-
-## Example
-
-```julia
-# Create problem
-problem = InitialValueProblem([ω])
-add_equation!(problem, "∂t(ω) + μ*ω - ν*Δ(ω) = -J(ψ, ω)")
-
-# Create and register forcing - it will be added to RHS automatically!
-forcing = StochasticForcing(
-    field_size = (256, 256),
-    energy_injection_rate = 0.1,
-    injection_metric = :vorticity_kinetic,
-    k_forcing = 10.0,
-    dt = dt,
-    architecture = ω.dist.architecture,   # CPU() or GPU(): must match the field
-)
-add_stochastic_forcing!(problem, :ω, forcing)
-
-# Create solver and run - forcing is handled automatically
-solver = InitialValueSolver(problem, RK443(); dt=dt)
-for step in 1:nsteps
-    step!(solver)  # Forcing is generated and applied internally!
-end
-```
-
-See also: [`StochasticForcing`](@ref), [`generate_forcing!`](@ref)
-"""
 function _stochastic_forcing_state_index(problem::InitialValueProblem, variable::Symbol)
     var_name = String(variable)
     state_idx = 0
@@ -679,6 +622,34 @@ function _check_forcing_architecture(forcing::Forcing, target_field::ScalarField
     ))
 end
 
+"""
+    add_stochastic_forcing!(problem::InitialValueProblem, variable::Symbol, forcing)
+
+Register a source on the right-hand side of an evolution equation before
+constructing the solver. Return the problem. Use the name of the forced scalar
+or a component such as `:u_x`. A vector or tensor name such as `:u` is ambiguous.
+A second registration for the same component replaces the previous source.
+
+The source must match the field's architecture. For `StochasticForcing` and
+`SeparableStochasticForcing`, the global physical grid must match as well.
+The solver draws once per step and applies the same draw at every stage.
+`DeterministicForcing` is evaluated at the stage time.
+
+```julia
+using Tarang
+
+q = ScalarField(PeriodicDomain(16, 16), "q")
+problem = InitialValueProblem([q])
+add_equation!(problem, "∂t(q) = 0")
+forcing = StochasticForcing(field_size=get_scaled_shape(q),
+                            architecture=q.dist.architecture)
+add_stochastic_forcing!(problem, :q, forcing)
+solver = InitialValueSolver(problem, RK222(); dt=0.01)
+step!(solver)
+```
+
+See also [`StochasticForcing`](@ref) and [`generate_forcing!`](@ref).
+"""
 function add_stochastic_forcing!(problem::InitialValueProblem, variable::Symbol, forcing::Forcing)
     var_idx = _stochastic_forcing_state_index(problem, variable)
 

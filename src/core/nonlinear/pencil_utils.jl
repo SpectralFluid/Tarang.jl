@@ -384,6 +384,7 @@ end
 function clear_temp_fields!(evaluator::NonlinearEvaluator)
     empty!(evaluator.temp_fields)
     empty!(evaluator.nl_result_pool)
+    evaluator.nl_result_index = 0
     GC.gc()
 end
 

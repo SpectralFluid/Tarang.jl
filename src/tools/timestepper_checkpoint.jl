@@ -71,17 +71,42 @@ function _history_local_geometry(solver)
     for var in problem.variables
         union!(evolving, scalar_components(var))
     end
+    verifiable = true
     for (source, params) in ((:namespace, problem.namespace), (:parameters, problem.parameters))
         for name in sort!(collect(keys(params)))
             name == "t" && continue
             source === :parameters && name in ("L_matrix", "M_matrix", "F_vector", "subproblems") && continue
-            _history_parameter!(io, (source, name), params[name], evolving, solver.checkpoint_workspace)
+            if source === :namespace && params[name] isa Function
+                # The namespace also contains Tarang's parser registry.
+                params[name] === get(OPERATOR_ALIASES, name, nothing) && continue
+                params[name] === get(OPERATOR_PARSEABLES, name, nothing) && continue
+            end
+            known = _history_parameter!(io, (source, name), params[name], evolving, solver.checkpoint_workspace)
+            params[name] isa Function && (verifiable &= known)
         end
     end
-    return string(Base._crc32c(take!(io)))
+    # Deterministic sources use the forcing registry but have no RNG checkpoint.
+    # Include the target and model inputs, excluding mutable stage scratch.
+    # Fingerprint the empty set too. Older files cannot distinguish removal
+    # of a source from a run that never had one.
+    println(io, :deterministic_forcings)
+    for index in sort!(collect(keys(problem.stochastic_forcings)))
+        forcing = problem.stochastic_forcings[index]
+        forcing isa DeterministicForcing || continue
+        path = (:deterministic, index, forcing.field_size, eltype(forcing.cached_forcing))
+        verifiable &= _history_parameter!(io, path, forcing.forcing_function, evolving, solver.checkpoint_workspace)
+        for name in sort!(collect(keys(forcing.parameters)))
+            verifiable &= _history_parameter!(io, (path, :parameter, name), forcing.parameters[name],
+                                              evolving, solver.checkpoint_workspace)
+        end
+    end
+    return verifiable ? string(Base._crc32c(take!(io))) : "unverified"
 end
 
+# Return whether the input is covered by the signature. Unknown callback
+# captures must never silently compare equal to an earlier model.
 function _history_parameter!(io, path, value, evolving, workspace)
+    known = true
     if value isa Union{ScalarField,VectorField,TensorField}
         for (component, field) in enumerate(scalar_components(value))
             if field in evolving
@@ -104,7 +129,7 @@ function _history_parameter!(io, path, value, evolving, workspace)
             _history_parameter_checksum!(io, get_local_data(data), workspace)
         end
     elseif value isa ArrayOperator
-        _history_parameter!(io, path, value.value, evolving, workspace)
+        return _history_parameter!(io, path, value.value, evolving, workspace)
     elseif value isa AbstractArray{<:Number} && isbitstype(eltype(value))
         print(io, path)
         _history_parameter_checksum!(io, get_local_data(value), workspace)
@@ -112,13 +137,19 @@ function _history_parameter!(io, path, value, evolving, workspace)
         kind = nameof(typeof(value))
         println(io, (path, kind))
         for name in fieldnames(typeof(value))
-            _history_parameter!(io, (path, kind, name), getfield(value, name), evolving, workspace)
+            known &= _history_parameter!(io, (path, kind, name), getfield(value, name), evolving, workspace)
         end
     elseif value isa Union{Future,Tuple}
         children = value isa Future ? future_args(value) : value
         println(io, (path, nameof(typeof(value)), length(children)))
         for (i, child) in enumerate(children)
-            _history_parameter!(io, (path, :arg, i), child, evolving, workspace)
+            known &= _history_parameter!(io, (path, :arg, i), child, evolving, workspace)
+        end
+    elseif value isa Union{Function,NamedTuple}
+        # Top-level callback parameters have a two-element path too.
+        println(io, (path, typeof(value)))
+        for name in fieldnames(typeof(value))
+            known &= _history_parameter!(io, (path, :capture, name), getfield(value, name), evolving, workspace)
         end
     elseif length(path) > 2
         if value isa Union{Number,Symbol,AbstractString,Nothing}
@@ -129,14 +160,15 @@ function _history_parameter!(io, path, value, evolving, workspace)
             println(io, (path, :coordinate, value.name))
         elseif value isa CoordinateSystem
             println(io, (path, nameof(typeof(value)), map(c -> c.name, value.coords)))
-        elseif value isa Function
-            println(io, (path, typeof(value)))
-            for name in fieldnames(typeof(value))
-                _history_parameter!(io, (path, :capture, name), getfield(value, name), evolving, workspace)
-            end
+        elseif value isa Base.RefValue{<:Number} && isassigned(value)
+            println(io, (path, typeof(value), value[]))
+        elseif value isa Core.Box && isdefined(value, :contents) && value.contents isa Number
+            println(io, (path, typeof(value.contents), value.contents))
+        else
+            known = false
         end
     end
-    return nothing
+    return known
 end
 
 function _history_parameter_checksum!(io, data, workspace)
@@ -189,7 +221,11 @@ function _history_read_fields(io, template, ws)
         tag <= 1 || error("Invalid history field layout")
         layout = tag == 1 ? :g : :c
         nscales = read(io, UInt8)
-        nscales == typemax(UInt8) || nscales == length(f.bases) || error("Invalid history field scales")
+        # Boundary tau fields can carry only tangential bases but inherit the
+        # full distributor's scale tuple. Also accept per-basis scale records.
+        nscales == typemax(UInt8) || nscales == length(f.bases) ||
+            (f.scales !== nothing && nscales == length(f.scales)) ||
+            error("Invalid history field scales")
         scales = nscales == typemax(UInt8) ? nothing : ntuple(_ -> read(io, Float64), Int(nscales))
         isnothing(scales) || all(s -> isfinite(s) && s > 0, scales) || error("Invalid history field scales")
         data = _history_read_array(io)
@@ -369,6 +405,7 @@ function _prepare_timestepper_restart(solver, src, clock, geometry)
     isempty(ranked) && return nothing, "this checkpoint has no stored time levels"
     length(ranked) == length(src.files) || error("Timestepper history is missing from some slabs")
     reference == _history_context(solver) || return nothing, "the model, scheme, field configuration or decomposition changed"
+    geometry == "unverified" && return nothing, "a forcing parameter or callback capture could not be verified"
     rank = first(solver.state).dist.rank
     path = ranked[rank]
     attrs = netcdf_file_info(path).gatts

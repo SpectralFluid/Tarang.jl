@@ -109,9 +109,8 @@ end
 function Base.:*(a::ScalarField, b::ScalarField)
     _check_field_arithmetic_compatibility(a, b, "multiply")
 
-    # Respect the basis dealiasing factors even on small grids. Scaled fields
-    # already represent samples on the user's chosen working grid.
-    if has_spectral_bases(a) && !_has_nonunit_arithmetic_scale(a) &&
+    # Project the product onto the modes of the current working grid.
+    if has_spectral_bases(a) &&
        _any_axis_dealias(a.bases, _get_evaluator(a.dist).dealiasing_factor)
         T = real(promote_type(a.dtype, b.dtype))
         return evaluate_transform_multiply(_product_operand_at_precision(a, T),

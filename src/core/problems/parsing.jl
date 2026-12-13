@@ -708,6 +708,26 @@ function _ivp_lhs_is_linear(expr, variables)
     return all(a -> _ivp_lhs_is_linear(a, variables), _ivp_expression_children(expr))
 end
 
+# rfft(2k) and rfft(2k+1) have equal lengths but different normalizations.
+function _check_solver_grid(a, b, operation)
+    a.bases == b.bases || return
+    a.scales == b.scales && return
+    sa, sb = get_scaled_shape(a), get_scaled_shape(b)
+    sa == sb || throw(ArgumentError(
+        "$operation requires $(a.name) and $(b.name) to use the same grid, got $sa and $sb."))
+end
+
+function _validate_constraint_grids(lhs, rhs, vars)
+    fields = ScalarField[]
+    for expr in (lhs, rhs), var in _detect_equation_variables(expr, vars), field in scalar_components(var)
+        isempty(field.bases) && continue
+        for other in fields
+            _check_solver_grid(other, field, "Algebraic constraint")
+        end
+        push!(fields, field)
+    end
+end
+
 function _validate_ivp_equation_format(lhs, rhs, variables)
     vars = _problem_variable_operands(variables)
     contains_time_derivatives(rhs) && throw(ArgumentError(
@@ -716,6 +736,7 @@ function _validate_ivp_equation_format(lhs, rhs, variables)
         "The LHS must be linear in the problem variables and use supported linear operators. " *
         "Move nonlinear terms to the RHS; equations are not rearranged automatically."))
     mass, spatial = split_time_spatial_operators(lhs)
+    isempty(mass) && _validate_constraint_grids(lhs, rhs, vars)
     any(contains_time_derivatives, spatial) && throw(ArgumentError(
         "Time derivatives must be separate LHS addends, optionally scaled by a constant. " *
         "Expand expressions such as 2*(dt(u) + u) into 2*dt(u) + 2*u."))

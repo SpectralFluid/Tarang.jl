@@ -292,7 +292,8 @@ end
     @test large_scaled.dtype === Float64
     @test large_scaled.scales == (1.5,)
     @test size(Tarang.get_grid_data(large_scaled)) == (99,)
-    @test all(Tarang.get_grid_data(large_scaled) .== 8.0)
+    # Scaled products also pass through padded FFTs. Bound roundoff at every node.
+    @test maximum(abs, Tarang.get_grid_data(large_scaled) .- 8.0) <= 16 * eps(8.0)
 
     deferred = (
         evaluate(Negate(a)),

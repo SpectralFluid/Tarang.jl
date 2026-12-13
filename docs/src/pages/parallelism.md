@@ -19,8 +19,9 @@ use different Julia thread pools. Give each call its own input/output fields or
 arrays. This does not permit simultaneous mutation or stepping of the same field
 or solver.
 
-Issue MPI collectives in the same order on all participating ranks.
-[Concurrency tests](testing.md)
+Issue MPI collectives in the same order on all participating ranks. Keep
+them outside loops over local Fourier modes, since ranks can own different
+numbers of modes.
 
 Runge–Kutta and multistep subproblem steppers can also solve independent Fourier
 modes concurrently within each CPU rank. Each worker owns its mode's RHS, result,
@@ -166,6 +167,11 @@ in turn and returns coefficients to the original block decomposition.
 Metal fields run on a single MPI rank. The examples below use CPU PencilArrays.
 
 ### Local vs Global
+
+Use `Tarang.decomposed_axes(dist, ndim)` to find the grid axes split across
+ranks. `Tarang.mesh_axis_for(dist, ndim, axis)` returns the corresponding
+mesh index or `nothing` for a local axis. Pass the field's own dimensionality
+as `ndim`. A boundary field can have fewer axes than the full domain.
 
 ```julia
 # Local data on this process

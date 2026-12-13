@@ -44,26 +44,54 @@ function _rebuild_resized_ivp!(solver::InitialValueSolver)
         end
     end
 
-    # Leave the old plan and its mirrors usable if assembly of the new grid fails.
-    old_compiled, old_equations = problem.compiled, problem.equation_data
     old_state, old_plan, old_rhs = solver.state, solver.execution_plan, solver.rhs_plan
+    try
+        _reassemble_problem!(problem) do
+            solver.state = public_state
+            _assemble_ivp_geometry!(solver)
+        end
+    catch
+        solver.state, solver.execution_plan, solver.rhs_plan = old_state, old_plan, old_rhs
+        rethrow()
+    end
+    solver.timestepper_state = nothing
+    for (i, field) in enumerate(public_state)
+        solver.state_geometry[i] = (field, field.scales)
+    end
+    solver.geometry_version += UInt(1)
+    return nothing
+end
+
+"""Keep the previous compiled equations and matrix mirrors if reassembly fails."""
+function _reassemble_problem!(assemble, problem)
+    old_compiled, old_equations = problem.compiled, problem.equation_data
     mirror_keys = ("L_matrix", "M_matrix", "F_vector", "subproblems")
     old_mirrors = Dict(k => problem.parameters[k] for k in mirror_keys if haskey(problem.parameters, k))
     try
         problem.compiled, problem.equation_data = CompiledProblem(), EquationIR[]
         reset_compiled_problem!(problem)
-        solver.state = public_state
-        _assemble_ivp_geometry!(solver)
-    catch err
+        return assemble()
+    catch
         problem.compiled, problem.equation_data = old_compiled, old_equations
-        solver.state, solver.execution_plan, solver.rhs_plan = old_state, old_plan, old_rhs
         foreach(k -> pop!(problem.parameters, k, nothing), mirror_keys)
         merge!(problem.parameters, old_mirrors)
-        rethrow(err)
+        rethrow()
     end
-    solver.timestepper_state = nothing
-    for (i, field) in enumerate(public_state)
-        solver.state_geometry[i] = (field, field.scales)
+end
+
+"""Rebuild even when a real Fourier resize preserves the half-spectrum length."""
+function _sync_bvp_geometry!(solver::BoundaryValueSolver)
+    all(i -> solver.state[i].scales == solver.state_scales[i], eachindex(solver.state)) && return
+    L, M, F, global_solver = _reassemble_problem!(solver.problem) do
+        matrices = _bvp_matrices(solver.problem, solver.base)
+        _build_bvp_subproblems!(solver)
+        return matrices
+    end
+    solver.L_matrix, solver.M_matrix, solver.F_vector = L, M, F
+    solver.global_solver = global_solver
+    solver.factorization = nothing
+    for (i, field) in enumerate(solver.state)
+        solver.state_scales[i] = field.scales
     end
     return nothing
 end

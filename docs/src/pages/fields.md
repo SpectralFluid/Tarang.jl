@@ -72,6 +72,35 @@ global_shape(domain, :c)   # (9, 8)   — coefficients (rfft halves the first ax
 local_shape(domain, :g)    # this rank's slab
 ```
 
+## Field resolution
+
+The basis size sets the reference resolution. On a single rank, use
+`set_scales!` to resample a field. Each new axis has
+`ceil(Int, basis.meta.size * scale)` points. Read the active grid shape from
+the field when allocating data for it.
+
+```julia
+using Tarang
+
+wave = ScalarField(PeriodicDomain(16), "wave")
+set!(wave, sin)
+set_scales!(wave, 1.5)
+@assert size(grid_data!(wave)) == (24,)
+set_scales!(wave, 1.0)
+@assert size(grid_data!(wave)) == (16,)
+```
+
+Resize coupled fields together, including any tau fields on shared axes.
+An [initial value solver](../problems/initial_value.md) rebuilds its operators
+and starts new timestepper history. If the field has an attached spectral
+operator, forcing, or temporal filter, construct the solver and attachment at
+the desired resolution. For a [linear boundary value problem](../problems/linear_boundary_value.md),
+resize the prescribed forcing to match before calling `solve!` again.
+
+Distributed fields reject resolution changes. Choose their resolution when
+constructing the bases. [Dealiasing](../api/bases.md#Dealiasing) uses temporary padding
+for nonlinear products and leaves the field on its active grid.
+
 ## Data Access
 
 ### Grid Space

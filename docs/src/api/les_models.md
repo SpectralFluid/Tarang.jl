@@ -1,102 +1,107 @@
 # LES Models API
 
-The SGS models are **array-level utilities**: they consume grid-space velocity-gradient
-arrays and produce an eddy-viscosity array. They are not automatically coupled into an
-`InitialValueProblem` — you evaluate the gradients, call the model, and apply the resulting stress
-yourself.
+For the closure equations and examples with velocity and temperature,
+see [LES Models](../pages/les_models.md). The models consume arrays of
+resolved derivatives on the physical grid. Your code applies the resulting
+stress or scalar flux to the equations.
 
 ## Usage
+
+This example computes the viscosity, stress and dissipation of a periodic
+2D velocity field in one process. `grad(u)` is lazy. `evaluate(grad(u))`
+returns a tensor whose entry `components[i, j]` is the derivative of
+velocity component `j` along axis `i`. Julia iterates over the first
+index fastest, giving the component order the closures expect.
 
 ```julia
 using Tarang
 
-coords = CartesianCoordinates("x", "y")
-dist   = Distributor(coords; dtype=Float64, device=CPU())
-xbasis = RealFourier(coords["x"]; size=16, bounds=(0.0, 2π))
-ybasis = RealFourier(coords["y"]; size=16, bounds=(0.0, 2π))
-domain = Domain(dist, (xbasis, ybasis))
-
+domain = PeriodicDomain(16, 16)
 u = VectorField(domain, "u")
-x, y = local_grids(dist, xbasis, ybasis)
-ensure_layout!(u, :g)
-get_grid_data(u.components[1]) .=  sin.(x) .* cos.(y')
-get_grid_data(u.components[2]) .= .-cos.(x) .* sin.(y')
-ensure_layout!(u, :c)
+set!(u, ((x, y) -> sin(x) * cos(y), (x, y) -> -cos(x) * sin(y)))
 
-# grad(u) is a TensorField; its components are the velocity-gradient tensor in
-# component-major order: (∂u∂x, ∂u∂y, ∂v∂x, ∂v∂y) — exactly the order the models want.
 G = evaluate(grad(u))
-∂u∂x, ∂u∂y, ∂v∂x, ∂v∂y = (get_grid_data(g) for g in G.components)
+u_x, u_y, v_x, v_y = (get_grid_data(g) for g in G.components)
+model = SmagorinskyModel(filter_width=Tuple(grid_spacing(domain)),
+                         field_size=size(u_x))
+νₑ = compute_eddy_viscosity!(model, u_x, u_y, v_x, v_y)
+@assert νₑ === get_eddy_viscosity(model)
 
-Δx, Δy = grid_spacing(domain)
-model  = SmagorinskyModel(C_s=0.17, filter_width=(Δx, Δy), field_size=(16, 16))
-
-compute_eddy_viscosity!(model, ∂u∂x, ∂u∂y, ∂v∂x, ∂v∂y)
-
-νₑ = get_eddy_viscosity(model)          # 16×16 Matrix{Float64}
-mean_eddy_viscosity(model)              # 0.00352…
-max_eddy_viscosity(model)               # 0.00891…
-
-# deviatoric SGS stress τᵢⱼ = -2 νₑ S̄ᵢⱼ
-S11 = ∂u∂x
-S12 = 0.5 .* (∂u∂y .+ ∂v∂x)
-S22 = ∂v∂y
+S11, S12, S22 = u_x, (u_y .+ v_x) ./ 2, v_y
 τ11, τ12, τ22 = compute_sgs_stress(model, S11, S12, S22)
+ε = sgs_dissipation(model, model.strain_magnitude)
+@assert ε ≈ .-(τ11 .* S11 .+ 2 .* τ12 .* S12 .+ τ22 .* S22)
 
-mean_sgs_dissipation(model, model.strain_magnitude)   # 0.00643…
+@assert round(mean_eddy_viscosity(model), digits=5) == 0.00352
+@assert round(max_eddy_viscosity(model), digits=5) == 0.00891
+@assert round(mean_sgs_dissipation(model, model.strain_magnitude), digits=5) == 0.00643
 ```
 
 ## Usage under MPI
 
-Size each model to the local grid slab. Under MPI, pass the underlying local
-arrays from `parent(get_grid_data(field))` to the gradient routines.
+Use the same physical filter widths on each rank. Size the model to
+the **local** gradient arrays. `get_local_data(get_grid_data(g))` returns
+the underlying storage for a `PencilArray` and leaves a plain array
+unchanged. The closures reject a `PencilArray` passed directly because its
+storage order can differ from its logical order.
+
+For example, run the following with [two MPI ranks](../getting_started/running_with_mpi.md).
+The default decomposition gives each rank a `16 × 8` slab. The global
+statistics match the single-process example.
 
 ```julia
+using Tarang, MPI
+
+domain = PeriodicDomain(16, 16)
+u = VectorField(domain, "u")
+set!(u, ((x, y) -> sin(x) * cos(y), (x, y) -> -cos(x) * sin(y)))
+
 G = evaluate(grad(u))
-∂u∂x, ∂u∂y, ∂v∂x, ∂v∂y = (parent(get_grid_data(g)) for g in G.components)
+grads = Tuple(get_local_data(get_grid_data(g)) for g in G.components)
+model = SmagorinskyModel(filter_width=Tuple(grid_spacing(domain)),
+                         field_size=size(first(grads)))
+compute_eddy_viscosity!(model, grads...)
 
-Δx, Δy = grid_spacing(domain)
-model  = SmagorinskyModel(C_s=0.17, filter_width=(Δx, Δy),
-                          field_size=size(∂u∂x))   # LOCAL slab: (16, 8) at np=2
-
-compute_eddy_viscosity!(model, ∂u∂x, ∂u∂y, ∂v∂x, ∂v∂y)
-
-mean_eddy_viscosity(model)      # 0.00352… — global, Allreduced across ranks
-max_eddy_viscosity(model)       # 0.00891… — global
+# Every rank participates in the reductions before rank zero prints.
+ν_mean = mean_eddy_viscosity(model)
+ν_max = max_eddy_viscosity(model)
+ε_mean = mean_sgs_dissipation(model, model.strain_magnitude)
+@assert round.((ν_mean, ν_max, ε_mean), digits=5) == (0.00352, 0.00891, 0.00643)
+if MPI.Comm_rank(MPI.COMM_WORLD) == 0
+    @show ν_mean ν_max ε_mean
+    @show mean_eddy_viscosity(model; global_reduce=false)
+end
 ```
 
-`mean_eddy_viscosity`, `max_eddy_viscosity`, and `mean_sgs_dissipation` reduce
-over `MPI.COMM_WORLD`. Call them on every rank. Pass `global_reduce=false` for
-a local result that can be computed on a subset of ranks.
-
-```julia
-# Deadlocks at np > 1 — only rank 0 enters the collective.
-rank == 0 && @info "mean νₑ" mean_eddy_viscosity(model)
-
-# Correct: every rank reduces, one rank prints.
-ν̄ = mean_eddy_viscosity(model)
-rank == 0 && @info "mean νₑ" ν̄
-
-# Or opt out of the reduction entirely.
-rank == 0 && @info "local νₑ" mean_eddy_viscosity(model; global_reduce=false)
-```
-
-`get_eddy_viscosity(model)` returns this rank's slab for local array operations.
-
-A model sized to the global grid rejects mismatched local gradients.
-
-```
-DimensionMismatch: Gradient array 1 has size (16, 8), expected (16, 16)
-```
+The three statistics use `MPI.COMM_WORLD` by default. Calling one on
+only a subset of ranks can hang the job. Use `global_reduce=false`
+for a rank-local result. The array accessors always return local storage.
 
 ## Types
 
-### Abstract Types
-
-```julia
-abstract type SGSModel end
-abstract type EddyViscosityModel <: SGSModel end
+```@docs
+SGSModel
+EddyViscosityModel
 ```
+
+The two concrete models take keyword arguments. They share the first
+four keywords in the table.
+
+| Keyword | Default | Meaning |
+|:--|:--|:--|
+| `filter_width` | Required | Tuple of finite positive physical widths in coordinate order, one per axis |
+| `field_size` | Required | Tuple of positive local grid dimensions, matching the gradient arrays |
+| `architecture` | `CPU()` | Where the two model buffers are allocated |
+| `dtype` | Device default | Element type of the buffers and all input gradients, `Float32` on Metal and `Float64` by default elsewhere |
+| `C_s` | `0.17` | Finite, nonnegative Smagorinsky constant |
+| `C` | `1/12` | Finite, nonnegative AMD constant for both viscosity and diffusivity |
+| `clip_negative` | `true` | AMD only. Clip negative predictions of either coefficient to zero. |
+
+The compute methods support 2D and 3D. For `Float32` gradients on CPU,
+CUDA or AMDGPU, set `dtype=Float32` explicitly. The storage type follows
+the [architecture](../pages/les_models.md#les-architecture).
+GPU models can copy host gradients to the device. For stress and dissipation,
+supply the strain arrays on the same device as the viscosity.
 
 ### SmagorinskyModel
 
@@ -104,41 +109,8 @@ abstract type EddyViscosityModel <: SGSModel end
 SmagorinskyModel
 ```
 
-Classic Smagorinsky (1963) subgrid-scale model.
-
-**Type signature:**
-```text
-mutable struct SmagorinskyModel{T<:AbstractFloat, N,
-                                A<:AbstractArray{T, N},
-                                Arch<:AbstractArchitecture} <: EddyViscosityModel
-```
-
-The array parameter `A` is the type the model's internal buffers are stored in — an
-`Array{T,N}` on `CPU()`, a `CuArray` on `GPU()`.
-
-**Fields:**
-
-| Field | Type | Description |
-|-------|------|-------------|
-| `C_s` | `T` | Smagorinsky constant |
-| `filter_width` | `NTuple{N, T}` | Filter width (Δx, Δy, Δz) |
-| `effective_delta` | `T` | Effective Δ = (Δx Δy Δz)^(1/N) |
-| `eddy_viscosity` | `A` | νₑ field |
-| `strain_magnitude` | `A` | \|S̄\| field |
-| `field_size` | `NTuple{N, Int}` | Grid dimensions |
-| `architecture` | `Arch` | `CPU()` or `GPU()` |
-
-**Constructor:**
-
-```julia
-SmagorinskyModel(;
-    C_s = 0.17,
-    filter_width::NTuple{N, Real},
-    field_size::NTuple{N, Int},
-    dtype = Float64,
-    architecture = CPU()
-)
-```
+`model.effective_delta` stores the geometric mean of the widths,
+``(\prod_{k=1}^{N}\Delta_k)^{1/N}``, where `N` is the number of axes.
 
 ### AMDModel
 
@@ -146,280 +118,145 @@ SmagorinskyModel(;
 AMDModel
 ```
 
-Anisotropic Minimum Dissipation model (Rozema et al., 2015).
-
-**Type signature:**
-```text
-mutable struct AMDModel{T<:AbstractFloat, N,
-                        A<:AbstractArray{T, N},
-                        Arch<:AbstractArchitecture} <: EddyViscosityModel
-```
-
-**Fields:**
-
-| Field | Type | Description |
-|-------|------|-------------|
-| `C` | `T` | Poincaré constant |
-| `filter_width` | `NTuple{N, T}` | Anisotropic filter widths |
-| `filter_width_sq` | `NTuple{N, T}` | Δₖ² for each direction |
-| `eddy_viscosity` | `A` | νₑ field |
-| `eddy_diffusivity` | `A` | κₑ field (for scalars) |
-| `field_size` | `NTuple{N, Int}` | Grid dimensions |
-| `clip_negative` | `Bool` | Whether to clip νₑ < 0 |
-| `architecture` | `Arch` | `CPU()` or `GPU()` |
-
-**Constructor:**
-
-```julia
-AMDModel(;
-    C = 1/12,
-    filter_width::NTuple{N, Real},
-    field_size::NTuple{N, Int},
-    clip_negative = true,
-    dtype = Float64,
-    architecture = CPU()
-)
-```
-
----
+`model.filter_width_sq` stores the squared directional widths. The model
+has one diffusivity buffer. When you need several scalar diffusivities
+at once, copy the result of each call before computing the next one.
 
 ## Eddy Viscosity Computation
 
-### compute_eddy_viscosity!
+### `compute_eddy_viscosity!`
 
 ```@docs
 compute_eddy_viscosity!
 ```
 
-Compute eddy viscosity from velocity gradient components. The gradients are plain
-grid-space arrays of size `model.field_size`, passed in **component-major order**
-(all derivatives of `u`, then all of `v`, then all of `w`).
-
-**2D Signature:**
-```julia
-compute_eddy_viscosity!(model, ∂u∂x, ∂u∂y, ∂v∂x, ∂v∂y)
+```text
+compute_eddy_viscosity!(model, u_x, u_y, v_x, v_y)
+compute_eddy_viscosity!(model, u_x, u_y, u_z,
+                              v_x, v_y, v_z,
+                              w_x, w_y, w_z)
 ```
 
-**3D Signature:**
-```julia
-compute_eddy_viscosity!(model,
-    ∂u∂x, ∂u∂y, ∂u∂z,
-    ∂v∂x, ∂v∂y, ∂v∂z,
-    ∂w∂x, ∂w∂y, ∂w∂z
-)
-```
+Each gradient must have the same shape, storage order and element type as
+the output buffer. For an ``(x,z)`` domain use `(u_x, u_z, w_x, w_z)`.
+The model reads the gradient arrays and overwrites its own buffers.
 
-**Returns:** The eddy viscosity array `model.eddy_viscosity`
-
-### compute_eddy_diffusivity!
+### `compute_eddy_diffusivity!`
 
 ```@docs
 compute_eddy_diffusivity!
 ```
 
-Compute eddy diffusivity for scalar transport (AMD model only). The AMD diffusivity
-(Abkar, Bae & Moin 2016, eq. 2.7) is a full double contraction over the scaled-gradient
-direction *k* **and** every velocity component *i*:
-
-    κₑ† = -C · [ Σₖ Δₖ² (∂ₖuᵢ)(∂ₖb)(∂ᵢb) ] / [ (∂ₗb)(∂ₗb) ]
-
-Supply the full velocity gradient tensor (four components in 2D, nine in 3D)
-and every component of the scalar gradient.
-
-**2D Signature:**
-```julia
-compute_eddy_diffusivity!(model::AMDModel,
-    ∂u∂x, ∂u∂y,
-    ∂v∂x, ∂v∂y,
-    ∂b∂x, ∂b∂y
-)
+```text
+compute_eddy_diffusivity!(model, u_x, u_y, v_x, v_y, b_x, b_y)
+compute_eddy_diffusivity!(model, u_x, u_y, u_z,
+                                v_x, v_y, v_z,
+                                w_x, w_y, w_z,
+                                b_x, b_y, b_z)
 ```
 
-**3D Signature:**
-```julia
-compute_eddy_diffusivity!(model::AMDModel,
-    ∂u∂x, ∂u∂y, ∂u∂z,
-    ∂v∂x, ∂v∂y, ∂v∂z,
-    ∂w∂x, ∂w∂y, ∂w∂z,
-    ∂b∂x, ∂b∂y, ∂b∂z
-)
-```
-
-**Returns:** The eddy diffusivity array `model.eddy_diffusivity`
-
----
+The last two or three arguments are derivatives of the scalar `b`.
+See the [scalar closure](../pages/les_models.md#les-scalar-transport)
+for the contraction over velocity components and derivative directions.
 
 ## Subgrid Stress
 
-### compute_sgs_stress
+### `compute_sgs_stress`
 
 ```@docs
 compute_sgs_stress
 ```
 
-Compute deviatoric SGS stress tensor τᵢⱼ = -2 νₑ S̄ᵢⱼ.
-
-**2D Signature:**
 ```text
-compute_sgs_stress(model, S11, S12, S22) -> (τ11, τ12, τ22)
-```
-
-**3D Signature:**
-```text
+compute_sgs_stress(model, S11, S12, S22)
 compute_sgs_stress(model, S11, S12, S13, S22, S23, S33)
-    -> (τ11, τ12, τ13, τ22, τ23, τ33)
 ```
 
----
+Update the viscosity first. Supply the upper triangle of
+``\bar S_{ij}=(\partial_j \bar u_i+\partial_i \bar u_j)/2``.
+The stress excludes the isotropic pressure correction and molecular viscosity.
 
 ## Accessors
 
-### get_eddy_viscosity
+Viscosity and diffusivity accessors return the model's live arrays.
+Use `copy` to keep a snapshot across updates or a call to `reset!`.
+
+### `get_eddy_viscosity`
 
 ```@docs
 get_eddy_viscosity
 ```
 
-Return the current eddy viscosity field (an `Array` on `CPU()`, a `CuArray` on `GPU()`).
-
-```julia
-get_eddy_viscosity(model::EddyViscosityModel) -> A <: AbstractArray{T, N}
-```
-
-### get_eddy_diffusivity
+### `get_eddy_diffusivity`
 
 ```@docs
 get_eddy_diffusivity
 ```
 
-Return the current eddy diffusivity field (AMD only).
+A `SmagorinskyModel` has no scalar diffusivity buffer. Passing one to
+`get_eddy_diffusivity` raises `ArgumentError`.
 
-```julia
-get_eddy_diffusivity(model::AMDModel) -> A <: AbstractArray{T, N}
-```
-
-### get_filter_width
+### `get_filter_width`
 
 ```@docs
 get_filter_width
 ```
 
-Return the filter width tuple.
-
-```julia
-get_filter_width(model::EddyViscosityModel) -> NTuple{N, T}
-```
-
----
-
 ## Statistics
 
-### mean_eddy_viscosity
+### `mean_eddy_viscosity`
 
 ```@docs
 mean_eddy_viscosity
 ```
 
-Compute domain-averaged eddy viscosity.
-
-```julia
-mean_eddy_viscosity(model::EddyViscosityModel) -> T
-```
-
-### max_eddy_viscosity
+### `max_eddy_viscosity`
 
 ```@docs
 max_eddy_viscosity
 ```
 
-Return maximum eddy viscosity in the domain.
-
-```julia
-max_eddy_viscosity(model::EddyViscosityModel) -> T
-```
-
----
-
 ## Dissipation Rate
 
-### sgs_dissipation
+### `sgs_dissipation`
 
 ```@docs
 sgs_dissipation
 ```
 
-Compute the SGS dissipation rate field: εₛₛ = νₑ |S̄|²
-
-With `|S̄|² = 2 S̄ᵢⱼS̄ᵢⱼ` the factor of two is already included.
-
-```julia
-sgs_dissipation(model::EddyViscosityModel, strain_magnitude) -> A <: AbstractArray{T, N}
-```
-
-The natural argument is the strain magnitude the model just cached,
-`model.strain_magnitude` (Smagorinsky only — the AMD model does not cache one).
-
-### mean_sgs_dissipation
+### `mean_sgs_dissipation`
 
 ```@docs
 mean_sgs_dissipation
 ```
 
-Compute domain-averaged SGS dissipation rate.
-
-```julia
-mean_sgs_dissipation(model::EddyViscosityModel, strain_magnitude) -> T
-```
-
----
-
 ## Configuration
 
-### set_constant!
+All three operations return the model. After changing the constant or
+filter widths, call the compute methods again to update the coefficients.
+
+### `set_constant!`
 
 ```@docs
 set_constant!
 ```
 
-Update the model constant.
+The new constant must be finite and nonnegative.
 
-```julia
-set_constant!(model::SmagorinskyModel, C_s::Real)
-set_constant!(model::AMDModel, C::Real)
+### `set_filter_width!`
+
+```@docs
+set_filter_width!
 ```
 
-### reset!
+Supply a tuple with one finite positive entry per axis. The setter updates
+`effective_delta` for Smagorinsky and `filter_width_sq` for AMD.
 
-Reset eddy viscosity (and diffusivity for AMD) to zero.
+### `reset!`
 
-```julia
-reset!(model::EddyViscosityModel)
-reset!(model::AMDModel)  # Also resets eddy_diffusivity
+```@docs
+reset!(::EddyViscosityModel)
 ```
-
----
-
-## Exports
-
-```julia
-export SGSModel, EddyViscosityModel
-export SmagorinskyModel, AMDModel
-export compute_eddy_viscosity!, compute_eddy_diffusivity!
-export compute_sgs_stress
-export get_eddy_viscosity, get_eddy_diffusivity, get_filter_width
-export mean_eddy_viscosity, max_eddy_viscosity
-export reset!, set_constant!, set_filter_width!
-export sgs_dissipation, mean_sgs_dissipation
-```
-
-### Mutating a model
-
-`set_constant!(model, C)` and `set_filter_width!(model, Δ)` validate their argument and keep the
-cached derived quantities (`filter_width_sq`, `effective_delta`) in step. Assigning
-`model.filter_width` directly is also honoured — the kernels re-derive Δ² and the geometric-mean Δ
-on every call — but it leaves those cached fields reading stale, so prefer the setter.
-
----
 
 ## Index
 

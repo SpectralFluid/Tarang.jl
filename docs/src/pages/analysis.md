@@ -52,7 +52,9 @@ Adjust live settings through fields such as `cfl.max_dt`. The controller has
 no absolute minimum timestep.
 
 `threshold` keeps the current `dt` when a proposed relative change is small,
-allowing the implicit solver to reuse its factorization.
+allowing the implicit solver to reuse its factorization. After resizing a
+solution field, the next [CFL calculation](../api/analysis.md#compute_timestep)
+uses the new grid immediately.
 
 !!! warning "Advection only by default"
     With just `add_velocity!`, the returned `dt` accounts for **advection only**.

@@ -418,6 +418,8 @@ needs tau variables — see [Tau Method](../pages/tau_method.md).
 `dealias` controls the working resolution for nonlinear products. A factor of
 `3/2` resolves quadratic products before projection onto the original modes.
 Field squares written as `u^2` use the same projection as `u*u`.
+After `set_scales!`, the active grid sets the mode count for Fourier
+products. Dealiasing pads that grid temporarily and projects back to it.
 Any value `≤ 1` switches padding off on that axis.
 
 ```julia

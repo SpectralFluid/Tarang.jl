@@ -29,23 +29,16 @@ function get_forcing_real(forcing::StochasticForcing)
 end
 
 """
-    instantaneous_power(forcing::StochasticForcing, sol::AbstractArray)
+    instantaneous_power(forcing::StochasticForcing, sol)
 
-Compute instantaneous power input from the Parseval-normalized spectral pairing.
-Works on both CPU and GPU arrays.
+Pair a scalar field or its Fourier coefficients with the cached source using
+the configured injection metric. The result is power (work per unit time).
 
-This is the correlation between the solution and forcing at a given instant.
-For white noise forcing, the expected value depends on which solution is passed:
-- ⟨P⟩ = 0 if sol is the solution BEFORE the forcing was applied (independent)
-- ⟨P⟩ = ε if sol is the MIDPOINT (ψⁿ + ψⁿ⁺¹)/2
-- ⟨P⟩ = 2ε if sol is the solution AFTER forcing (includes full response)
-
-Note: For the Stratonovich-consistent time-averaged power over the timestep,
-use `work_stratonovich(forcing, sol) / forcing.dt` instead.
-
-## Returns
-
-Instantaneous power (energy per unit time).
+For the pure update `q_new = q_old + dt * F`, with `q_old` independent of
+the new draw, the expected power is zero at the start, ε at the midpoint
+and 2ε at the end. In a general evolution equation the other terms also
+affect the response. Use `work_stratonovich(forcing, q_new) / forcing.dt`
+for the midpoint estimate after saving the pre-step field.
 """
 function instantaneous_power(forcing::StochasticForcing{T, N}, sol::Union{ScalarField,AbstractArray{Complex{T}, N}}) where {T, N}
     return _diagnostic_inner_product(forcing, sol)
@@ -80,11 +73,12 @@ end
 # ============================================================================
 
 """
-    set_dt!(forcing::StochasticForcing, dt::Real)
+    set_dt!(forcing, dt)
 
-Update the timestep for Stratonovich scaling.
-
-Call this when dt changes (e.g., adaptive timestepping).
+Set the time step for manual generation of a Fourier or separable stochastic
+source. Changing the step size clears the cached draw so the next call to
+`generate_forcing!(forcing, t, 1)` uses the new `1 / sqrt(dt)` scaling.
+An initial value solver updates registered sources automatically.
 """
 function set_dt!(forcing::StochasticForcing{T, N, A, CA}, dt::Real) where {T, N, A, CA}
     new_dt = T(dt)
@@ -108,10 +102,10 @@ function set_dt!(forcing::SeparableStochasticForcing{T}, dt::Real) where T
 end
 
 """
-    reset_forcing!(forcing::StochasticForcing)
+    reset_forcing!(forcing)
 
-Reset the forcing cache, causing regeneration on next call.
-Works on both CPU and GPU.
+Clear the cached source and any stored pre-step field. The next call at
+substep 1 draws from the current random stream, even at the same time.
 """
 function reset_forcing!(forcing::StochasticForcing{T, N, A, CA}) where {T, N, A, CA}
     forcing.last_update_time = -Inf

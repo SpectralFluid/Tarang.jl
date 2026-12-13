@@ -56,6 +56,9 @@ set_coeff_data!(field, array)
 
 Use `get_grid_data` and `get_coeff_data` when the field is already in the
 requested layout. These accessors return the existing buffer directly.
+The solver reuses field storage. Use `copy(grid_data!(field))` to keep an
+independent snapshot and reacquire the buffer after stepping or
+[changing resolution](../pages/fields.md#Field-resolution).
 
 ### Layout Management
 

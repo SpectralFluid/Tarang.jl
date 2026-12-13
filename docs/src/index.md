@@ -44,8 +44,11 @@ run!(solver; stop_time=1.0)
 At `t = 1`, the peak temperature agrees with the exact value `exp(-0.01) ≈ 0.99004983`
 to a relative error of about `4e-12`.
 
-For a bounded domain, start with [2D heat diffusion](getting_started/first_steps.md)
-or [Rayleigh–Bénard convection](tutorials/ivp_2d_rbc.md).
+### Suggested learning path
+
+1. Follow [First Steps](getting_started/first_steps.md) to solve the 2D heat equation between a hot wall and a cold wall.
+2. Add fluid motion in [Rayleigh–Bénard convection](tutorials/ivp_2d_rbc.md) and see how no-slip [boundary conditions](tutorials/boundary_conditions.md) constrain the velocity.
+3. Use [Analysis and Output](tutorials/analysis_and_output.md) to track diagnostics, save NetCDF snapshots, and restart from a checkpoint.
 
 ## Problem Types
 
@@ -75,9 +78,8 @@ load `Metal` and use `GPU(backend=:metal)` with `Float32` on one MPI rank.
 ## Documentation
 
 - [Installation](getting_started/installation.md) and [Running with MPI](getting_started/running_with_mpi.md) cover workstation and cluster setup.
-- [Spectral bases](pages/bases.md), [boundary conditions](tutorials/boundary_conditions.md), and [time steppers](pages/timesteppers.md#Where-each-scheme-runs) cover discretization and execution support.
-- The [tutorial directory](tutorials/overview.md) and [example gallery](examples/gallery.md) include turbulence, convection, and stability problems.
-- [Analysis and output](tutorials/analysis_and_output.md) covers diagnostics, NetCDF files, and checkpoints.
+- [Spectral bases](pages/bases.md) and [time steppers](pages/timesteppers.md#Where-each-scheme-runs) cover discretization and execution support.
+- Browse the [example gallery](examples/gallery.md) or find a runnable file in the [script index](examples/index.md).
 
 The [stable manual](https://spectralfluid.github.io/Tarang.jl/stable/) follows tagged releases.
 The [development manual](https://spectralfluid.github.io/Tarang.jl/dev/) follows `main`.
@@ -94,4 +96,4 @@ The [development manual](https://spectralfluid.github.io/Tarang.jl/dev/) follows
 ```
 
 Tarang.jl uses the [MIT license](https://github.com/SpectralFluid/Tarang.jl/blob/main/LICENSE).
-See [Contributing](pages/contributing.md) for bug reports and pull requests.
+See [Contributing](https://github.com/SpectralFluid/Tarang.jl/blob/main/CONTRIBUTING.md) for bug reports and pull requests.

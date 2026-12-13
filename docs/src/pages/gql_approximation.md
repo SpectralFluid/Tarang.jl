@@ -1,530 +1,319 @@
 # Generalized Quasi-Linear (GQL) Approximation
 
-The generalized quasi-linear (GQL) approximation splits Fourier modes at
-wavenumber Λ. The cutoff determines which nonlinear interactions are retained.
+A jet can steer smaller eddies, and the eddies can push back on the jet.
+The generalized quasi-linear (GQL) approximation keeps both effects while
+simplifying how eddies interact with one another. You choose a cutoff `Λ`
+that separates long and short waves **along the jet**.
 
-**Reference:** Marston, Chini & Tobias (2016). ["Generalized Quasilinear Approximation: Application to Zonal Jets"](https://doi.org/10.1103/PhysRevLett.116.214501). *Phys. Rev. Lett.* 116, 214501.
+Tarang gives you two operations for building a GQL model.
 
-## Quick Start
+1. **Split the field** into low and high Fourier modes. Adding the two
+   parts recovers the original field exactly.
+2. **Project the nonlinear products** when you evaluate the right-hand
+   side of your equation. This step determines which interactions survive.
+   It is the only step that changes the dynamics.
 
-### Basic GQL Decomposition (4 lines of code)
+## Which modes belong to each group?
+
+Take `x` along the jet (the *zonal* direction). Tarang uses the first array
+dimension for `x`. On a periodic domain of length ``L_x``, Fourier mode
+``m`` has zonal wavenumber ``k_x = 2\pi m/L_x``. Its wave repeats
+``|m|`` times along `x`.
+
+- **Low (L)** modes satisfy ``|k_x| \leq \Lambda``. Tarang calls these `large`.
+- **High (H)** modes satisfy ``|k_x| > \Lambda``. Tarang calls these `small`.
+
+Every value of ``k_y`` and, in 3D, ``k_z`` is allowed in each group.
+The low modes therefore form a vertical strip in the Fourier plane.
+A blue circle marks a low mode and an orange square marks a high mode.
+
+![Fourier modes on a 13 by 13 grid. The low group grows from the central column at cutoff zero to five columns at cutoff two and all columns at cutoff six.](../assets/figures/gql/cutoff.svg)
+
+Each panel shows the same ``13 \times 13`` grid on a
+``2\pi \times 2\pi`` domain. Only the cutoff changes.
+
+- **Quasi-linear (QL), `Λ = 0`.** The low field is the average along `x`.
+  It can still vary with `y`. Eddies can drive this mean flow.
+- **GQL, `Λ = 2`.** Modes with ``k_x = 0, \pm1, \pm2`` join the low group.
+  The flow that steers the eddies can now vary along `x`.
+- **Fully nonlinear, `Λ = 6` on this grid.** Every mode is low, so all
+  resolved quadratic interactions survive the GQL projection.
+
+## Split a field into two waves
+
+Consider two waves with the same total wavenumber ``\sqrt{29}``. Follow a
+horizontal line across each panel. The first wave repeats twice along `x`,
+so it lies **on** the cutoff `Λ = 2` and belongs to L. The second repeats
+five times and belongs to H. All three panels use the same color scale.
+
+![The original field is the sum of two plane waves. The low component has wavevector (2, 5) and the high component has wavevector (5, 2).](../assets/figures/gql/split.svg)
 
 ```julia
-using Tarang
-using FFTW
+using Tarang, FFTW
 
-# 1. Create GQL decomposition: 64×64 grid, domain 2π×2π, cutoff |k| ≤ 4
-gql = GQLDecomposition((64, 64), (2π, 2π); Λ=4.0)
+N = 64
+x = 2π .* (0:N-1) ./ N
+a = [cos(2xi + 5yj) for xi in x, yj in x]
+b = [0.5cos(5xi + 2yj) for xi in x, yj in x]
+f = a + b
 
-# 2. Decompose your spectral field
-f = rand(64, 64) # replace with the current physical-space field
-f_hat = rfft(f)  # Your field in spectral space
-f_large, f_small = decompose!(gql, f_hat)
-
-# 3. Use in your simulation
-# f_large: large-scale modes (|k| ≤ Λ)
-# f_small: small-scale modes (|k| > Λ)
-```
-
-### Complete Working Example
-
-```julia
-using Tarang
-using FFTW
-
-# Domain setup
-Nx, Ny = 64, 64
-Lx, Ly = 2π, 2π
-x = range(0, Lx, length=Nx+1)[1:end-1]
-y = range(0, Ly, length=Ny+1)[1:end-1]
-
-# Create test field: large-scale + small-scale
-f = zeros(Nx, Ny)
-for j in 1:Ny, i in 1:Nx
-    # Large scale: k = 2
-    f[i,j] += sin(2*x[i]) * cos(2*y[j])
-    # Small scale: k = 10
-    f[i,j] += 0.3 * sin(10*x[i]) * cos(10*y[j])
-end
-
-# Create GQL decomposition with cutoff Λ = 5
-# This will separate k ≤ 5 (large) from k > 5 (small)
-gql = GQLDecomposition((Nx, Ny), (Lx, Ly); Λ=5.0)
-
-# Decompose
+gql = GQLDecomposition(size(f), (2π, 2π); Λ=2)
 f_hat = rfft(f)
-f_L_hat, f_S_hat = decompose!(gql, f_hat)
+lo, hi = decompose!(gql, f_hat)
+fL, fH = irfft(lo, N), irfft(hi, N)
 
-# Transform back to physical space
-f_large = irfft(f_L_hat, Nx)  # Contains only k=2 mode
-f_small = irfft(f_S_hat, Nx)  # Contains only k=10 mode
-
-# Verify
-println("Large-scale max: ", maximum(abs.(f_large)))  # ≈ 1.0
-println("Small-scale max: ", maximum(abs.(f_small)))  # ≈ 0.3
-println("f ≈ f_L + f_S: ", maximum(abs.(f - f_large - f_small)))  # ≈ 0
+@assert fL ≈ a && fH ≈ b
+@assert fL + fH ≈ f
+@assert count_large_modes(gql) == 192
+@assert count_small_modes(gql) == 1920
 ```
 
----
+The cutoff diagram shows positive and negative wavenumbers. For a real
+field, `rfft` stores only the nonnegative first-axis wavenumbers. Here the
+spectrum has size `(33, 64)`. Each of the three low values of ``k_x``
+(0, 1, 2) has 64 possible values of ``k_y``. That gives
+``3 \times 64 = 192`` stored low coefficients.
 
-## Understanding the GQL Approximation
+!!! note "Reusing a decomposition"
+    `decompose!` leaves `f_hat` intact and returns two work arrays. The next
+    `decompose!` on the same `gql` overwrites both. Use `copy(lo)` and
+    `copy(hi)` if you need them after splitting another field.
 
-### Scale Separation in Fourier Space
+Pass the **physical** size to `GQLDecomposition`. Use `(Lx,)` for a 1D
+domain and `(Lx, Ly)` for 2D or 3D. For a `Float32` field or a device
+array, pass `array_like=f` to match the work arrays to the input. The
+default real type is `Float64`.
 
-Decompose the field into large- and small-scale parts.
+## Which interactions survive?
 
-```
-f = f_L + f_S
-```
+Multiplying two Fourier waves adds their **signed** wavenumbers. For
+example, ``4+(-3)=1`` and ``4+3=7``. Even when both inputs are high, their
+product can feed a low mode. To decide whether to keep a contribution,
+check **both the input pair and the output**.
 
-where:
-- **f_L** = Large-scale (low wavenumber): modes with |k| ≤ Λ
-- **f_S** = Small-scale (high wavenumber): modes with |k| > Λ
+- Two inputs from the **same group** feed only L. This includes the
+  feedback of high modes on the low flow.
+- Inputs from **different groups** feed only H. This describes how the
+  low flow and the high modes interact to change the high field.
 
-```
-Wavenumber space (2D example):
-                    ky
-                    ↑
-                    │    Small-scale
-                    │      (|k| > Λ)
-            ────────┼────────
-           /        │        \
-          /    ┌────┼────┐    \
-         │     │    │    │     │
-    ─────┼─────┼────┼────┼─────┼───→ kx
-         │     │ Large   │     │
-          \    │ scale  │    /
-           \   └────────┘   /
-            ────────────────
-                    │
+![Signed zonal wavenumber sums at cutoff two. Low plus low and high plus high keep low outputs only. A mixed pair keeps high outputs only. Outlined results are discarded.](../assets/figures/gql/interactions.svg)
 
-    Inner circle: |k| ≤ Λ (Large-scale)
-    Outer region: |k| > Λ (Small-scale)
-```
+Each number is a signed ``k_x`` at `Λ = 2`. Filled results survive.
+Outlined results are omitted for that input pair. Other pairs can still
+feed the same output mode.
 
-### The GQL Hierarchy
+The bottom row shows what GQL adds to QL. At `Λ = 0`, the mean has
+``k_x=0``, so interacting with it leaves an eddy's zonal wavenumber
+unchanged. At `Λ = 2`, a long wave with ``k_x=2`` can couple two eddies
+with ``k_x=3`` and ``k_x=5`` through ``3+2=5``.
 
-The cutoff controls the approximation.
-
-| Λ Value | Name | Nonlinear Terms | Cost | Accuracy |
-|---------|------|-----------------|------|----------|
-| Λ = 0 | **QL** (Quasi-Linear) | Only NL(f_L, f_L) | Cheapest | Lowest |
-| 0 < Λ < k_max | **GQL** | NL(f_L, f_L) + NL(f_S, f_S) projected to L | Intermediate | Better |
-| Λ = k_max | **Full NL** | All terms | Most expensive | Exact |
-
-### GQL Equations
-
-For a generic nonlinear PDE `∂f/∂t = NL(f, f) + L(f)`:
-
-**Large-scale equation:**
-
-```
-∂f_L/∂t = NL(f_L, f_L) + P_L[NL(f_S, f_S)] + L(f_L)
-                         ↑ eddy feedback
-```
-
-**Small-scale equation:**
-
-```
-∂f_S/∂t = NL(f_L, f_S) + NL(f_S, f_L) + L(f_S)
-          ↑ linear in f_S (no f_S self-interaction!)
-```
-
-The small-scale equation omits small–small interactions that would feed small scales.
-
----
-
-## API Reference
-
-### GQLDecomposition
-
-Pure wavenumber decomposition without temporal filtering.
+Try the middle row with two real cosines. Their product is
+``\tfrac12\cos(x) + \tfrac12\cos(7x)``. The high–high interaction keeps
+only the first term.
 
 ```julia
-# Constructor
-gql = GQLDecomposition(field_size, domain_size; Λ, dtype=Float64)
+using Tarang, FFTW
 
-# Arguments:
-#   field_size  - Physical space size, e.g., (Nx, Ny) or (Nx, Ny, Nz)
-#   domain_size - Horizontal domain size, e.g., (Lx, Ly)
-#   Λ           - Cutoff wavenumber
-#   dtype       - Element type (default: Float64)
+N = 32
+x = 2π .* (0:N-1) ./ N
+gql = GQLDecomposition((N,), (2π,); Λ=2)
+product_hat = rfft(cos.(4 .* x) .* cos.(3 .* x))
+project_large!(gql, product_hat)
+@assert irfft(product_hat, N) ≈ 0.5 .* cos.(x)
 ```
 
-#### Methods
+`project_large!` zeros the high coefficients in its argument.
+`project_small!` zeros the low ones. Both modify and return the input array.
 
-| Function | Description |
-|----------|-------------|
-| `decompose!(gql, f_hat)` | Split into (f_large, f_small) |
-| `project_large!(gql, f_hat)` | Zero out k > Λ (in-place) |
-| `project_small!(gql, f_hat)` | Zero out k ≤ Λ (in-place) |
-| `get_cutoff(gql)` | Get current Λ |
-| `set_cutoff!(gql, Λ_new)` | Change Λ (rebuilds mask) |
-| `count_large_modes(gql)` | Number of large-scale modes |
-| `count_small_modes(gql)` | Number of small-scale modes |
+### From products to equations
 
-#### Example: In-place Projection
+Write the full equation as ``\partial_t f = D f + B(f,f)``, where ``D``
+is linear and ``B`` is bilinear, such as advection. Let ``P_L`` and
+``P_H`` denote the two projections. If ``D`` preserves the two groups,
+[Marston, Chini and Tobias (2016)](https://doi.org/10.1103/PhysRevLett.116.214501)
+give the following GQL equations.
 
-```julia
-# Instead of decompose!, you can project in-place
-f_hat = rfft(f)
-
-# Option 1: Get both components
-f_L, f_S = decompose!(gql, f_hat)
-
-# Option 2: Project in-place (modifies f_hat)
-f_hat_copy = copy(f_hat)
-project_large!(gql, f_hat_copy)  # Now contains only modes with k ≤ Λ
+```math
+\begin{aligned}
+\partial_t f_L &= D f_L + P_L\big[B(f_L,f_L) + B(f_H,f_H)\big], \\
+\partial_t f_H &= D f_H + P_H\big[B(f_L,f_H) + B(f_H,f_L)\big].
+\end{aligned}
 ```
 
----
+For a given low field, the second equation is **linear in the high field**.
+That is the sense in which the dynamics are quasi-linear. The first
+equation still allows the high field to change the low field. If a linear
+term couples the groups, apply each projection to the full linear tendency
+``Df``. Split any external forcing with the same projections.
 
-### GQLWaveMeanSystem
+## Evolve vorticity on a β-plane
 
-Combined GQL decomposition with temporal filtering for wave-mean flow analysis.
+This example advances a periodic flow for 100 steps. At each stage of
+the time step, solve ``\nabla^2\psi = \zeta`` for the streamfunction ``\psi``
+from the vorticity ``\zeta``. The velocity is
+``(u,v)=(-\partial_y\psi,\partial_x\psi)``. The full equation is
 
-```julia
-# Constructor
-sys = GQLWaveMeanSystem(field_size, domain_size; Λ, α, horizontal_dims=(1,2), dtype=Float64)
-
-# Arguments:
-#   field_size      - Physical space size
-#   domain_size     - Horizontal domain size
-#   Λ               - GQL wavenumber cutoff
-#   α               - Temporal filter parameter (1/averaging_time)
-#   horizontal_dims - Dimensions for horizontal averaging
+```math
+\partial_t\zeta =
+-\underbrace{(u\,\partial_x\zeta + v\,\partial_y\zeta)}_{\text{advection}}
+- \beta v + \nu\nabla^2\zeta .
 ```
 
-#### Methods
-
-| Function | Description |
-|----------|-------------|
-| `add_field!(sys, :u)` | Register field for decomposition |
-| `add_flux!(sys, :uw)` | Register flux product ⟨u'w'⟩ |
-| `update!(sys, fields_hat, fields_phys, dt)` | Update decomposition and filters |
-| `get_large(sys, :u)` | Large-scale spectral component |
-| `get_small(sys, :u)` | Small-scale spectral component |
-| `get_mean(sys, :u)` | Time-filtered mean profile (1D) |
-| `get_flux(sys, :uw)` | Filtered wave flux profile |
-| `get_cutoff(sys)` | Get Λ |
-| `set_cutoff!(sys, Λ_new)` | Change Λ |
-
-Pass the full physical fields in `fields_phys` and their `rfft(field)` transforms
-over all dimensions in `fields_hat`. The system computes inverse transforms of
-the small-scale spectra internally for wave stresses; mean profiles use the full
-physical fields. Each update uses the supplied `dt`, including when it changes.
-
----
-
-## Complete GQL Simulation Example
-
-### 2D Barotropic Vorticity (β-plane)
+Only advection is quadratic. In `rhs`, split vorticity once and compute
+the velocity and gradients of each part. Project the two sums of products
+**after** transforming them back to Fourier space. The planetary vorticity
+gradient ``\beta`` and viscosity ``\nu`` act on the whole spectrum.
 
 ```julia
-using Tarang
-using FFTW
-using LinearAlgebra
-using Statistics: mean
+using Tarang, FFTW
 
-# ============================================================================
-# GQL simulation of 2D turbulence with β-effect (zonal jet formation)
-# ============================================================================
+function simulate(Λ; N=48, β=5.0, ν=1e-3, dt=0.005, nsteps=100)
+    x = 2π .* (0:N-1) ./ N
+    kx = reshape(collect(rfftfreq(N, N)), :, 1)
+    ky = reshape(collect(fftfreq(N, N)), 1, :)
+    ksq = kx.^2 .+ ky.^2
+    invksq = map(s -> iszero(s) ? 0.0 : inv(s), ksq)
 
-# Grid
-Nx, Ny = 128, 128
-Lx, Ly = 2π, 2π
-dx, dy = Lx/Nx, Ly/Ny
+    # Dealias quadratic products and enforce zero mean vorticity.
+    keep = (abs.(kx) .< N/3) .& (abs.(ky) .< N/3)
+    keep[1, 1] = false
+    ζ = [cos(2xi + 3yj) + 0.6cos(xi - yj) +
+         0.5cos(5xi - 2yj) + 0.4sin(4xi + yj) for xi in x, yj in x]
+    z = keep .* rfft(ζ)
+    gql = GQLDecomposition(size(ζ), (2π, 2π); Λ)
 
-# Wavenumbers
-kx = rfftfreq(Nx, 2π/dx)
-ky = fftfreq(Ny, 2π/dy)
-KX = [kx[i] for i in 1:length(kx), j in 1:Ny]
-KY = [ky[j] for i in 1:length(kx), j in 1:Ny]
-K2 = KX.^2 .+ KY.^2
-K2[1,1] = 1  # Avoid division by zero
-
-# Physical parameters
-β = 10.0     # β-effect (planetary vorticity gradient)
-ν = 1e-4     # Viscosity
-dt = 0.001
-nsteps = 1000  # quick documentation run; increase for long-time jet statistics
-
-# GQL setup: cutoff at Λ = 4 (only large scales interact nonlinearly)
-Λ = 4.0
-gql = GQLDecomposition((Nx, Ny), (Lx, Ly); Λ=Λ)
-
-println("GQL cutoff Λ = ", Λ)
-println("Large-scale modes: ", count_large_modes(gql))
-println("Small-scale modes: ", count_small_modes(gql))
-
-# Initial condition: small random perturbation
-ζ = 0.1 * randn(Nx, Ny)
-ζ_hat = rfft(ζ)
-
-# Preallocate
-ψ_hat = similar(ζ_hat)
-u_hat = similar(ζ_hat)
-v_hat = similar(ζ_hat)
-NL_hat = similar(ζ_hat)
-
-# Time stepping (RK4)
-function compute_rhs!(rhs, ζ_hat, gql, K2, KX, KY, β, ν)
-    # Stream function: ψ = -ζ/k²
-    @. ψ_hat = -ζ_hat / K2
-
-    # Velocity: u = -∂ψ/∂y, v = ∂ψ/∂x
-    @. u_hat = -im * KY * ψ_hat
-    @. v_hat =  im * KX * ψ_hat
-
-    # Transform to physical space
-    ζ = irfft(ζ_hat, Nx)
-    u = irfft(u_hat, Nx)
-    v = irfft(v_hat, Nx)
-
-    # ========================================
-    # GQL APPROXIMATION: Decompose velocity
-    # ========================================
-    u_hat_full = rfft(u)
-    v_hat_full = rfft(v)
-
-    # Large-scale velocity
-    u_L_hat, u_S_hat = decompose!(gql, u_hat_full)
-    u_L = irfft(copy(u_L_hat), Nx)
-
-    v_L_hat, v_S_hat = decompose!(gql, v_hat_full)
-    v_L = irfft(copy(v_L_hat), Nx)
-
-    # Small-scale velocity
-    u_S = irfft(copy(u_S_hat), Nx)
-    v_S = irfft(copy(v_S_hat), Nx)
-
-    # Vorticity decomposition
-    ζ_L_hat, ζ_S_hat = decompose!(gql, copy(ζ_hat))
-    ζ_L = irfft(copy(ζ_L_hat), Nx)
-    ζ_S = irfft(copy(ζ_S_hat), Nx)
-
-    # ========================================
-    # GQL Nonlinear terms
-    # ========================================
-    # Large-scale: NL(u_L, ζ_L) + project_L(NL(u_S, ζ_S))
-    NL_LL = u_L .* irfft(im * KX .* ζ_L_hat, Nx) .+
-            v_L .* irfft(im * KY .* ζ_L_hat, Nx)
-
-    NL_SS = u_S .* irfft(im * KX .* ζ_S_hat, Nx) .+
-            v_S .* irfft(im * KY .* ζ_S_hat, Nx)
-    NL_SS_hat = rfft(NL_SS)
-    project_large!(gql, NL_SS_hat)  # Keep only |k| ≤ Λ
-
-    # Small-scale: NL(u_L, ζ_S) + NL(u_S, ζ_L)  [NO NL(u_S, ζ_S)]
-    NL_LS = u_L .* irfft(im * KX .* ζ_S_hat, Nx) .+
-            v_L .* irfft(im * KY .* ζ_S_hat, Nx)
-    NL_SL = u_S .* irfft(im * KX .* ζ_L_hat, Nx) .+
-            v_S .* irfft(im * KY .* ζ_L_hat, Nx)
-
-    # Combine
-    NL_large = rfft(NL_LL) .+ NL_SS_hat
-    NL_small = rfft(NL_LS .+ NL_SL)
-
-    # Total advection (GQL)
-    @. NL_hat = NL_large + NL_small
-
-    # RHS: -u·∇ζ - βv + ν∇²ζ
-    @. rhs = -NL_hat - β * im * KX * ψ_hat - ν * K2 * ζ_hat
-end
-
-# Main time loop
-k1, k2, k3, k4 = similar(ζ_hat), similar(ζ_hat), similar(ζ_hat), similar(ζ_hat)
-ζ_tmp = similar(ζ_hat)
-
-for step in 1:nsteps
-    # RK4 stages
-    compute_rhs!(k1, ζ_hat, gql, K2, KX, KY, β, ν)
-    @. ζ_tmp = ζ_hat + 0.5*dt*k1
-    compute_rhs!(k2, ζ_tmp, gql, K2, KX, KY, β, ν)
-    @. ζ_tmp = ζ_hat + 0.5*dt*k2
-    compute_rhs!(k3, ζ_tmp, gql, K2, KX, KY, β, ν)
-    @. ζ_tmp = ζ_hat + dt*k3
-    compute_rhs!(k4, ζ_tmp, gql, K2, KX, KY, β, ν)
-
-    @. ζ_hat = ζ_hat + (dt/6) * (k1 + 2*k2 + 2*k3 + k4)
-
-    # Diagnostics
-    if step % 1000 == 0
-        ζ = irfft(ζ_hat, Nx)
-        enstrophy = sum(ζ.^2) * dx * dy / (Lx * Ly)
-
-        # Zonal mean (x-average)
-        u = irfft(-im * KY .* (-ζ_hat ./ K2), Nx)
-        u_zonal = vec(mean(u, dims=1))
-
-        println("Step $step: Enstrophy = $(round(enstrophy, digits=4)), max|u_zonal| = $(round(maximum(abs.(u_zonal)), digits=4))")
+    function fields(q)
+        ψ = -invksq .* q
+        return (u  = irfft(-im .* ky .* ψ, N),
+                v  = irfft( im .* kx .* ψ, N),
+                zx = irfft( im .* kx .* q, N),
+                zy = irfft( im .* ky .* q, N))
     end
+    advect(a, b) = a.u .* b.zx .+ a.v .* b.zy
+
+    function rhs(q)
+        lo, hi = decompose!(gql, q)
+        L, H = fields(lo), fields(hi)
+        low  = project_large!(gql, rfft(advect(L, L) + advect(H, H)))
+        high = project_small!(gql, rfft(advect(L, H) + advect(H, L)))
+        return @. keep * (-low - high + im * β * kx * invksq * q - ν * ksq * q)
+    end
+
+    enstrophy(q) = sum(abs2, irfft(q, N)) / (2 * N^2)
+    initial = enstrophy(z)
+    for _ in 1:nsteps
+        k1 = rhs(z)
+        k2 = rhs(z + (dt/2) * k1)
+        k3 = rhs(z + (dt/2) * k2)
+        k4 = rhs(z + dt * k3)
+        z += (dt/6) * (k1 + 2*k2 + 2*k3 + k4)
+    end
+    return initial, enstrophy(z)
 end
+
+Z0, Z1 = simulate(2)
+@show Z0 Z1
+@assert 0 < Z1 < Z0
 ```
 
----
+Enstrophy is half the spatial mean of ``\zeta^2``. With the settings above
+it falls from **0.4425** to about **0.436578** by ``t=0.5`` because of
+viscosity. Try `simulate(2; ν=0)`. The two values should then agree to
+within ``10^{-9}``.
 
-## Combining GQL with Wave-Mean Decomposition
+The `keep` mask applies the two-thirds rule to the initial state and every
+tendency. It prevents unresolved products from appearing at the wrong
+wavenumbers on a finite grid (*aliasing*). You still need this step when
+using GQL.
 
-For problems with clear wave-mean separation (e.g., internal waves + zonal flow):
+### Choose a cutoff
+
+On a domain of length ``L_x``, set ``\Lambda = 2\pi m/L_x`` to include
+up to ``m`` cycles along `x` in L. For example, `Λ = 2` includes two
+cycles when `Lx = 2π` and four when `Lx = 4π`.
+
+Compare `simulate(0)`, `simulate(2)` and `simulate(Inf)` with the same
+grid and time step. The last run keeps every interaction allowed by
+`keep`. For a jet study, compare the time-averaged jet profile or eddy
+flux across several cutoffs. Similar total enstrophy alone can hide
+different flow patterns. A smaller cutoff still uses full-sized FFTs
+in this example.
+
+Use `get_cutoff(gql)` to read the current cutoff. Changing it with
+`set_cutoff!(gql, Λ_new)` rebuilds the mask. Call `decompose!` again to
+refresh the two fields.
+
+## Measure the wave flux
+
+Use `GQLWaveMeanSystem` to analyze fields from a simulation. Its spatial
+cutoff `Λ` selects the high modes. Its temporal cutoff `α` controls how
+quickly a second-order Butterworth filter responds to changes in a profile.
+A smaller positive `α` smooths the profile over a longer time.
+
+For a simple check, take ``u=2+\cos x+\cos(4x)`` and ``w=\cos(4x)``.
+At `Λ = 2` the high parts are both ``\cos(4x)``, so the average of
+``u_H w_H`` along `x` is ``1/2``. At `Λ = 4` this wave moves into L and
+the flux vanishes. The mean of the full `u` stays at 2 in both cases.
 
 ```julia
-using Tarang
-using FFTW
+using Tarang, FFTW
 
-# Small synthetic domain (replace these arrays with fields from your PDE solver)
-Nx, Ny, Nz = 16, 16, 8
-Lx, Ly = 2π, 2π
-dt = 0.01
+function wave_profiles(Λ)
+    Nx, Ny = 16, 8
+    x = 2π .* (0:Nx-1) ./ Nx
+    u = [2 + cos(xi) + cos(4xi) for xi in x, j in 1:Ny]
+    w = [cos(4xi) for xi in x, j in 1:Ny]
+    physical = Dict(:u => u, :w => w)
+    spectra = Dict(:u => rfft(u), :w => rfft(w))
 
-# Combined system: GQL (Λ=4) + temporal filter (α=0.1)
-sys = GQLWaveMeanSystem((Nx, Ny, Nz), (Lx, Ly); Λ=4.0, α=0.1)
+    sys = GQLWaveMeanSystem(size(u), (2π, 2π); Λ, α=2.0)
+    add_field!(sys, :u)
+    add_field!(sys, :w)
+    add_flux!(sys, :uw)
 
-# Register fields
-add_field!(sys, :u)
-add_field!(sys, :v)
-add_field!(sys, :w)
-add_field!(sys, :b)
-
-# Register fluxes for Reynolds stress
-add_flux!(sys, :uw)  # ⟨u'w'⟩
-add_flux!(sys, :vw)  # ⟨v'w'⟩
-add_flux!(sys, :wb)  # ⟨w'b'⟩
-
-# Physical and spectral fields supplied by the simulation
-fields_phys = Dict(name => rand(Nx, Ny, Nz) for name in (:u, :v, :w, :b))
-fields_hat = Dict(name => rfft(field) for (name, field) in fields_phys)
-
-# Time loop (a PDE solver would refresh both dictionaries before each update)
-for step in 1:10
-    # Update GQL + temporal filtering
-    update!(sys, fields_hat, fields_phys, dt)
-
-    # Access decomposed fields
-    u_L = get_large(sys, :u)      # Large-scale (|k| ≤ Λ) in spectral space
-    u_S = get_small(sys, :u)      # Small-scale (|k| > Λ) in spectral space
-    u_mean = get_mean(sys, :u)    # Time-filtered horizontal mean ū(z)
-
-    # Access filtered Reynolds stress
-    R_uw = get_flux(sys, :uw)     # ⟨u'w'⟩(z) profile
-    R_wb = get_flux(sys, :wb)     # ⟨w'b'⟩(z) profile
-
-    # Use for forcing in mean equations:
-    # ∂ū/∂t = ... - ∂⟨u'w'⟩/∂z
-    # ∂b̄/∂t = ... - ∂⟨w'b'⟩/∂z
+    # Repeat a steady sample while the filters settle from zero.
+    for _ in 1:200
+        update!(sys, spectra, physical, 0.1)
+    end
+    @assert get_large(sys, :u) + get_small(sys, :u) ≈ spectra[:u]
+    @assert get_mean(sys, :u) ≈ fill(2.0, Ny)
+    return get_flux(sys, :uw)
 end
+
+@assert wave_profiles(2) ≈ fill(0.5, 8)
+@assert maximum(abs, wave_profiles(4)) < 1e-12
 ```
 
----
+In a simulation, supply matching fields and their all-axis `rfft` spectra
+at each sample, along with the elapsed time `dt`. The physical-only call
+`update!(sys, physical, dt)` skips the spectral split. Use the four-argument
+call above for GQL fluxes.
 
-## Choosing the Cutoff Λ
+| Quantity | What the call returns |
+|:--|:--|
+| `get_large(sys, :u)` and `get_small(sys, :u)` | Cached low and high spectra from the latest split |
+| `get_mean(sys, :u)` | Time-filtered horizontal average of the full physical field |
+| `get_flux(sys, :uw)` | Time-filtered horizontal average of the product of the two high fields in physical space |
 
-### Guidelines
+The horizontal average runs over dimension 1 in 2D and dimensions 1 and 2
+in 3D by default. Use `horizontal_dims` to choose the averaging axes,
+leaving one axis for the profile. Changing `Λ` with `set_cutoff!(sys, Λ)`
+preserves the filter history. The example starts a fresh system for each
+cutoff so the two measurements are independent.
 
-| Application | Suggested Λ | Rationale |
-|-------------|-------------|-----------|
-| Zonal jets (β-plane) | 2-6 | Capture jet scale, parameterize eddies |
-| Convection | 4-10 | Large convective cells are "mean" |
-| Shear flow | 1-4 | Mean shear + harmonics |
-| Testing QL validity | 0 then increase | Compare QL → GQL → NL |
+## Figures and further reading
 
-### Diagnostic: Mode Count
+Download the [cutoff diagram](../assets/figures/gql/cutoff.png),
+[field split](../assets/figures/gql/split.png) or
+[interaction diagram](../assets/figures/gql/interactions.png) as a PNG.
+To regenerate the figures from the repository root, run
 
-```julia
-gql = GQLDecomposition((128, 128), (2π, 2π); Λ=4.0)
-
-n_large = count_large_modes(gql)
-n_small = count_small_modes(gql)
-n_total = n_large + n_small
-
-println("Large-scale modes: $n_large ($(round(100*n_large/n_total, digits=1))%)")
-println("Small-scale modes: $n_small ($(round(100*n_small/n_total, digits=1))%)")
-
-# Typical output for Λ=4:
-# Large-scale modes: 49 (0.6%)
-# Small-scale modes: 8143 (99.4%)
+```bash
+julia --project=docs/figures -e 'using Pkg; Pkg.develop(path="."); Pkg.instantiate()'
+julia --project=docs/figures docs/figures/gql.jl
 ```
 
-### Sweeping Λ to Test Convergence
-
-```julia
-# Test GQL accuracy by varying Λ
-for Λ in [0, 2, 4, 8, 16, Inf]
-    gql = GQLDecomposition((64, 64), (2π, 2π); Λ=Λ)
-    # Run simulation...
-    # Compare statistics (energy, enstrophy, mean profiles)
-end
-```
-
----
-
-## Performance Considerations
-
-### Memory
-
-| System | Arrays per Field | Notes |
-|--------|------------------|-------|
-| `GQLDecomposition` | 2 complex | f_large, f_small work arrays |
-| `GQLWaveMeanSystem` | 2 complex + 3 real | Plus temporal filter storage |
-
-### Computational Cost
-
-Applying the mask costs O(N) per field. FFTs dominate at O(N log N).
-
-### Optimization Tips
-
-1. **Reuse FFT plans**: Pre-compute `plan_rfft` and `plan_irfft`
-2. **In-place operations**: Use `project_large!` instead of `decompose!` when possible
-3. **Batch updates**: Update all fields before computing fluxes
-
----
-
-## Theory: Why GQL Works
-
-### The Eddy-Mean Decomposition
-
-Traditional Reynolds decomposition: `f = f̄ + f'`
-
-GQL generalizes this to spectral space:
-- **f_L** contains the "mean" (but can include some wave structure)
-- **f_S** contains the "eddies" (high-k fluctuations)
-
-### Scale Interactions
-
-The nonlinear term `NL(f, f)` produces wavenumber triads (k₁, k₂, k₃) where k₁ + k₂ = k₃.
-
-GQL assumption: **Small-scale self-interactions** `NL(f_S, f_S)` that stay in the small scales can be neglected.
-
-This is valid when:
-1. Small scales are "slaved" to large scales
-2. Energy cascade is local (not inverse cascade dominated)
-3. Scale separation exists
-
-### When GQL Fails
-
-GQL may not capture:
-- Strong inverse cascades (2D turbulence without β)
-- Intermittency and extreme events
-- Small-scale instabilities
-
-Compare GQL results with a fully nonlinear run at the same resolution.
-
----
-
-## References
-
-1. Marston, Chini & Tobias (2016). "Generalized Quasilinear Approximation: Application to Zonal Jets". *Phys. Rev. Lett.* 116, 214501.
-
-2. Tobias & Marston (2017). "Three-dimensional rotating Couette flow via the generalised quasilinear approximation". *J. Fluid Mech.* 810, 412-428.
-
-3. Marston, Chini & Tobias (2019). "Generalized Quasilinear Approximation of the Interaction of Convection and Mean Flows". *Proc. R. Soc. A* 474, 20180422.
-
-4. Constantinou & Parker (2018). "Magnetic suppression of zonal flows on a beta plane". *Astrophys. J.* 863, 46.
-
----
-
-## See Also
-
-- [Temporal Filters](temporal_filters.md) - Time-domain filtering for wave-mean separation
-- [LES Models](les_models.md) - Subgrid-scale modeling (alternative to GQL)
-- [Stochastic Forcing](stochastic_forcing.md) - Adding stochastic terms to equations
+- [Marston, Chini and Tobias (2016)](https://arxiv.org/pdf/1601.06720#page=2) give the projection rules in equations 2–4 and illustrate the interactions in figure 1.
+- [Tobias and Marston (2017)](https://doi.org/10.1017/jfm.2016.727) apply GQL to rotating Couette flow.
+- [Tobias, Oishi and Marston (2018)](https://doi.org/10.1098/rspa.2018.0422) examine convection in a rotating annulus.
+- See [Temporal Filters](temporal_filters.md) for time averaging and the [quasi-geostrophic turbulence tutorial](../tutorials/qg_turbulence.md) for a forced flow.

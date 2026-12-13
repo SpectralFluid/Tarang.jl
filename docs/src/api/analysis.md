@@ -73,8 +73,10 @@ Call `compute_timestep` in a manual loop. `run!` calls it when given `cfl=`.
 dt = compute_timestep(cfl)
 ```
 
-**Returns**: Adaptive timestep satisfying the CFL condition, after `max_dt`, `max_change`/`min_change`
-and the `threshold` hysteresis have been applied.
+The controller reuses its current timestep between scheduled calculations.
+After a [solver grid change](../pages/fields.md#Field-resolution), the first
+call recomputes the limit on the new grid. It bypasses `cadence`, `threshold`,
+`min_change`, and `max_change` for that calculation. `max_dt` still applies.
 
 **Example** — the canonical form, letting `run!` drive the loop:
 

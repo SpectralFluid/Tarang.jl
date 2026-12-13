@@ -52,7 +52,8 @@ solver.dt                 # Current timestep
 solver.sim_time           # Current simulation time
 solver.iteration          # Current iteration number
 solver.state              # Vector{ScalarField} — the solution fields
-solver.rhs_plan           # Compiled RHS plan (see below)
+solver.execution_plan     # Backend, distribution, spectral structure, and assembly flags
+solver.rhs_plan           # Lazy RHS plan, or nothing when unavailable
 solver.performance_stats  # total_time, total_steps, total_solves, avg_step_time
 ```
 
@@ -64,8 +65,7 @@ solver.performance_stats  # total_time, total_steps, total_solves, avg_step_time
 registered output and checkpoints.
 
 ```julia
-# Handlers created with the SOLVER auto-register; run! writes them every step
-# (at their own sim_dt/iter cadence) and closes them at the end.
+# run! checks registered handlers each step and writes when a snapshot is due.
 snap = add_file_handler("output/snap", solver; sim_dt=0.5)
 add_task!(snap, u; name="u")
 
@@ -119,6 +119,12 @@ step!(solver)           # Use solver.dt
 step!(solver, dt)       # Use specified dt
 ```
 
+After a successful step, `step!` updates temporal filters and checks scheduled
+checkpoints. In a manual loop, call `process!(handler)` for a NetCDF handler
+attached to the solver.
+`run!` processes the handlers automatically, runs callbacks, then checks
+scheduled checkpoints. See [solver setup and time stepping](../pages/solvers.md#Solver-setup-and-time-stepping).
+
 #### proceed
 
 `proceed` compares simulation time, iteration, and wall time with the
@@ -153,9 +159,9 @@ RHS. MPI and GPU solvers reject it during construction.
 ```julia
 solver = InitialValueSolver(problem, RK222(); dt=1e-3)
 
-solver.rhs_plan.is_compiled   # true  ⇒ fast path
-                              # false ⇒ interpreted fallback
-diagnose(solver)              # reports the same, with the rest of the setup
+plan = solver.rhs_plan
+compiled = plan !== nothing && plan.is_compiled
+diagnose(solver)              # reports compilation status and solver settings
 ```
 
 !!! note "RHS fallback"

@@ -149,6 +149,7 @@ const TEST_FILES = [
     "test_slab_io.jl",                        # NetCDF slab index math + serial file round-trip
     "test_run_pickup.jl",
     "test_solver_and_boundary_review.jl",
+    "test_solver_grid_consistency.jl",
     "test_checkpoint_restart.jl",             # save_field/load_field! + solver save_state/load_state!
     "test_gpu_checkpoint_staging.jl",         # checkpoint load uploads to device storage (JLArray, no GPU needed)
     "test_gpu_output_parity_jlarray.jl",      # CPU vs device NetCDF files must be bit-identical across grid/scales/postprocess/expression/coeff-layout tasks over 3 records — device output coverage was 1-D, grid-layout, single-record

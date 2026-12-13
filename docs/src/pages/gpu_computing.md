@@ -147,9 +147,6 @@ unknowns once on the host, pins them, and factors the mode on the device. This
 matches the CPU solution for a consistent right-hand side. The GPU skips the
 consistency check. Other singularities raise a factorization error.
 
-CPU tests exercise timestepper dispatch with JLArray-backed device arrays.
-Hardware runners check the vendor libraries. [Testing](testing.md#Testing-GPU-paths-without-a-GPU)
-
 Linear GPU boundary-value solves select the field's device solver automatically.
 Their right-hand side and solution buffers stay on the field's device backend.
 An explicit solver selection is also supported:

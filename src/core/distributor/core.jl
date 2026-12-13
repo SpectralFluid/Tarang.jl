@@ -88,6 +88,8 @@ mutable struct Distributor
 
     # Nonlinear term evaluator (lazily initialized by nonlinear.jl)
     nonlinear_evaluator::Union{Nothing, AbstractNonlinearEvaluator}
+    # All evaluators on this distributor share its local pencil scratch and FFT plans.
+    padded_product_workspaces::Dict{Tuple, Any}
 
     # GPU-specific caches
     gpu_fft_plans::Dict{Tuple, Any}  # Cached GPU FFT plans (CUDA-ext types)
@@ -289,7 +291,8 @@ mutable struct Distributor
             architecture, _use_pencil_arrays, pencil_config, mpi_topology, false, pencil_cache, transforms,
             transform_plan_cache, Dict{Tuple, Any}(),
             pencil_fft_plan, pencil_fft_input, pencil_fft_output, pencil_solve, layouts, perf_stats,
-            mesh_coords, neighbor_ranks, Dict{Tuple, NamedTuple}(), nothing, gpu_fft_plans, gpu_arrays,
+            mesh_coords, neighbor_ranks, Dict{Tuple, NamedTuple}(), nothing, Dict{Tuple, Any}(),
+            gpu_fft_plans, gpu_arrays,
             architecture isa GPU ? WeakKeyDict{Task,Dict{Any,IdDict{Any,Any}}}() : nothing,
             distributed_gpu_config,
             transpose_workspace_cache, nothing, Dict{UInt, Tuple{WeakRef, Any}}(),
@@ -440,6 +443,7 @@ function Base.close(dist::Distributor)
     dist.pencil_fft_output = nothing
     dist.pencil_solve = nothing
     dist.plan_basis_signature = nothing
+    empty!(dist.padded_product_workspaces)
     dist.nonlinear_evaluator = nothing
 
     if topology !== nothing && MPI.Initialized() && !MPI.Finalized()

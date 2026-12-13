@@ -152,10 +152,12 @@ x = Tarang.solve(solver, b)
 
 ## Convergence and Failure
 
-- `tol` is a **relative** tolerance: a solve has converged when `‖b - A*x‖ ≤ tol·‖b‖`.
-  `CuIterativeGMRES` recomputes this true residual after every restart cycle, including
-  the last; `CuIterativeCG` tests its recursively updated residual. A zero right-hand
-  side returns `x = 0` without iterating, and a non-finite one throws `ArgumentError`.
+- Both solvers verify the **relative** tolerance `‖b - A*x‖ ≤ tol·‖b‖` before returning.
+  `CuIterativeGMRES` recomputes this residual after every restart cycle.
+  `CuIterativeCG` checks it when the recurrence indicates convergence and on the
+  last iteration. If the check fails and iterations remain, CG restarts from
+  the measured residual. A zero right-hand side returns `x = 0` without iterating,
+  and a non-finite one throws `ArgumentError`.
 - `CuIterativeGMRES` is right-preconditioned, so the preconditioner cannot hide residual
   components from the convergence test.
 - `:jacobi` uses 1 wherever the diagonal is zero, as it is on the boundary (tau) rows of

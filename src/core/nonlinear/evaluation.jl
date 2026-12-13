@@ -111,11 +111,9 @@ _nonlinear_product_dtype(a, b) = (a.dtype <: Real) == (b.dtype <: Real) ?
 
     # Buffer ownership
 
-    The dealiased paths write into `_NL_RESULT_POOL`, a rotating pool of
-    `_NL_RESULT_POOL_SIZE` buffers whose index is shared across every caller of
-    this evaluator — including the solver RHS. `own=true` (the default) copies the
-    result out, so the returned field is safe to store, return across an API
-    boundary, or hand to user code.
+    With `own=true` (the default), callers can retain the result. MPI writes
+    directly into a fresh field. Serial padded products copy the borrowed
+    result out of the evaluator's rotating pool.
 
     Pass `own=false` ONLY when the result is fully consumed before control returns
     to the caller (an immediate `copyto!`, `.+=`, or arithmetic that allocates its
@@ -133,12 +131,6 @@ function evaluate_transform_multiply(field1::ScalarField, field2::ScalarField, e
     _TRACK_NL_TIMING && (start_time = time())
 
     _check_field_arithmetic_compatibility(field1, field2, "multiply")
-    if _has_nonunit_arithmetic_scale(field1)
-        # Scaled fields use the caller's working grid, as in field arithmetic.
-        result = field1 * field2
-        ensure_layout!(result, result_layout)
-        return result
-    end
 
     # Try proper 3/2-rule padded dealiasing. Gate on the per-axis basis `dealias`
     # settings (factor > 1 on a Fourier or ChebyshevT axis) rather than the evaluator's global
@@ -153,33 +145,20 @@ function evaluate_transform_multiply(field1::ScalarField, field2::ScalarField, e
         # distributed routine can truncate inputs in coefficient space (avoids a
         # c→g→c round trip when operands arrive in coeff space — the usual case).
         if evaluator.dist.size > 1
-            # MPI path. Primary: FULL 3/2-rule padded dealiasing via the transpose-pad
-            # distributed FFT (evaluate_padded_multiply_distributed) — the cross-rank
-            # redistribution needed to embed the N-mode spectrum into the 3N/2 padded
-            # spectrum is done with PencilArrays transposes, so the result matches the
-            # serial padded multiply to roundoff (round-7 audit 2026-06). Covers 2D + 3D
-            # (incl. 2D process mesh) pure-Fourier and mixed Fourier×(Cheb/Jacobi).
-            # Fallback: it returns `nothing` for the cases it does not cover (>3D, a
-            # decomposed non-Fourier axis), routing to local 2/3-rule
-            # truncation-after-multiply (evaluate_truncated_multiply_distributed).
-            padded = if field1.dist.use_pencil_arrays
-                evaluate_padded_multiply_distributed(field1, field2, evaluator; result_layout)
-            else
-                _transpose_padded_product(field1, field2, evaluator, result_layout)
-            end
-            result = padded !== nothing ? padded :
-                     evaluate_truncated_multiply_distributed(field1, field2, evaluator;
-                                                             result_layout=result_layout)
-            evaluator.performance_stats.total_evaluations += 1
+            template = _product_template(field1, field2)
+            result = own ? _allocate_field_arithmetic_result(template, result_dtype, "_nl_product") :
+                           _checkout_nl_result!(evaluator, template)
+            _distributed_product!(result, field1, field2, evaluator, result_layout)
             if _TRACK_NL_TIMING
                 elapsed = time() - start_time
                 evaluator.performance_stats.total_time += elapsed
                 evaluator.performance_stats.dealiasing_time += elapsed
             end
-            return own ? _own_borrowed_field(result) : result
+            return result
         else
             # Serial path can consume compatible Fourier coefficients directly.
             ws = _get_padded_workspace!(evaluator, field1.bases, T;
+                                         grid_shape=_product_grid_shape(field1),
                                          real_input=field1.dtype <: Real && field2.dtype === field1.dtype)
             if ws !== nothing
                 result = evaluate_padded_multiply(field1, field2, evaluator, ws; result_layout)
@@ -198,7 +177,7 @@ function evaluate_transform_multiply(field1::ScalarField, field2::ScalarField, e
     # Direct product for bases without an active padded workspace.
     ensure_layout!(field1, :g)
     ensure_layout!(field2, :g)
-    result = ScalarField(field1.dist, "_nl_product", field1.bases, result_dtype)
+    result = _allocate_field_arithmetic_result(field1, result_dtype, "_nl_product")
 
     result_data = grid_data!(result)
     field1_data = get_grid_data(field1)
@@ -296,10 +275,26 @@ function _resize_transpose_axis!(dst, src, axis, field)
     return dst
 end
 
+# Each path consumes its inputs before writing the result. The compiler can
+# supply its own output even when that field previously held coefficients.
+function _distributed_product!(result, a, b, evaluator, result_layout)
+    a.dist.closed && throw(ArgumentError("cannot multiply fields on a closed Distributor"))
+    if a.dist.use_pencil_arrays
+        padded = evaluate_padded_multiply_distributed(a, b, evaluator; result_layout, destination=result)
+        if padded === nothing
+            # Unsupported pencil layouts retain the local 2/3-rule fallback.
+            evaluate_truncated_multiply_distributed(a, b, evaluator; result_layout, destination=result)
+        end
+    else
+        _transpose_padded_product(a, b, evaluator, result_layout, result)
+    end
+    evaluator.performance_stats.total_evaluations += 1
+    return result
+end
+
 """Padded product on the explicit transpose backend, using rank-local buffers."""
-function _transpose_padded_product(a, b, evaluator, result_layout)
+function _transpose_padded_product(a, b, evaluator, result_layout, result)
     dist = a.dist
-    dist.closed && throw(ArgumentError("cannot multiply fields on a closed Distributor"))
     shape = map(basis -> basis.meta.size, a.bases)
     padded_shape = ntuple(d -> _padded_product_nodes(a.bases[d], shape[d], evaluator.dealiasing_factor), length(shape))
     axes_to_pad = findall(d -> padded_shape[d] != shape[d], eachindex(shape))
@@ -339,7 +334,6 @@ function _transpose_padded_product(a, b, evaluator, result_layout)
     for i in reverse(eachindex(axes_to_pad))
         _resize_transpose_axis!(stages[i], stages[i+1], axes_to_pad[i], template)
     end
-    result = _checkout_nl_result!(evaluator, template)
     data = first(stages).buffers.z_local_data
     T = real(result.dtype)
     scale = prod((T(shape[d]) / T(first(stages).global_shape[d]) for d in axes_to_pad if a.bases[d] isa FourierBasis); init=one(T))
@@ -354,75 +348,54 @@ function _transpose_padded_product(a, b, evaluator, result_layout)
 end
 
 # ── Cached workspace for the distributed padded multiply ─────────────────────
-# evaluate_padded_multiply_distributed runs an IDENTICAL transpose / pad / FFT
-# SEQUENCE on every call for a fixed problem (topology, global size and the
-# decomposition are stable). This workspace lets the routine REUSE across calls:
-#   (a) the intermediate Pencils — immutable metadata that PencilArrays.transpose!
-#       only reads, so sharing is safe (kills the ~14 fresh Pencils/call);
-#   (b) the complex N- and Mp-sized scratch PencilArray buffers (kills the ~14
-#       full-grid PencilArray allocations/call);
-#   (c) plan-backed in-place local-axis FFTs replacing out-of-place fft()/ifft()
-#       (kills the ~12 full-grid FFT-output allocations/call).
-# The result field comes from the shared rotating pool via _checkout_nl_result!
-# (kills the fresh ScalarField/call). Mirrors the cached-plan+scratch pattern of
-# _get_batched_backward_plan!/_BATCHED_PENCIL_PLAN_CACHE and the in-place-plan +
-# CPU/GPU split of _get_padded_workspace!/PaddedDealiasingWorkspace (serial sibling).
-#
-# Scratch is leased until its last read, then reused by a later operation with
-# the same pencil geometry. Both padded operands remain leased until multiplied;
-# spent transpose and FFT inputs can be reused immediately after completion.
-# Every buffer is FULLY overwritten
-# (transpose! destination, a `.=` copy, or a full-coverage pad/truncate) before it
-# is read, so stale data from a previous call is never observed — exactly the
-# property the original relied on when it allocated `undef` buffers each call.
+# A distributor owns its pencils, plans and scratch. Only the active leases
+# must be disjoint. Each stage overwrites its destination before reading it.
 mutable struct PaddedDistDealiasWorkspace{CT}
     topo::Any
-    pencils::Dict{Tuple{Tuple, Tuple}, Any}     # (global size, decomp dims) → memoized NoPermutation Pencil
-    buffers::Vector{Any}
-    in_use::BitVector
+    pencils::Dict{Tuple{Tuple, Tuple}, Any}
+    buffers::Vector{Any}                         # largest allocation per slot
+    leases::Vector{Any}                          # active pencil views or nothing
+    real_batch::Any                              # final local Fourier axis
     transpose_count::Int                         # decomposition changes in the last product
     transpose_elements::Int                      # global elements carried by those transposes
     fwd_plans::Dict{Tuple{Tuple, Int}, Any}      # (local array size, axis) → in-place forward FFT plan
-    inv_plans::Dict{Tuple{Tuple, Int}, Any}      # (local array size, axis) → in-place inverse FFT plan
+    inv_plans::Dict{Tuple{Tuple, Int}, Any}
 end
 
-const _PADDED_DIST_WS_CACHE = Dict{Tuple, Any}()
-
-# Keyed (like _get_batched_backward_plan!) on the problem identity — topology
-# object, basis kinds/sizes, complex eltype, and the global/padded sizes +
-# decomposition that fully determine the transpose sequence. `topo` is the exact
-# object the cached pencils are built from, so reused pencils stay compatible with
-# the field's grid pencil in transpose! (the same assumption the original makes by
-# taking `topo = topology(pencil(gd1))`).
 function _get_padded_dist_workspace!(dist, topo, bases, ::Type{CT}, N, Mp, decomp0, fourier_axes) where {CT}
-    key = (objectid(dist), objectid(topo), CT,
-           map(b -> (nameof(typeof(b)), b.meta.size), bases), N, Mp, decomp0, fourier_axes)
-    cached = get(_PADDED_DIST_WS_CACHE, key, nothing)
-    cached === nothing || return cached::PaddedDistDealiasWorkspace{CT}
-    ws = PaddedDistDealiasWorkspace{CT}(topo,
-        Dict{Tuple{Tuple, Tuple}, Any}(), Any[], BitVector(), 0, 0,
-        Dict{Tuple{Tuple, Int}, Any}(), Dict{Tuple{Tuple, Int}, Any}())
-    _PADDED_DIST_WS_CACHE[key] = ws
-    return ws
+    key = (objectid(topo), CT, map(b -> (nameof(typeof(b)), b.meta.size), bases),
+           N, Mp, decomp0, fourier_axes)
+    return get!(dist.padded_product_workspaces, key) do
+        PaddedDistDealiasWorkspace{CT}(topo, Dict{Tuple{Tuple, Tuple}, Any}(), Any[], Any[],
+            nothing, 0, 0, Dict{Tuple{Tuple, Int}, Any}(), Dict{Tuple{Tuple, Int}, Any}())
+    end::PaddedDistDealiasWorkspace{CT}
 end
 
-# Memoized NoPermutation Pencil for (size, decomp). Identity-stable: the same
-# (size, decomp) returns the SAME object, so _padded_dist_buf! hits the `===` path.
+# Local transform storage only. MPI staging buffers and plan internals are
+# accounted for separately from numerical scratch in the benchmark.
+function _padded_dist_scratch_bytes(ws::PaddedDistDealiasWorkspace)
+    bytes = sum(b -> sizeof(parent(b)), ws.buffers; init=0)
+    w = ws.real_batch
+    w === nothing && return bytes
+    return bytes + sum(sizeof, (w.grid, w.a, w.b, w.s, w.ps))
+end
+
 @inline function _padded_dist_pencil!(ws::PaddedDistDealiasWorkspace, sz, dd)
     key = (Tuple(sz), Tuple(dd))
     p = get(ws.pencils, key, nothing)
     p === nothing || return p
-    p = PencilArrays.Pencil(ws.topo, Tuple(sz), Tuple(dd); permute=PencilArrays.NoPermutation())
+    # Blocking transposes finish their sends before the next stage starts.
+    # Deriving pencils from one another shares a single pair of MPI buffers.
+    p = if isempty(ws.pencils)
+        PencilArrays.Pencil(ws.topo, key...; permute=PencilArrays.NoPermutation())
+    else
+        PencilArrays.Pencil(first(values(ws.pencils)); size_global=key[1], decomp_dims=key[2])
+    end
     ws.pencils[key] = p
     return p
 end
 
-# Two pencils may share a scratch buffer iff their geometry matches — same global
-# size + decomposition + permutation fully determines the local memory layout and
-# transpose! validity. `===` (memoized mkpen pencils) is the fast path; the
-# structural branch runs only for grid pencils pencil(gd)/pencil(rg), whose
-# geometry is fixed per problem (so it is always true on reuse). Permutation lives
-# in the Pencil type parameters, so typeof(...) === typeof(...) compares it exactly.
+# Same local memory layout on this topology, including the permutation.
 @inline function _pen_compatible(a, b)
     a === b && return true
     return PencilArrays.size_global(a) == PencilArrays.size_global(b) &&
@@ -430,26 +403,34 @@ end
            typeof(PencilArrays.permutation(a)) === typeof(PencilArrays.permutation(b))
 end
 
-# Reuse only an unleased buffer with the exact geometry; active operands never alias.
+# Reinterpret a free slot with the requested local shape. Local volumes may
+# differ across transposes on an uneven mesh, so size each slot on this rank.
 function _padded_dist_buf!(ws::PaddedDistDealiasWorkspace{CT}, pen) where {CT}
-    for i in eachindex(ws.buffers)
-        ws.in_use[i] && continue
-        b = ws.buffers[i]::PencilArrays.PencilArray
-        if _pen_compatible(PencilArrays.pencil(b), pen)
-            ws.in_use[i] = true
-            return b
-        end
+    i = findfirst(isnothing, ws.leases)
+    if i === nothing
+        b = PencilArrays.PencilArray{CT}(undef, pen)
+        push!(ws.buffers, b)
+        push!(ws.leases, b)
+        return b
     end
-    nb = PencilArrays.PencilArray{CT}(undef, pen)
-    push!(ws.buffers, nb)
-    push!(ws.in_use, true)
-    return nb
+    owner = ws.buffers[i]
+    data = parent(owner)
+    dims = PencilArrays.size_local(pen, PencilArrays.MemoryOrder())
+    b = if _pen_compatible(PencilArrays.pencil(owner), pen)
+        owner
+    elseif data isa Array && length(data) >= prod(dims)
+        PencilArrays.PencilArray(pen, reshape(view(vec(data), 1:prod(dims)), dims))
+    else
+        ws.buffers[i] = PencilArrays.PencilArray{CT}(undef, pen)
+    end
+    ws.leases[i] = b
+    return b
 end
 
 function _release_padded_dist_buf!(ws::PaddedDistDealiasWorkspace, buffer)
-    for i in eachindex(ws.buffers)
-        if ws.buffers[i] === buffer
-            ws.in_use[i] = false
+    for i in eachindex(ws.leases)
+        if ws.leases[i] === buffer
+            ws.leases[i] = nothing
             return nothing
         end
     end
@@ -478,7 +459,7 @@ function _padded_dist_fwd_plan!(ws::PaddedDistDealiasWorkspace, arr, a::Int)
     key = (size(arr), a)
     p = get(ws.fwd_plans, key, nothing)
     p === nothing || return p
-    p = arr isa Array ? FFTW.plan_fft!(similar(arr), a; flags=FFTW.MEASURE | FFTW.UNALIGNED) :
+    p = arr isa StridedArray ? FFTW.plan_fft!(similar(arr), a; flags=FFTW.MEASURE | FFTW.UNALIGNED) :
                         plan_fft!(similar(arr), a)
     ws.fwd_plans[key] = p
     return p
@@ -488,7 +469,7 @@ function _padded_dist_inv_plan!(ws::PaddedDistDealiasWorkspace, arr, a::Int)
     key = (size(arr), a)
     p = get(ws.inv_plans, key, nothing)
     p === nothing || return p
-    p = arr isa Array ? FFTW.plan_ifft!(similar(arr), a; flags=FFTW.MEASURE | FFTW.UNALIGNED) :
+    p = arr isa StridedArray ? FFTW.plan_ifft!(similar(arr), a; flags=FFTW.MEASURE | FFTW.UNALIGNED) :
                         plan_ifft!(similar(arr), a)
     ws.inv_plans[key] = p
     return p
@@ -497,7 +478,8 @@ end
 # Resize one local pencil axis at a time. Fourier FFT normalization is applied
 # once after truncation. The Chebyshev DCTs carry their own normalization.
 function evaluate_padded_multiply_distributed(field1::ScalarField, field2::ScalarField,
-                                              evaluator::NonlinearEvaluator; result_layout::Symbol=:g)
+                                              evaluator::NonlinearEvaluator; result_layout::Symbol=:g,
+                                              destination=nothing)
     bases = field1.bases
     D = length(bases)
     (D == 2 || D == 3) || return nothing
@@ -528,7 +510,7 @@ function evaluate_padded_multiply_distributed(field1::ScalarField, field2::Scala
     length(decomp0) <= D - 1 || return nothing
     all(d -> isfourier(bases[d]), decomp0) || return nothing   # only pad/transpose decomposed FOURIER axes
     ws = _get_padded_dist_workspace!(dist, topo, bases, CT, N, Mp, decomp0, fourier_axes)
-    fill!(ws.in_use, false)
+    fill!(ws.leases, nothing)
     ws.transpose_count = 0
     ws.transpose_elements = 0
     mkpen(sz, dd) = _padded_dist_pencil!(ws, sz, dd)
@@ -563,6 +545,7 @@ function evaluate_padded_multiply_distributed(field1::ScalarField, field2::Scala
     end
     function resize_local!(pout, pin, axis, field)
         input, output = parent(pin), parent(pout)
+        isempty(input) && return
         if bases[axis] isa ChebyshevT
             return _resize_chebyshev_product_axis!(output, input, axis, field)
         end
@@ -592,22 +575,36 @@ function evaluate_padded_multiply_distributed(field1::ScalarField, field2::Scala
     # Linearity lets one complex pencil carry both real operands through every
     # FFT, DCT and transpose. Their product then occupies the same buffer.
     product_exponent = 0
+    sweep_axes, product_shape = padded_axes, Mp
     if field1.dtype <: Real && field2.dtype <: Real && _pen_compatible(pen, PencilArrays.pencil(gd2))
         # Normalize each operand independently so a weak field survives the
         # packed FFT. Powers of two rescale exactly, including subnormal inputs.
         peaks = [maximum(abs, parent(g); init=zero(T)) for g in (gd1, gd2)]
         MPI.Allreduce!(peaks, MPI.MAX, dist.comm)
         if any(iszero, peaks) && all(isfinite, peaks)
-            result = _checkout_nl_result!(evaluator, template)
-            fill!(parent(grid_data!(result)), zero(T))
+            result = destination === nothing ? _checkout_nl_result!(evaluator, template) : destination
+            fill!(parent(get_grid_data(result)), zero(T))
+            result.current_layout = :g
             ensure_layout!(result, result_layout)
             return result
         end
         exponents = (last(frexp(peaks[1])), last(frexp(peaks[2])))
         product_exponent = sum(exponents)
-        up1 = sweep(tolog(gd1, gd2, exponents), decomp0, N, Mp, padded_axes, field1)
-        packed = parent(up1)
-        @. packed = real(packed) * imag(packed)
+        axis = last(padded_axes)
+        if dist.architecture isa CPU && isfourier(bases[axis])
+            # Once the last axis is local, interpolate, multiply and truncate
+            # complete lines together. No fully expanded pencil is needed.
+            sweep_axes = Base.front(padded_axes)
+            product_shape = Base.setindex(Mp, N[axis], axis)
+            up1 = sweep(tolog(gd1, gd2, exponents), decomp0, N, product_shape, sweep_axes, field1)
+            dec = PencilArrays.decomposition(PencilArrays.pencil(up1))
+            up1, _ = makelocal(up1, product_shape, dec, axis, 0)
+            _real_pencil_product!(ws, parent(up1), axis, Mp[axis])
+        else
+            up1 = sweep(tolog(gd1, gd2, exponents), decomp0, N, Mp, padded_axes, field1)
+            packed = parent(up1)
+            @. packed = real(packed) * imag(packed)
+        end
     else
         up1 = sweep(tolog(gd1), decomp0, N, Mp, padded_axes, field1)
         up2 = sweep(tolog(gd2), decomp0, N, Mp, padded_axes, field2)
@@ -617,11 +614,11 @@ function evaluate_padded_multiply_distributed(field1::ScalarField, field2::Scala
     pdec = Tuple(PencilArrays.decomposition(PencilArrays.pencil(up1)))
     # Separable truncations commute. Undo the padding order so the first axis is
     # already local, and shrink each axis BEFORE communicating the next pencil.
-    res = sweep(up1, pdec, Mp, N, reverse(padded_axes), template)
+    res = sweep(up1, pdec, product_shape, N, reverse(sweep_axes), template)
     parent(res) .*= prod(T(Mp[d]) / T(N[d]) for d in fourier_axes)
 
-    result = _checkout_nl_result!(evaluator, template)
-    rg = grid_data!(result)
+    result = destination === nothing ? _checkout_nl_result!(evaluator, template) : destination
+    rg = get_grid_data(result)
     # Align `res` (NoPermutation) to the result grid pencil's EXACT ordered
     # decomposition so the final transpose is perm-only. Matching just the local
     # axis is NOT enough: res and rg can share the decomposed-axis SET but in a
@@ -646,6 +643,7 @@ function evaluate_padded_multiply_distributed(field1::ScalarField, field2::Scala
         parent(rg) .= ldexp.(real.(parent(rc)), product_exponent)
     end
     _release_padded_dist_buf!(ws, rc)
+    result.current_layout = :g
     ensure_layout!(result, result_layout)
     return result
 end

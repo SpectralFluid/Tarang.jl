@@ -20,14 +20,11 @@ function read_qg_run(path; forced)
     return run
 end
 
-function render_qg_movie(run, stem, title, pv_limit, energy_limit, time_limit)
+function render_qg_movie(run, stem, pv_limit, energy_limit, time_limit)
     (; x, y, time, energy, q) = run
     fig = Figure(size=(960, 600), figure_padding=(25, 27, 17, 20))
     px_per_unit = 1.5  # Export each frame and its poster at 1440 × 900.
     frame = Observable(1)
-    Label(fig[0, 1:2], title; halign=:left, font=:bold, fontsize=28, tellwidth=false)
-    Label(fig[0, 2], lift(i -> @sprintf("t = %.2f", time[i]), frame);
-          halign=:right, font=:regular, fontsize=21, tellwidth=false)
     ticks = ([0, π, 2π], ["0", "π", "2π"])
     field_axis = Axis(fig[1, 1]; title="Potential vorticity", xlabel="x", ylabel="y",
                       xticks=ticks, yticks=ticks, aspect=DataAspect())
@@ -56,6 +53,8 @@ function render_qg_movie(run, stem, title, pv_limit, energy_limit, time_limit)
     limits!(energy_axis, -0.015time_limit, 1.015time_limit, 0, energy_limit)
     Label(fig[2, 2], lift(i -> @sprintf("E = %.4g", energy[i]), frame);
           halign=:left, valign=:top, fontsize=17, color=linecolor, tellwidth=false)
+    Label(fig[2, 2], lift(i -> @sprintf("t = %.2f", time[i]), frame);
+          halign=:right, valign=:top, fontsize=17, tellwidth=false)
     colsize!(fig.layout, 1, Aspect(1, 1.0))
     colgap!(fig.layout, 30)
     rowgap!(fig.layout, 11)
@@ -91,8 +90,7 @@ function main(args)
                         ygridvisible=false, topspinevisible=false, rightspinevisible=false))
     with_theme(theme) do
         for (case, run) in zip(cases, runs)
-            title = uppercasefirst(case) * " QG turbulence · eighth-order hyperviscosity"
-            render_qg_movie(run, joinpath(output, case), title, pv_limit, energy_limit, time_limit)
+            render_qg_movie(run, joinpath(output, case), pv_limit, energy_limit, time_limit)
         end
     end
 end

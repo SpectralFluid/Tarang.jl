@@ -47,10 +47,15 @@ size. `run!` handles stopping criteria, CFL updates, callbacks, and output.
 Read the updated fields, `solver.sim_time`, and `solver.iteration` after the run.
 
 On a serial solver, changing an evolved field's resolution with `set_scales!`
-rebuilds the operators at the next step, output, or checkpoint. Multistep methods
-restart from the resized solution at the current simulation time. If the field has
-an attached spectral operator, stochastic forcing, or temporal filter, construct
-the solver and that attachment on the desired grid.
+rebuilds the operators and generated boundary coordinates at the next step,
+CFL calculation, output, or checkpoint. The first CFL calculation on the new grid
+recomputes the stability limit regardless of cadence or timestep change limits.
+Multistep methods restart from the resized solution at the current simulation time.
+
+Resize fields coupled by an algebraic constraint together, including their
+shared tangential axes. Update any boundary coordinate arrays you supplied
+yourself. For a field with an attached spectral operator, registered forcing,
+or temporal filter, construct the solver and attachment on the desired grid.
 
 Choose the timestepper and backend together using the
 [execution-support table](../pages/timesteppers.md#Where-each-scheme-runs).

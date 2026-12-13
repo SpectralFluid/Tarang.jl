@@ -5,40 +5,22 @@
 # ============================================================================
 
 """
-    GQLDecomposition{T, N}
+    GQLDecomposition
 
-Generalized Quasi-Linear (GQL) decomposition using a ZONAL-wavenumber cutoff.
+Split a Fourier spectrum by zonal wavenumber for the generalized quasi-linear
+(GQL) approximation. The low group (`large`) contains all modes with |kₓ| ≤ Λ.
+The high group (`small`) contains the rest. The split retains all kᵧ and k_z
+at each kₓ.
 
-Splits a field into "large-scale" (low ZONAL wavenumber, |kₓ| ≤ Λ) and
-"small-scale" (|kₓ| > Λ) components in spectral space. The cutoff is on the
-ZONAL (first / streamwise, kₓ) wavenumber ALONE — the full kᵧ (and k_z)
-structure is retained on both sides. This is the defining feature of GQL: the
-zonal direction is treated specially (it is NOT an isotropic |k| = √(kₓ²+kᵧ²)
-cutoff).
+At Λ = 0 the low group is the average along the first dimension (QL).
+At Λ = Inf it contains the entire field (fully nonlinear limit).
 
-This follows the GQL approximation of Marston, Chini & Tobias (2016), which
-separates the fields into large and small ZONAL scales via a spectral filter:
-- **QL (Quasi-Linear)**: Λ = 0 ⇒ large scale = the zonal mean (kₓ = 0, ALL kᵧ)
-- **GQL**: 0 < Λ < kₓ,max, intermediate zonal cutoff
-- **Full NL**: Λ = kₓ,max, all modes are "large scale" (no approximation)
+For a quadratic term B(f, f), split f = L + H with `decompose!`. Use
+`project_large!` on the spectrum of B(L, L) + B(H, H) and `project_small!`
+on the spectrum of B(L, H) + B(H, L). The caller computes these products
+and applies the projections when evaluating the right-hand side.
 
-```julia
-# Setup for a 3D field with zonal cutoff at |kₓ| = 4
-gql = GQLDecomposition((Nx, Ny, Nz), (Lx, Ly); Λ=4)
-
-# Decompose field (requires FFT of field)
-f_hat = rfft(f)  # User performs FFT
-f_large, f_small = decompose!(gql, f_hat)
-
-# f_large: modes with |kₓ| ≤ Λ (includes the kₓ=0 zonal mean for all kᵧ)
-# f_small: modes with |kₓ| > Λ
-
-# For GQL dynamics:
-# - Large-scale eqn: ∂f_L/∂t = NL(f_L, f_L) + NL(f_S, f_S)|_L
-# - Small-scale eqn: ∂f_S/∂t = NL(f_L, f_S) + NL(f_S, f_L)  [no NL(f_S, f_S)]
-```
-
-Reference: Marston, Chini & Tobias (2016), Phys. Rev. Lett. 116, 214501
+See [Marston, Chini and Tobias (2016)](https://doi.org/10.1103/PhysRevLett.116.214501).
 """
 mutable struct GQLDecomposition{T<:AbstractFloat, N, AMask<:AbstractArray{Bool, N}, AComplex<:AbstractArray{Complex{T}, N}}
     # Cutoff wavenumber
@@ -48,7 +30,7 @@ mutable struct GQLDecomposition{T<:AbstractFloat, N, AMask<:AbstractArray{Bool, 
     kx::Vector{T}
     ky::Vector{T}
 
-    # Precomputed mask: true for |k| ≤ Λ (large scale)
+    # Precomputed mask: true for |kₓ| ≤ Λ (large scale)
     large_scale_mask::AMask
 
     # Work arrays for decomposition (spectral space, complex)
@@ -63,31 +45,24 @@ end
 """
     GQLDecomposition(field_size, domain_size; Λ, array_like=nothing, dtype)
 
-Create a GQL decomposition with wavenumber cutoff Λ.
+Create a zonal wavenumber mask and work arrays for `rfft(f)`.
 
-# Arguments
-- `field_size`: Size of physical space field, e.g., `(Nx, Ny)` or `(Nx, Ny, Nz)`
-- `domain_size`: Physical domain size, e.g., `(Lx, Ly)` for horizontal directions
-- `Λ`: Cutoff wavenumber. Modes with |k| ≤ Λ are "large scale"
-- `dtype`: Real element type, inferred from a floating-point prototype (default Float64 without one).
-- `array_like`: Optional array to match type (for GPU compatibility). If provided,
-  work arrays will be allocated on the same device.
+- `field_size` is the physical size of a real 1D, 2D or 3D field.
+- `domain_size` gives the periodic lengths `(Lx,)` in 1D or `(Lx, Ly)`
+  in 2D and 3D. Only `Lx` affects the split.
+- `Λ` is the inclusive cutoff in angular wavenumber units. The stored
+  first-axis wavenumbers are `2π*m/Lx` for `m = 0:Nx÷2`.
+- `array_like` is an optional prototype for allocating work arrays on the
+  same device. The real `dtype` defaults to the precision of a floating-point
+  prototype, or `Float64` without one.
 
-# Wavenumber computation
-For a periodic domain of size L with N points:
-- kx = 2π/L * [0, 1, 2, ..., N/2, -N/2+1, ..., -1] (for full FFT)
-- For rfft, only non-negative kx are stored
-
-# Example
 ```julia
-# 2D field 64×64, domain 2π×2π, cutoff at |k|=4
-gql = GQLDecomposition((64, 64), (2π, 2π); Λ=4.0)
+using Tarang, FFTW
 
-# 3D field with horizontal cutoff only
-gql = GQLDecomposition((64, 64, 32), (2π, 2π); Λ=8.0)
-
-# GPU-compatible (pass a CuArray to match device)
-gql = GQLDecomposition((64, 64), (2π, 2π); Λ=4.0, array_like=cu_field)
+f = rand(64, 64)
+gql = GQLDecomposition(size(f), (2π, 2π); Λ=2)
+lo, hi = decompose!(gql, rfft(f))
+@assert irfft(lo + hi, size(f, 1)) ≈ f
 ```
 """
 function GQLDecomposition(
@@ -101,7 +76,7 @@ function GQLDecomposition(
     # Validate domain_size dimensions
     # For N=1: need M >= 1 (Lx)
     # For N=2: need M >= 2 (Lx, Ly)
-    # For N=3: need M >= 2 (Lx, Ly) - kz not used in horizontal cutoff
+    # For N=3: need M >= 2 (Lx, Ly) - only Lx affects the cutoff
     if N >= 2 && M < 2
         throw(ArgumentError("For $(N)D fields, domain_size must have at least 2 elements (Lx, Ly), got $M"))
     end
@@ -144,7 +119,7 @@ function GQLDecomposition(
         (nkx,)
     end
 
-    # Build large-scale mask on CPU first: |k| ≤ Λ
+    # Build the low-mode mask on the CPU using |kₓ| ≤ Λ.
     Λ_T = T(Λ)
     large_scale_mask_cpu = zeros(Bool, spectral_size...)
 
@@ -154,9 +129,7 @@ function GQLDecomposition(
             large_scale_mask_cpu[i] = (k_mag <= Λ_T)
         end
     elseif N == 2
-        # Zonal cutoff: large-scale = low ZONAL wavenumber |kₓ| ≤ Λ, retaining the FULL
-        # kᵧ structure (at Λ=0 this is the zonal mean, the whole kₓ=0 plane). NOT an
-        # isotropic √(kₓ²+kᵧ²) cutoff — see the docstring / Marston-Chini-Tobias (2016).
+        # At Λ = 0 the low group is the entire kₓ = 0 column.
         Ny = field_size[2]
         for j in 1:Ny, i in 1:nkx
             large_scale_mask_cpu[i, j] = (abs(kx[i]) <= Λ_T)
@@ -198,16 +171,9 @@ end
 """
     decompose!(gql::GQLDecomposition, f_hat) -> (f_large, f_small)
 
-Decompose spectral field into large-scale (|k| ≤ Λ) and small-scale (|k| > Λ) parts.
-
-# Arguments
-- `f_hat`: Field in spectral space (after rfft)
-
-# Returns
-- `f_large`: Large-scale (low-k) component
-- `f_small`: Small-scale (high-k) component
-
-Note: Returns references to internal arrays. Copy if you need to store.
+Split `f_hat = rfft(f)` into low (|kₓ| ≤ Λ) and high (|kₓ| > Λ) spectra,
+leaving the input unchanged. Both results share storage with `gql`. Copy
+them before calling `decompose!` again on the same object.
 """
 function decompose!(gql::GQLDecomposition{T, N, AMask, AComplex}, f_hat::AbstractArray{Complex{T}, N}) where {T, N, AMask, AComplex}
     mask = gql.large_scale_mask
@@ -223,7 +189,7 @@ end
 """
     project_large!(gql::GQLDecomposition, f_hat) -> f_large
 
-Project field onto large-scale modes (|k| ≤ Λ). Modifies f_hat in-place.
+Keep modes with |kₓ| ≤ Λ in `f_hat`, zero the rest in place and return `f_hat`.
 """
 function project_large!(gql::GQLDecomposition{T, N, AMask, AComplex}, f_hat::AbstractArray{Complex{T}, N}) where {T, N, AMask, AComplex}
     mask = gql.large_scale_mask
@@ -238,7 +204,7 @@ end
 """
     project_small!(gql::GQLDecomposition, f_hat) -> f_small
 
-Project field onto small-scale modes (|k| > Λ). Modifies f_hat in-place.
+Keep modes with |kₓ| > Λ in `f_hat`, zero the rest in place and return `f_hat`.
 """
 function project_small!(gql::GQLDecomposition{T, N, AMask, AComplex}, f_hat::AbstractArray{Complex{T}, N}) where {T, N, AMask, AComplex}
     mask = gql.large_scale_mask
@@ -253,14 +219,14 @@ end
 """
     get_cutoff(gql::GQLDecomposition) -> Λ
 
-Get the wavenumber cutoff.
+Return the zonal wavenumber cutoff.
 """
 get_cutoff(gql::GQLDecomposition) = gql.Λ
 
 """
     set_cutoff!(gql::GQLDecomposition, Λ_new)
 
-Update the wavenumber cutoff and rebuild the mask.
+Rebuild the zonal mask. Call `decompose!` again to refresh the two spectra.
 """
 function set_cutoff!(gql::GQLDecomposition{T, N, AMask, AComplex}, Λ_new::Real) where {T, N, AMask, AComplex}
     gql.Λ = T(Λ_new)
@@ -299,14 +265,14 @@ end
 """
     count_large_modes(gql::GQLDecomposition) -> Int
 
-Count number of large-scale (|k| ≤ Λ) modes.
+Count stored `rfft` coefficients with |kₓ| ≤ Λ.
 """
 count_large_modes(gql::GQLDecomposition) = sum(gql.large_scale_mask)
 
 """
     count_small_modes(gql::GQLDecomposition) -> Int
 
-Count number of small-scale (|k| > Λ) modes.
+Count stored `rfft` coefficients with |kₓ| > Λ.
 """
 count_small_modes(gql::GQLDecomposition) = sum(.!gql.large_scale_mask)
 
@@ -316,39 +282,19 @@ count_small_modes(gql::GQLDecomposition) = sum(.!gql.large_scale_mask)
 # ============================================================================
 
 """
-    GQLWaveMeanSystem{T, N}
+    GQLWaveMeanSystem
 
-Combined GQL wavenumber decomposition with temporal filtering for wave-mean
-flow interactions. This is the full Generalized Quasi-Linear system.
+Analyze wave–mean flow interactions with a zonal split and temporal filters.
+Register the fields with `add_field!` and their flux products with `add_flux!`.
+Call `update!(sys, fields_hat, fields_phys, dt)` with matching spectra and
+physical fields at each sample.
 
-Decomposes fields into:
-1. **Large-scale (L)**: |k| ≤ Λ, includes mean flow
-2. **Small-scale (S)**: |k| > Λ, wave/eddy field
+- `get_large` and `get_small` return the most recent low and high spectra.
+- `get_mean` returns the filtered horizontal average of a full physical field.
+- `get_flux` returns the filtered horizontal average of the product of two
+  high components in physical space.
 
-And applies temporal filtering to extract slowly-varying mean from large-scale.
-
-```julia
-# Setup
-sys = GQLWaveMeanSystem((Nx, Ny, Nz), (Lx, Ly); Λ=4.0, α=0.1)
-
-# Register fields
-add_field!(sys, :u)
-add_field!(sys, :w)
-add_flux!(sys, :uw)
-
-# In time loop (user provides physical fields and their rfft transforms)
-update!(sys, Dict(:u => u_hat, :w => w_hat), Dict(:u => u, :w => w), dt)
-
-# Get decomposition
-u_L = get_large(sys, :u)      # Large-scale (spectral)
-u_S = get_small(sys, :u)      # Small-scale (spectral)
-u_mean = get_mean(sys, :u)    # Temporally-filtered mean profile (1D)
-
-# Get filtered Reynolds stress
-R_uw = get_flux(sys, :uw)     # ⟨u'w'⟩(z) profile
-```
-
-Reference: Marston, Chini & Tobias (2016), Phys. Rev. Lett. 116, 214501
+The caller advances the equations of motion separately.
 """
 mutable struct GQLWaveMeanSystem{T<:AbstractFloat, N, M, AField<:AbstractArray{T, N}, AComplex<:AbstractArray{Complex{T}, N}}
     # GQL spectral decomposition
@@ -376,17 +322,12 @@ mutable struct GQLWaveMeanSystem{T<:AbstractFloat, N, M, AField<:AbstractArray{T
 end
 
 """
-    GQLWaveMeanSystem(field_size, domain_size; Λ, α, horizontal_dims=(1,2), array_like=nothing, dtype)
+    GQLWaveMeanSystem(field_size, domain_size; Λ, α, horizontal_dims, array_like=nothing, dtype)
 
-Create a combined GQL + temporal filtering system.
-
-# Arguments
-- `field_size`: Physical space size, e.g., `(Nx, Ny, Nz)`
-- `domain_size`: Horizontal domain size, e.g., `(Lx, Ly)`
-- `Λ`: GQL wavenumber cutoff
-- `α`: Temporal filter parameter (inverse averaging time)
-- `horizontal_dims`: Dimensions for horizontal averaging
-- `dtype`: Real element type, inferred from a floating-point prototype (default Float64 without one).
+Create a `GQLDecomposition` with zonal cutoff `Λ` and a `WaveMeanDecomposition`
+with temporal cutoff `α`. Use `horizontal_dims` to specify the averaging axes,
+leaving one axis for the profile. Defaults are `(1,)` in 2D and `(1, 2)` in 3D.
+The sizes, `array_like` and `dtype` follow `GQLDecomposition`.
 """
 function GQLWaveMeanSystem(
     field_size::NTuple{N, Int},
@@ -438,7 +379,8 @@ end
 """
     add_flux!(sys::GQLWaveMeanSystem, flux_name::Symbol, field1::Symbol, field2::Symbol)
 
-Register a wave flux product.
+Register the flux of the two high fields. For single-letter fields such as
+`:u` and `:w`, `add_flux!(sys, :uw)` infers the pair from the flux name.
 """
 function add_flux!(sys::GQLWaveMeanSystem, flux_name::Symbol, field1::Symbol, field2::Symbol)
     sys.flux_specs[flux_name] = (field1, field2)
@@ -476,7 +418,9 @@ Update GQL decomposition and temporal filters.
 - `dt`: Timestep
 
 Wave fluxes are computed from inverse transforms of the small-scale spectra;
-the full physical fields are retained for horizontal mean extraction.
+the full physical fields supply the horizontal means. Pass all registered
+fields at each update. The physical-only overload skips the spectral split
+and leaves the cached high components unchanged.
 """
 function update!(
     sys::GQLWaveMeanSystem{T, N, M, AField, AComplex},
@@ -521,7 +465,7 @@ function update!(
     return sys
 end
 
-# Update variant for when user handles FFT externally
+# Physical-only updates reuse the existing spectral and wave field caches.
 function update!(
     sys::GQLWaveMeanSystem{T, N, M, AField, AComplex},
     fields_phys::Dict{Symbol, <:AbstractArray{T, N}},
@@ -553,7 +497,7 @@ end
 """
     get_large(sys::GQLWaveMeanSystem, name::Symbol) -> Array{Complex}
 
-Get large-scale (|k| ≤ Λ) spectral component.
+Return the cached low spectrum (|kₓ| ≤ Λ) from the latest spectral update.
 """
 function get_large(sys::GQLWaveMeanSystem, name::Symbol)
     return sys.large_fields[name]
@@ -562,7 +506,7 @@ end
 """
     get_small(sys::GQLWaveMeanSystem, name::Symbol) -> Array{Complex}
 
-Get small-scale (|k| > Λ) spectral component.
+Return the cached high spectrum (|kₓ| > Λ) from the latest spectral update.
 """
 function get_small(sys::GQLWaveMeanSystem, name::Symbol)
     return sys.small_fields[name]
@@ -571,7 +515,7 @@ end
 """
     get_mean(sys::GQLWaveMeanSystem, name::Symbol) -> Vector
 
-Get temporally-filtered horizontal mean profile.
+Return the time-filtered horizontal mean of the full physical field.
 """
 function get_mean(sys::GQLWaveMeanSystem, name::Symbol)
     return get_mean_profile(sys.decomp, name)
@@ -580,7 +524,7 @@ end
 """
     get_flux(sys::GQLWaveMeanSystem, flux_name::Symbol) -> Vector
 
-Get filtered wave flux profile.
+Return the time-filtered horizontal mean of the product of two high fields.
 """
 function get_flux(sys::GQLWaveMeanSystem, flux_name::Symbol)
     return get_filtered_flux(sys.decomp, flux_name)
@@ -589,13 +533,13 @@ end
 """
     get_cutoff(sys::GQLWaveMeanSystem) -> Real
 
-Get the GQL wavenumber cutoff Λ.
+Return the zonal wavenumber cutoff Λ.
 """
 get_cutoff(sys::GQLWaveMeanSystem) = get_cutoff(sys.gql)
 
 """
     set_cutoff!(sys::GQLWaveMeanSystem, Λ_new)
 
-Update the GQL wavenumber cutoff.
+Change the zonal cutoff for the next spectral update. Temporal filter history is preserved.
 """
 set_cutoff!(sys::GQLWaveMeanSystem, Λ_new::Real) = set_cutoff!(sys.gql, Λ_new)

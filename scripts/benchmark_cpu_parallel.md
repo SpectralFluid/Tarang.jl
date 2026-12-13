@@ -34,9 +34,17 @@ Construction is warmed on a small problem large enough for the selected process
 mesh, and the target problem takes ten
 warmup steps before timing. Every sample starts after garbage collection and an
 MPI barrier. Reported step time is the median of the samples, each taking the
-maximum elapsed time across ranks. Allocations are also maximum per-rank values,
-not cluster totals. Setup timing excludes package loading but includes target-size
+maximum elapsed time across ranks. The console reports maximum allocations on
+one rank. The TOML reports also include the sum across ranks in
+`allocated_bytes_per_step_global`. Setup timing excludes package loading but includes target-size
 planning and allocation; it is a single observation, not a robust setup estimate.
+
+`live_heap_delta_bytes_global` estimates how much Julia heap the warmed solver
+retains across all ranks. Each worker closes its small warmup distributor, runs
+garbage collection and records the live heap before setup. It takes another
+reading after the target warmup and a full collection. The difference includes
+Julia-managed caches and can vary between runs. It excludes native allocations
+that Julia's garbage collector does not track.
 
 Peak RSS is the largest process high-water mark across ranks. It includes Julia,
 compilation, and warmup, and is neither incremental solver memory nor simultaneous
@@ -103,13 +111,46 @@ the best orientation depends on the rectangular grid and network. Treat 2D and
 
 Reports include the actual mesh and thread settings, rank-zero hostname, CPU
 identifier, retained padded-workspace bytes summed across ranks and the maximum
-on one rank. `padded_transposes_last_product` counts decomposition-changing
+on one rank. Scratch counts the backing arrays for the distributed pencils and
+real FFT batches, or the serial real grids and half spectra. It excludes FFT
+plan internals and MPI buffers. `nonlinear_result_pool_fields_max_rank` counts
+the most borrowed product fields cached by any rank.
+`padded_transposes_last_product` counts decomposition-changing
 transposes; its companion element count is the global array volume involved,
 not measured network bytes (self transfers and one-rank subcommunicators can
 reduce network traffic). These counters cover the padded product, not all FFTs
 or communication in a timestep.
 
-## Local optimization measurements (2026-09-14)
+## Local CPU memory measurements (2026-12-12)
+
+The 128×128×64 Float64 SBDF2 problem was run on one machine using Julia 1.13.0,
+one BLAS thread and the indicated Julia and FFTW threads per rank. A separate
+memory check used the benchmark problem with 12 warmup steps followed by three
+samples of four steps. The table sums bytes across ranks. Allocations are the
+median per step. The live heap is an approximate increase over the warmed
+runtime before building the target problem.
+
+| Ranks × threads | Live heap before | Live heap after | Padded scratch after | Allocated per step after |
+| --- | ---: | ---: | ---: | ---: |
+| 1 × 1 | 432 MiB | 434 MiB | 92.8 MiB | 6 KiB |
+| 1 × 4 | 433 MiB | 434 MiB | 92.8 MiB | 73 KiB |
+| 2 × 1 | 716 MiB | 354–362 MiB | 75.7 MiB | 149 KiB |
+| 4 × 1 | 735 MiB | 366 MiB | 77.9 MiB | 298 KiB |
+| 2 × 2 | Unmeasured | 362 MiB | 75.7 MiB | 200 KiB |
+
+The earlier two- and four-rank solver runs retained 194.3 MiB of padded scratch
+and 129 MiB in eight result fields. The solver now writes each product directly
+into its output. Two complex buffers cover the intermediate pencil layouts,
+and the last Fourier dimension uses bounded batches of real transforms. Each
+rank owns a batch, so their aggregate size depends on the rank count.
+
+Every distributed run agreed with the one-thread reference within 1.9e-15
+at every grid point after 24 steps. Closing each distributor left zero cached
+padded workspaces, including after repeated 64×64×32 runs in the same process.
+This measures cache lifetime. The operating system can keep released pages
+resident for reuse.
+
+## Earlier local optimization measurements (2026-09-14)
 
 On an Apple M2 with four MPI ranks and one Julia/FFTW/BLAS thread per rank,
 a 128×128×64 padded product was measured before and after the optimization.
@@ -125,9 +166,9 @@ and the analytic product agreed within 2.0e-15 in both implementations.
 | Retained scratch arrays | 23 | 7 |
 | Decomposition-changing transposes per product | 8 | 6 |
 
-The scratch ratio is independent of grid size for this 3/2-padded pencil layout:
+The scratch ratio was independent of grid size for that 3/2-padded pencil layout:
 43 versus 15.25 full ComplexF64 grids. At 1024×1024×512, that extrapolates to
-344 versus 122 GiB globally **for this workspace only**, excluding fields,
+344 versus 122 GiB globally **for that workspace only**, excluding fields,
 timestep history, FFT and communication buffers, and runtime overhead.
 Timing samples vary; the roughly 10% reduction in this local product benchmark
 does not predict full-application or 40-node speedup. Production rank/thread

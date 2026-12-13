@@ -883,11 +883,14 @@ end
 function _dealiased_lazy_product!(out::ScalarField, a::ScalarField, b::ScalarField;
                                    operand_key=nothing)
     evaluator = _get_evaluator(out.dist)
-    # The compiled RHS owns its destination. On the serial padded path write
-    # there directly instead of filling an eight-field pool and copying again.
-    if a.dist.size == 1 && !_has_nonunit_arithmetic_scale(a) &&
+    # The compiled RHS owns its destination, including on distributed grids.
+    if a.dist === b.dist === out.dist && a.scales == b.scales == out.scales &&
        a.bases == b.bases == out.bases && a.dtype == b.dtype == out.dtype
-        ws = _get_padded_workspace!(evaluator, a.bases, real(a.dtype); real_input=a.dtype <: Real)
+        if a.dist.size > 1
+            return _distributed_product!(out, a, b, evaluator, :g)
+        end
+        ws = _get_padded_workspace!(evaluator, a.bases, real(a.dtype);
+                                    grid_shape=_product_grid_shape(a), real_input=a.dtype <: Real)
         if ws !== nothing
             evaluate_padded_multiply(a, b, evaluator, ws; destination=out, operand_key)
             evaluator.performance_stats.total_evaluations += 1
@@ -895,9 +898,7 @@ function _dealiased_lazy_product!(out::ScalarField, a::ScalarField, b::ScalarFie
             return out
         end
     end
-    # `own=false`: the product is copied into `out` below and never escapes this
-    # function, so borrowing the pooled buffer is safe here — and this is the hot
-    # RHS path the pool exists for.
+    # Other layouts and precision conversions may need a temporary field.
     product = evaluate_transform_multiply(a, b, evaluator; own=false)
     ensure_layout!(product, :g)
     out_data = get_local_data(grid_data!(out))

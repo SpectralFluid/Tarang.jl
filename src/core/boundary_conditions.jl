@@ -361,6 +361,7 @@ end
 
 """Add spatial coordinate field for space-dependent boundary conditions"""
 function add_coordinate_field!(manager::BoundaryConditionManager, coord_name::String, field)
+    delete!(manager.generated_coordinates, coord_name)
     manager.coordinate_fields[coord_name] = field
     return manager
 end

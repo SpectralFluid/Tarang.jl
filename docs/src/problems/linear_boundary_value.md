@@ -7,7 +7,9 @@ linear system with prescribed boundary data.
 
 For ``Lu=f`` with ``Bu=g``, list the solution and tau fields as unknowns. Put
 the linear operator and tau terms on the left, forcing on the right, and
-wall constraints in `add_bc!`.
+wall constraints in `add_bc!`. The solver rejects a right-hand side that
+depends on an unknown. For example, write `0.5*u - lap(u) = 1` to include
+the linear term `0.5*u` in the operator.
 
 Two tau degrees of freedom jointly enforce the two independent constraints
 on a second-order scalar equation.
@@ -50,6 +52,10 @@ ensure_layout!(u, :g)
 `solve!` updates the original fields and returns the solver. Call
 `ensure_layout!(u, :g)` before checking the residual and wall values.
 A nullspace may require a gauge to make the solution unique.
+
+If you change the resolution of an unknown with `set_scales!` in serial,
+the next `solve!` rebuilds the matrices and factorizations. Resize the forcing
+and any tangential tau fields to match the new grid before that solve.
 
 Steady solvers evaluate spatial boundary data at `t=0`. For a moving wall,
 use an [initial value problem](initial_value.md).

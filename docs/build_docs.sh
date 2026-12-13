@@ -23,7 +23,7 @@ try
 catch
 end
 # Re-add local development version
-Pkg.develop(PackageSpec(path=pwd()))
+Pkg.develop(path=".")
 Pkg.instantiate()
 # Force precompilation of fresh code
 Pkg.precompile()

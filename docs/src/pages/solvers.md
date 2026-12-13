@@ -34,13 +34,14 @@ end
 ### Properties
 
 ```julia
-solver.problem       # The InitialValueProblem problem
-solver.timestepper   # Time integration scheme
-solver.dt            # Current timestep
-solver.sim_time      # Current simulation time
-solver.iteration     # Iteration count
-solver.state         # Vector of the problem's ScalarFields
-solver.rhs_plan      # Compiled RHS plan; `solver.rhs_plan.is_compiled` is the fast-path flag
+solver.problem         # InitialValueProblem
+solver.timestepper     # Time integration scheme
+solver.dt              # Current timestep
+solver.sim_time        # Current simulation time
+solver.iteration       # Iteration count
+solver.state           # Current solution as scalar components
+solver.execution_plan  # Architecture, distribution, bases, and assembly decisions
+solver.rhs_plan        # Lazy RHS plan, or nothing when unavailable
 ```
 
 ### Methods
@@ -64,12 +65,17 @@ The initial and subsequent timesteps must be finite and positive. `step!` also
 requires `sim_time + dt` to be finite and strictly later than `sim_time` in
 Float64. It checks this before updating boundary conditions, forcing, or history.
 
-### Internal solver build path
+### Solver setup and time stepping
 
-At construction the solver parses the equations, builds the matrices or
-Fourier operators for the backend, prepares per-mode solves where applicable,
-and compiles the explicit RHS. Moving and spatial boundary data are
-initialized at `t = 0`. [Compiled RHS](@ref rhs-compilation)
+`InitialValueSolver` parses the equations, prepares the linear solves
+required by the backend, and initializes boundary data at `t = 0`.
+Inspect `solver.execution_plan` to see which matrices were assembled.
+See [Compiled RHS](@ref rhs-compilation) for explicit terms and fallback settings.
+
+Each step refreshes time-dependent boundary data. After a successful step,
+the solver updates the solution fields, clock, and temporal filters.
+`step!` then checks scheduled checkpoints. With `run!`, output handlers
+and callbacks run before that check.
 
 ## BoundaryValueSolver
 
@@ -324,7 +330,8 @@ CFL keywords also become mutable controller fields.
 | max_dt | Inf | your output cadence | Hard ceiling on dt |
 
 `min_change` limits the ratio between successive steps. There is no absolute
-minimum `dt`.
+minimum `dt`. The [first CFL calculation after a grid change](../api/analysis.md#compute_timestep)
+uses the new grid spacing immediately and still respects `max_dt`.
 
 ### Diffusive Limit for Explicit Diffusion
 

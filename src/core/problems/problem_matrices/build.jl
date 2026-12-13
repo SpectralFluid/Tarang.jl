@@ -124,6 +124,11 @@ function build_matrix_expressions!(problem::Problem)
         try
             if problem isa InitialValueProblem
                 _validate_ivp_equation_format(lhs, rhs, problem.variables)
+            elseif problem isa LinearBoundaryValueProblem &&
+                   _ivp_depends_on_variables(rhs, _problem_variable_operands(problem.variables))
+                throw(ArgumentError("A linear boundary-value problem requires all unknowns " *
+                                    "on the left. Move the unknown terms to the left and " *
+                                    "keep only prescribed forcing on the right."))
             end
             eq_data = EquationIR(build_equation_expressions(lhs, rhs, problem.variables))
             eq_data["equation_index"] = i

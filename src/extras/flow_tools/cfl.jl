@@ -55,6 +55,7 @@ mutable struct CFL
     diffusivities::Vector{CFLDiffusivity}
     current_dt::Float64
     iteration_count::Int
+    geometry_version::UInt
     reducer::GlobalArrayReducer
     frequency_buffers::IdDict{VectorField,Any}
     local_maxes::Vector{Float64}
@@ -71,7 +72,8 @@ mutable struct CFL
         comm = solver.base !== nothing ? solver_comm(solver.problem) : MPI.COMM_WORLD
         reducer = GlobalArrayReducer(comm)
         cfl = new(solver, initial_dt, safety, threshold, max_change, min_change, max_dt,
-                 cadence, VectorField[], CFLDiffusivity[], min(initial_dt, max_dt), 0, reducer,
+                 cadence, VectorField[], CFLDiffusivity[], min(initial_dt, max_dt), 0,
+                 solver.geometry_version, reducer,
                  IdDict{VectorField,Any}(), Float64[])
         return cfl
     end
@@ -278,12 +280,15 @@ A sharp CFL violation (proposed drops by 50%, say) always passes through
 because it exceeds the threshold.
 """
 function compute_timestep(cfl::CFL)
-
+    # A checkpoint or output may have already rebuilt the solver. In either
+    # case the old CFL bound and change limits belong to the previous grid.
+    _sync_ivp_geometry!(cfl.solver)
+    resized = cfl.geometry_version != cfl.solver.geometry_version
     cfl.iteration_count += 1
     cfl.current_dt = min(cfl.current_dt, cfl.max_dt)
 
     # Only compute every cadence iterations
-    if cfl.iteration_count % cfl.cadence != 0
+    if !resized && cfl.iteration_count % cfl.cadence != 0
         return cfl.current_dt
     end
 
@@ -372,7 +377,7 @@ function compute_timestep(cfl::CFL)
     end
 
     # Limit change rate (only after first real CFL computation)
-    if cfl.iteration_count > 1 && cfl.current_dt > 0 && cfl.current_dt != min(cfl.initial_dt, cfl.max_dt)
+    if !resized && cfl.iteration_count > 1 && cfl.current_dt > 0 && cfl.current_dt != min(cfl.initial_dt, cfl.max_dt)
         max_allowed = cfl.current_dt * cfl.max_change
         min_allowed = cfl.current_dt * cfl.min_change
         proposed_dt = clamp(proposed_dt, min_allowed, max_allowed)
@@ -383,7 +388,7 @@ function compute_timestep(cfl::CFL)
     # Sticky-dt hysteresis: only commit changes larger than `threshold`
     # (relative) to avoid invalidating the cached LU factorization on every
     # CFL call. Default threshold = 0.1 (10%); set to 0.0 to disable.
-    if cfl.current_dt > 0 && cfl.threshold > 0
+    if !resized && cfl.current_dt > 0 && cfl.threshold > 0
         rel_change = abs(proposed_dt - cfl.current_dt) / cfl.current_dt
         if rel_change <= cfl.threshold
             # Change is inside the hysteresis band — stick with current dt.
@@ -392,6 +397,7 @@ function compute_timestep(cfl::CFL)
     end
 
     cfl.current_dt = proposed_dt
+    cfl.geometry_version = cfl.solver.geometry_version
     return proposed_dt
 end
 

@@ -680,9 +680,12 @@ One-step schemes (Runge–Kutta, ETD RK, CNAB1 and SBDF1) can advance from
 the restored fields and clock. For multistep schemes, new checkpoints also
 store accepted solution levels, recent timesteps and the tendencies or
 per-mode history used by the selected solver path. Continuation restores those
-levels when the timestepper, fields, execution path, and MPI decomposition
-match. Rebuild the original equations and physical parameters before resuming;
-the checkpoint does not contain the Julia model definition.
+levels when the model, timestepper, fields, execution path, and MPI decomposition
+match. Recreate the original equations and physical parameters before loading.
+For [deterministic forcing](stochastic_forcing.md#DeterministicForcing), the history check includes
+the target, callback, and parameters. A changed or removed source requires
+fresh history even when the saved fields can be restored. Pass numerical
+settings through the forcing's `parameters` so the check can compare them.
 
 An older checkpoint or a changed decomposition can still restore the fields.
 When multistep history cannot be reused, Tarang warns and rebuilds it from

@@ -325,7 +325,10 @@ end
 Restore `solver.state` and the simulation clock from a checkpoint written at any
 rank count. New multistep checkpoints restore accepted time levels and step
 sizes when the scheme, field configuration, execution path and decomposition
-match. Older checkpoints and changed configurations reseed from the loaded fields.
+match. The comparison includes registered deterministic sources and numerical
+callback captures. Set model constants through explicit parameters since
+callbacks can also read globals that the solver cannot inspect. Checkpoints
+without a matching source signature reseed from the loaded fields.
 
 Registered stochastic forcing must match the saved configuration. A legacy
 checkpoint without forcing state cannot reproduce a stochastic trajectory and

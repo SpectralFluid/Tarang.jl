@@ -11,6 +11,7 @@ const roc = Base.get_extension(Tarang, :TarangAMDGPUExt)
 const comm = MPI.COMM_WORLD
 include("gpu_workspace_cases.jl")
 include("gpu_float32_cases.jl")
+include("solver_grid_consistency_cases.jl")
 
 @testset "AMDGPU extension" begin
     @test roc !== nothing
@@ -167,6 +168,7 @@ if has_amdgpu()
     if MPI.Comm_size(comm) == 1
         @testset "AMD GPU numerical checks" begin
             check_scaled_field_diagnostics(arch)
+            check_solver_grid_consistency(arch)
             check_device_rolling_pickup(arch)
             check_device_constraint_cases(arch)
             check_forcing_grid_registration(arch)
