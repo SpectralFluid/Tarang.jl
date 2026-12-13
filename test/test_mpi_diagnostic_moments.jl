@@ -33,16 +33,19 @@ function audit_comm(comm)
     for T in (Float32, Float64, ComplexF32, ComplexF64, Int64), empty_first in (false, true)
         sizes = [empty_first && r == 0 ? 0 : r + 2 for r in 0:np-1]
         parts = [sample(T, members[r+1], sizes[r+1]) for r in 0:np-1]
-        data, all_data = parts[rank+1], vcat(parts...)
+        data = parts[rank+1]
+        # Keep the input in T. NetCDF diagnostics widen samples before summing or squaring.
+        reference_type = T <: Complex ? ComplexF64 : Float64
+        all_data = reference_type.(vcat(parts...))
         s, s2, n = sum(all_data), sum(abs2, all_data), length(all_data)
         references = (s / n, (s2 - abs2(s) / n) / max(1, n-1), sqrt(s2 / n))
         for (fn, reference) in zip((Tarang._global_mean_val, Tarang._global_var_val, Tarang._global_rms_val), references)
             actual = counted(() -> fn(data, field), np > 1 ? 1 : 0)
             @test typeof(actual) == typeof(reference)
-            @test isequal(actual, reference) || isapprox(actual, reference; rtol=5e-6, atol=5e-6)
+            @test isequal(actual, reference) || isapprox(actual, reference; rtol=1e-12, atol=1e-12)
         end
         actual = counted(() -> global_mean(reducer, data), 1)
-        reference = n == 0 ? 0.0 : (T <: Complex ? ComplexF64(s) : Float64(s)) / n
+        reference = n == 0 ? 0.0 : s / n
         @test typeof(actual) == typeof(reference)
         @test actual ≈ reference
     end
@@ -55,8 +58,8 @@ function audit_comm(comm)
         mean_deviation = sum(all_deviations) / length(all_deviations)
         expected = sum(x -> abs2(x - mean_deviation), all_deviations) / (length(all_deviations)-1)
         actual = counted(() -> Tarang._global_var_val(data, field), np > 1 ? 1 : 0)
-        @test actual isa T
-        @test actual ≈ T(expected)
+        @test actual isa Float64
+        @test actual ≈ expected
     end
 
     # A view must retain its logical subset; parent(view) is not a local slab.
