@@ -91,7 +91,7 @@ end
     guidance_paths = (
         joinpath(repository_root, "README.md"),
         joinpath(repository_root, "docs", "src", "index.md"),
-        joinpath(repository_root, "docs", "src", "pages", "testing.md"),
+        joinpath(repository_root, "docs", "development", "testing.md"),
         joinpath(repository_root, "scripts", "gpu_ci_report.sh"),
     )
 

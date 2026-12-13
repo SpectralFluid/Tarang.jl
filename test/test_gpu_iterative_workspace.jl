@@ -145,6 +145,24 @@ end
     end
 end
 
+@testset "CG verifies the residual of the rescaled solution" begin
+    # This SPD matrix has a nearly free constant mode. The recurrence can
+    # reach roundoff while cancellation in A*x leaves a residual near 1e-4.
+    A = sparse(ComplexF64[1+1e-12 -1; -1 1+1e-12])
+    rhs = ComplexF64[π, exp(1)]
+    solver = _array_iterative_solver(:cg, A; tol=1e-10, maxiter=10)
+    @test_throws "did not converge" Tarang.MatSolvers.solve!(similar(rhs), solver, rhs)
+    @test rhs == ComplexF64[π, exp(1)]
+    in_place = copy(rhs)
+    @test_throws "did not converge" Tarang.MatSolvers.solve!(in_place, solver, in_place)
+
+    # Reuse the same workspace with a resolvable RHS after the failed solve.
+    b = ComplexF64[1, -1]
+    x = copy(b)
+    @test Tarang.MatSolvers.solve!(x, solver, x) === x
+    @test norm(A*x - b) <= solver.tol * norm(b)
+end
+
 @testset "CG breakdown test is relative to the operator scale" begin
     n = 16
     A = spdiagm(-1 => fill(-0.1+0im,n-1), 0 => fill(2.0+0im,n), 1 => fill(-0.1+0im,n-1))

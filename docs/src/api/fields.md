@@ -1,10 +1,10 @@
 # Fields API
 
-Fields represent variables in your PDE system. Tarang.jl provides scalar, vector, and tensor fields with CPU, GPU, and MPI support.
+Scalar, vector, and tensor fields store PDE variables on the domain's CPU, GPU, or MPI layout.
 
 ## Quick Field Creation
 
-The simplest way to create fields is from a domain:
+Construct fields from a domain.
 
 ```julia
 domain = PeriodicDomain(128, 128)
@@ -56,6 +56,9 @@ set_coeff_data!(field, array)
 
 Use `get_grid_data` and `get_coeff_data` when the field is already in the
 requested layout. These accessors return the existing buffer directly.
+The solver reuses field storage. Use `copy(grid_data!(field))` to keep an
+independent snapshot and reacquire the buffer after stepping or
+[changing resolution](../pages/fields.md#Field-resolution).
 
 ### Layout Management
 
@@ -135,7 +138,7 @@ tau_xy = tau.components[1, 2]
 
 ## GPU Fields
 
-All field operations work on GPU arrays when the domain uses `device=GPU()`:
+A field inherits its GPU storage from the domain.
 
 ```julia
 using CUDA
@@ -149,5 +152,3 @@ forward_transform!(u)            # Uses cuFFT
 Fields are parametric: `ScalarField{T, S}` where:
 - `T`: element type (`Float64`, `Float32`, etc.)
 - `S`: storage backend (`SerialFieldStorage`, `TransposableFieldStorage`)
-
-This enables the compiler to specialize operations based on element type and storage strategy.

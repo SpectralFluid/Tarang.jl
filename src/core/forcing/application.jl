@@ -49,7 +49,7 @@ end
 
 function _check_stochastic_forcing_target(forcing::StochasticForcingType, field::ScalarField)
     _check_forcing_architecture(forcing, field)
-    physical_shape = field.domain === nothing ? () : global_shape(field.domain)
+    physical_shape = get_scaled_shape(field)
     forcing.field_size == physical_shape || throw(ArgumentError(
         "Forcing grid $(forcing.field_size) does not match the global physical grid " *
         "$physical_shape of field '$(field.name)'"))
@@ -100,12 +100,10 @@ function apply_forcing!(rhs::ScalarField, forcing::StochasticForcingType, t::Rea
 end
 
 """
-    store_prevsol!(forcing::StochasticForcing, sol::AbstractArray)
+    store_prevsol!(forcing::StochasticForcing, sol)
 
-Store the current solution for Stratonovich work calculation.
-Works on both CPU and GPU arrays.
-
-Call this at the **beginning** of each timestep, before advancing.
+Copy the forced scalar field or its complex Fourier coefficients before
+each step. The midpoint work diagnostic reads this snapshot after the step.
 """
 function store_prevsol!(forcing::StochasticForcing{T, N, A, CA}, sol::AbstractArray{Complex{T}, N}) where {T, N, A, CA}
     if sol isa PencilArrays.PencilArray
@@ -308,27 +306,12 @@ function _diagnostic_inner_product(forcing::StochasticForcing{T, N},
 end
 
 """
-    work_stratonovich(forcing::StochasticForcing, sol::AbstractArray)
+    work_stratonovich(forcing::StochasticForcing, sol)
 
-Compute work done by forcing using Stratonovich interpretation.
-Works on both CPU and GPU arrays.
-
-## Formula
-
-    W = Re⟨(ψⁿ + ψⁿ⁺¹)/2 · ΔF̂*⟩
-
-where ΔF̂ = √Q̂ · ξ · √dt is the forcing increment over dt.
-
-This correctly accounts for the correlation between forcing and response.
-
-## Arguments
-
-- `forcing`: StochasticForcing with prevsol stored
-- `sol`: Current solution ψⁿ⁺¹
-
-## Returns
-
-Work done during this timestep (scalar, units of energy).
+Return the work over one step, `dt * P((q_old + q_new) / 2)`, where `P`
+pairs the field with the cached forcing using the selected metric.
+Pass the field or its Fourier coefficients **after** advancing. This
+returns zero if `store_prevsol!` has never saved the pre-step field.
 """
 function work_stratonovich(forcing::StochasticForcing{T, N}, sol::Union{ScalarField,AbstractArray{Complex{T}, N}}) where {T, N}
     if forcing.prevsol === nothing
@@ -346,20 +329,13 @@ function work_stratonovich(forcing::StochasticForcing{T, N}, sol::Union{ScalarFi
 end
 
 """
-    work_ito(forcing::StochasticForcing, sol::AbstractArray)
+    work_ito(forcing::StochasticForcing, sol_prev)
 
-Compute work done by forcing using Itô interpretation.
-Works on both CPU and GPU arrays.
-
-## Formula
-
-    W_Itô = Re⟨ψⁿ · ΔF̂*⟩ + ε · dt
-
-where ΔF̂ = √Q̂ · ξ · √dt is the forcing increment.
-
-The drift correction ε · dt accounts for the Itô-Stratonovich conversion.
-In Itô calculus, ψⁿ is independent of Fⁿ⁺¹, so ⟨ψⁿ · ΔF̂⟩ = 0.
-The drift ensures ⟨W_Itô⟩ = ⟨W_Stratonovich⟩ = ε · dt.
+Return the Itô work over one step, `dt * (P(q_old) + ε)`. Pass a copy of
+the field or its complex Fourier coefficients from **before** the step
+and call this function after generating the draw. The pre-step field is
+independent of the new phases, so the drift correction `ε * dt` supplies
+the expected input. This function reads `sol_prev` directly.
 """
 function work_ito(forcing::StochasticForcing{T, N}, sol_prev::Union{ScalarField,AbstractArray{Complex{T}, N}}) where {T, N}
     work = _diagnostic_inner_product(forcing, sol_prev)

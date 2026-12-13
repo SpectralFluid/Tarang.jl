@@ -31,6 +31,7 @@ function _advance_step!(solver::InitialValueSolver, dt::Real)
     dt = _checked_timestep(dt, solver.sim_time)
     start_time = time()
 
+    _sync_ivp_geometry!(solver)
     _refresh_step_boundary_conditions!(solver, dt)
     previous_state = solver.timestepper_state
     previous_dt = solver.dt
@@ -333,6 +334,7 @@ so the single-mode operator matrices are correct. Falls back to the (legacy)
 global `L \\ F` solve only when no per-mode subproblems are available.
 """
 function solve_linear!(solver::BoundaryValueSolver; collect_scattered::Bool=true)
+    _sync_bvp_geometry!(solver)
     sps = solver.subproblems
     gpu_state = any(_field_uses_gpu, solver.state)
     if !isempty(sps) && any(sp -> sp.L_min !== nothing, sps)
@@ -371,22 +373,22 @@ function _factor_bvp_matrix(sp::Subproblem, choice)
     st = _subproblem_solver_type(choice)
     kwargs = _subproblem_solver_kwargs(choice)
     try
-        return MatSolvers.solver_instance(st, sp.L_min; kwargs...)
+        return MatSolvers.solver_instance(st, sp.L_min; kwargs...), false
     catch err
         if _gpu_subproblem_execution(sp)
             pinned = _gpu_singular_factorization(sp, st, sp.L_min, kwargs, "boundary-value system")
-            pinned !== nothing && return pinned
+            pinned !== nothing && return (pinned, true)
             error("GPU BVP factorization with $(st) failed; CPU SPQR/dense fallback is disabled. " *
                   "Original error: $(sprint(showerror, err))")
         end
         try
-            return MatSolvers.solver_instance(MatSolvers.SPQRSolver, sp.L_min)
+            return MatSolvers.solver_instance(MatSolvers.SPQRSolver, sp.L_min), false
         catch qr_err
             # Dense `A \ b` is the documented last tier, but record WHY both sparse
             # factorizations declined — otherwise the drop to dense is invisible.
             @warn "BVP: $(st) and sparse QR both failed to factor L_min; falling back to a " *
                   "dense solve for group=$(sp.group)" maxlog = 1 exception = qr_err
-            return Matrix(sp.L_min)
+            return Matrix(sp.L_min), false
         end
     end
 end
@@ -399,17 +401,18 @@ end
 function _bvp_lhs_solver(sp::Subproblem)
     choice = sp.solver.base.matsolver
     # A Newton step builds a fresh Jacobian on every iteration.
-    sp.problem isa NonlinearBoundaryValueProblem && return _factor_bvp_matrix(sp, choice)
+    sp.problem isa NonlinearBoundaryValueProblem && return first(_factor_bvp_matrix(sp, choice))
     L = sp.L_min
     cached = sp.runtime.bvp_solver
     if cached !== nothing && cached.matrix === L && cached.choice === choice &&
        _same_bvp_entries(L, cached.snapshot)
         return cached.factor
     end
-    factor = _factor_bvp_matrix(sp, choice)
+    factor, pinned = _factor_bvp_matrix(sp, choice)
+    sp.runtime.L_backend = nothing
     # L_min is publicly mutable. Equality with an independent snapshot also
     # detects in-place edits, including changes to its sparsity pattern.
-    sp.runtime.bvp_solver = _BVPFactorization(L, copy(L), choice, factor)
+    sp.runtime.bvp_solver = _BVPFactorization(L, copy(L), choice, factor, pinned)
     return factor
 end
 
@@ -421,14 +424,17 @@ function _bulk_forcing_fields(problem, state, equations, rhs_key)
     fields = ScalarField[]
     targets = [Int[] for _ in problem.equation_data]
     slots = IdDict{Any,Int}()
-    template = argmax(f -> length(f.bases), state)
     for i in equations
         eq = problem.equation_data[i]
         expr = get(eq, rhs_key, nothing)
         rhs_key == "F_expr" && expr === nothing && (expr = get(eq, "F", nothing))
         _is_zero_F_expr(expr) && continue
+        template = _equation_forcing_template(eq, state)
         value = evaluate_solver_expression(expr, problem.variables; layout=:g, template)
         components = scalar_components(value)
+        for component in components
+            _check_solver_grid(template, component, "Equation forcing")
+        end
         n = sum(_coeff_space_dofs, components)
         repetitions = value isa ScalarField && n > 0 ? div(eq.equation_size, n) : 1
         n * repetitions == eq.equation_size || throw(DimensionMismatch(
@@ -472,26 +478,59 @@ function _solve_bvp_per_subproblem!(solver::BoundaryValueSolver)
     dist = isempty(sps) ? nothing : sps[1].dist
     _state_stash = to_solve_layout!(state, dist)
     _F_stash = to_solve_layout!(pde_F, dist)
-    for sp in sps
-        sp.L_min === nothing && continue
-        # Override the M-gated target cache with the BVP bulk-equation targets.
-        sp.runtime.eqn_targets = bvp_targets
-        n_eq = size(sp.L_min, 1)
-        rhs = _sp_stage_vector!(sp, :bvp_rhs, n_eq)
-        gather_eqn_F!(rhs, sp, solver, pde_F, state)
-        alg_f = _sp_stage_vector!(sp, :bvp_algebraic_rhs, n_eq)
-        gather_alg_F!(alg_f, sp)
-        apply_bc_override!(rhs, alg_f, sp, 1.0)
-
-        x = _sp_stage_vector!(sp, :bvp_solution, size(sp.L_min, 2))
-        _solve_cached_system!(x, _bvp_lhs_solver(sp), rhs)
-        scatter_inputs(sp, x, state)
-    end
-    from_solve_layout!(_state_stash, dist)
-    # Forcing fields are discarded after this solve; just restore their FFT-pencil
-    # storage pointer (no transpose back needed).
-    for (f, fft_pa) in _F_stash
-        set_coeff_data!(f, fft_pa)
+    try
+        local_rhs_norm = _collectively(dist, "assemble boundary-value forcing") do
+            largest = 0.0
+            for sp in sps
+                sp.L_min === nothing && continue
+                sp.runtime.eqn_targets = bvp_targets
+                n_eq = size(sp.L_min, 1)
+                rhs = _sp_stage_vector!(sp, :bvp_rhs, n_eq)
+                gather_eqn_F!(rhs, sp, solver, pde_F, state)
+                alg_f = _sp_stage_vector!(sp, :bvp_algebraic_rhs, n_eq)
+                gather_alg_F!(alg_f, sp)
+                apply_bc_override!(rhs, alg_f, sp, 1.0)
+                largest = max(largest, norm(rhs))
+            end
+            largest
+        end
+        # A theoretically zero mode can contain FFT roundoff from the forcing
+        # in another mode, including one owned by a different rank.
+        rhs_norm = dist.size > 1 ? MPI.Allreduce(local_rhs_norm, MPI.MAX, dist.comm) : local_rhs_norm
+        _collectively(dist, "boundary-value solve") do
+            for sp in sps
+                sp.L_min === nothing && continue
+                n_eq = size(sp.L_min, 1)
+                rhs = _sp_stage_vector!(sp, :bvp_rhs, n_eq)
+                x = _sp_stage_vector!(sp, :bvp_solution, size(sp.L_min, 2))
+                factor = _bvp_lhs_solver(sp)
+                if factor isa MatSolvers.SPQRSolver
+                    MatSolvers.solve!(x, factor, rhs; require_consistent=true,
+                                      system="boundary-value", rhs_norm)
+                else
+                    _solve_cached_system!(x, factor, rhs)
+                    if sp.runtime.bvp_solver.pinned
+                        # A singular device factor can have a gauge row pinned.
+                        # Verify the solution against the original equations.
+                        residual = _sp_stage_vector!(sp, :bvp_residual, n_eq)
+                        _apply_subproblem_operator!(residual, _subproblem_operator(sp, :L, x), x)
+                        residual .-= rhs
+                        tol = 32 * max(size(sp.L_min)...) * eps(real(eltype(x))) *
+                              (norm(sp.L_min) * norm(x) + rhs_norm)
+                        norm(residual) <= tol || throw(ArgumentError("Inconsistent boundary-value system in group $(sp.group)"))
+                    end
+                end
+            end
+        end
+        for sp in sps
+            sp.L_min === nothing && continue
+            scatter_inputs(sp, _sp_stage_vector!(sp, :bvp_solution, size(sp.L_min, 2)), state)
+        end
+    finally
+        from_solve_layout!(_state_stash, dist)
+        for (f, fft_pa) in _F_stash
+            set_coeff_data!(f, fft_pa)
+        end
     end
     return solver
 end
@@ -508,6 +547,7 @@ end
 #
 # Falls back to the legacy global Newton when no per-mode subproblems are present.
 function solve_nonlinear!(solver::BoundaryValueSolver)
+    _sync_bvp_geometry!(solver)
     sps = solver.subproblems
     if isempty(sps) || all(sp -> sp.L_min === nothing, sps)
         return _solve_nonlinear_global!(solver)

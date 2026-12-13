@@ -24,6 +24,7 @@ using Tarang
 using LinearAlgebra
 using Random
 include("gpu_float32_cases.jl")
+include("solver_grid_consistency_cases.jl")
 include("gpu_boundary_cases.jl")
 using CUDA
 
@@ -75,6 +76,7 @@ else
 
     @testset "GPU transform correctness vs CPU" begin
         check_scaled_field_diagnostics(GPU(backend=:cuda))
+        check_solver_grid_consistency(GPU(backend=:cuda))
         check_device_rolling_pickup(GPU(backend=:cuda))
         check_device_constraint_cases(GPU(backend=:cuda))
         @testset "2D RealFourier" begin

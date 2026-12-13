@@ -1,31 +1,21 @@
 # Operators API
 
-Operators compute derivatives and other mathematical operations on fields. Tarang.jl provides a symbolic syntax for natural mathematical notation in equations.
+Build spectral operators in Julia or use their names in equation strings.
 
 ## Overview
 
-Tarang.jl supports:
-- **Differential operators**: grad (∇), divergence (div), curl, lap (Δ, ∇²)
-- **Coordinate derivatives**: `∂x`, `∂y`, `∂z`, … in equation strings; `d(field, coord, order)` in Julia code
-- **Time derivatives**: ∂t
-- **Field operations**: dot (⋅), cross (×)
-- **Custom operators**: helper functions that compose the built-in operators
-
-Operators are **lazy**: `∇(T)` builds a `Gradient` object, it does not compute anything.
-Call `evaluate` to get a field back:
+`∇(T)` builds a lazy `Gradient`. Call `evaluate` to compute its field.
 
 ```julia
 ∇T = ∇(T)            # Gradient{ScalarField{...}}  — an unevaluated operator
 ∇T = evaluate(∇(T))  # VectorField                 — the computed gradient
 ```
 
-Inside an equation string (`add_equation!`) you never call `evaluate` — the solver does it.
+The solver evaluates operators in equation strings.
 
 ## Unicode Operators
 
-Tarang.jl uses Unicode mathematical symbols for readable, publication-quality code.
-Some names are **callable Julia functions**, others exist **only inside equation strings** —
-the last column says which:
+Some Unicode names are Julia functions. Others are tokens available only in equation strings.
 
 | Syntax | Description | Typing | Available as |
 |--------|-------------|--------|--------------|
@@ -60,7 +50,7 @@ add_equation!(problem, "∂t(T) - kappa*Δ(T) = -u⋅∇(T)")
 
 ## Setup used by the examples below
 
-Every programmatic example on this page runs against this 2-D periodic domain:
+The Julia examples use this 2D periodic domain unless they define their own.
 
 ```julia
 using Tarang
@@ -117,8 +107,7 @@ ensure_layout!(∇T.components[1], :g)
 get_grid_data(∇T.components[1])           # ∂T/∂x = cos(x)cos(y), error 2.1e-15
 ```
 
-The components live on the *evaluated* field: `∇(T).components` does not exist, because
-`∇(T)` is still an operator.
+Read components from the evaluated field.
 
 Applied to a `VectorField`, `grad` returns a `TensorField` with `(∇u)[i,j] = ∂u_j/∂x_i`
 (the first index is the derivative direction).
@@ -224,10 +213,7 @@ set!(u.components[1], (x, y) -> sin(y))
 set!(u.components[2], (x, y) -> cos(x))
 ```
 
-There is no vortex-stretching term in 2D, and you cannot write one: with a *scalar* `omega`,
-`omega⋅∇(u)` is a scalar dotted with a tensor, and the solver rejects it on the first step
-with `UnrecognizedRHSExpression`. Stretching only makes sense on a 3-D domain, where
-`omega` is a `VectorField`; there the same equation with `+ omega⋅∇(u)` compiles and steps.
+Vortex stretching vanishes in 2D because the vorticity is scalar.
 
 **Return type**: `Curl` operator; evaluates to `ScalarField` (2D) or `VectorField` (3D).
 
@@ -381,7 +367,8 @@ add_equation!(problem, "∂t(T) - kappa*Δ(T) = -u⋅∇(T)")
 add_equation!(problem, "∂t(u) - nu*Δ(u) = -u⋅∇(u)")
 ```
 
-**Note**: Only use in InitialValueProblem (Initial Value Problems). Not valid for BVP or EigenvalueProblem.
+In an IVP, `dt` supplies the time derivative. In an EVP, it supplies the mass
+matrix for the eigenvalue term. Steady BVP equations omit it.
 
 ---
 
@@ -437,8 +424,7 @@ adv = evaluate(u ⋅ ∇(T))     # ScalarField, u·∇T — error ~1e-15 against
 
 ### Cross Product
 
-The cross product is a 3-D operation, so it needs a 3-D domain. As with the Poisson block,
-this one uses fresh names so it does not disturb the 2-D setup used by the sections below:
+The cross product requires a 3D domain.
 
 ```julia
 coords3 = CartesianCoordinates("x", "y", "z")
@@ -463,8 +449,6 @@ inside `curl` — see **Curl** above for the supported vorticity form.
 ---
 
 ## Composite Operators
-
-Combine operators for complex expressions.
 
 ### Vector Laplacian
 
@@ -527,7 +511,7 @@ g = ScalarField(domain, "g")
 set!(g, (x, y) -> cos(2x))
 ```
 
-The quoted figure is the measured maximum difference.
+The reported errors are maximum absolute differences.
 
 ### Linearity
 
@@ -575,9 +559,7 @@ run!(solver; stop_iteration=10, progress=false)
 solver.rhs_plan.is_compiled      # true
 ```
 
-This is the supported way to inject a hand-built term: an equation string can only see
-fields of the problem and names registered with `add_parameters!` — it cannot see plain
-Julia globals, and there is no `field.rhs` / `field.data` to write into.
+Register the expression with `add_parameters!` before referring to it by name.
 
 ### Using Built-in Operators in Equations
 
@@ -601,8 +583,6 @@ add_equation!(problem, "∂t(T) - kappa*Δ(T) = -u⋅∇(T)")
 ## Equation Parsing
 
 ### Symbolic Syntax
-
-Tarang.jl parses equation strings into operator applications:
 
 ```julia
 # String equation
@@ -656,8 +636,6 @@ rank owns only part of that axis. Express those terms with `grad`/`div` on the i
 multiply.
 
 ### Use sparse differentiation
-
-Chebyshev/Legendre derivatives are sparse matrix operations - very efficient.
 
 ---
 

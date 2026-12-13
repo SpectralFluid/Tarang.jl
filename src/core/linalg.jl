@@ -11,8 +11,8 @@ for spectral PDE solvers, with particular focus on:
 
 # LinearAlgebra, SparseArrays, LoopVectorization, StaticArrays already in Tarang.jl
 
-# Import BLAS symbols for direct calls
-import LinearAlgebra.BLAS: gemm!, gemv!, axpy!, scal!
+# Keep LinearAlgebra.axpy! available for device dispatch in CG and GMRES.
+import LinearAlgebra.BLAS: gemm!, gemv!, scal!
 
 # Matrix-vector multiplication types
 abstract type MatVecOp end
@@ -209,7 +209,7 @@ end
 
 @inline function _axpy_vector!(::CPU, ::CPU, α::Real,
                                x::StridedVector{T}, y::StridedVector{T}) where {T<:BlasTypes}
-    axpy!(T(α), x, y)
+    BLAS.axpy!(T(α), x, y)
     return y
 end
 @inline function _axpy_vector!(::AbstractArchitecture, ::AbstractArchitecture, α::Real,

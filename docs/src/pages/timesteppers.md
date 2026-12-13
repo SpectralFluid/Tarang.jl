@@ -1,10 +1,7 @@
 # Time Steppers
 
-Time steppers integrate PDEs forward in time.
-
-## Overview
-
-Tarang.jl provides several families of time integration schemes:
+Choose a timestepper by the terms you treat implicitly and the backend that
+will run the solve. The execution table below lists supported combinations.
 
 | Family | Type | Best For |
 |--------|------|----------|
@@ -15,11 +12,8 @@ Tarang.jl provides several families of time integration schemes:
 
 ## IMEX Runge-Kutta
 
-All RK methods use Additive Runge-Kutta (ARK) schemes:
-- Linear terms (LHS) are treated **implicitly**
-- Nonlinear terms (RHS) are treated **explicitly**
-
-This allows stable integration of stiff problems with larger timesteps.
+Additive Runge–Kutta methods treat the linear left-hand side implicitly and
+the right-hand side explicitly. The explicit terms still limit the timestep.
 
 ### RK111
 
@@ -31,21 +25,8 @@ implicit solve, `(M + Δt·L) X_{n+1} = M X_n + Δt·F(X_n, t)`.
 timestepper = RK111()
 ```
 
-- **Implicit part**: Backward Euler (linear terms)
-- **Explicit part**: Forward Euler (nonlinear terms), evaluated at the old time
-  *inside* the implicit solve, so the step is stiffly accurate and boundary
-  conditions hold exactly after it
-- **Accuracy**: O(Δt)
-- **Use case**: Testing, simple problems
-
-!!! note "Why the two-row form matters"
-    The single-row form (`A_exp = [0]`, `b_exp = [1]`) is a Lie splitting: it takes
-    the implicit stage first and adds `Δt·F` afterwards. On a tau/boundary-value
-    problem that leaves an O(Δt) boundary residual on every step whenever the
-    explicit forcing is not tangent to the boundary, and the final projection
-    turned it into an O(1) interior error that did not shrink with `Δt`. The
-    two-row form has no such residual. On pure-Fourier problems the two agree to
-    roundoff.
+The explicit first stage evaluates the old-time forcing. The implicit solve
+then enforces the boundary conditions on the accepted state.
 
 ### RK222
 
@@ -55,11 +36,8 @@ Second-order IMEX Runge-Kutta using a three-stage matched ARS tableau (an explic
 timestepper = RK222()
 ```
 
-- **Implicit part**: ESDIRK with γ = 1 - 1/√2 on stages 2 and 3
-- **Explicit part**: matched three-row explicit tableau with `c = [0, γ, 1]`
-- **Accuracy**: O(Δt²)
-- **Stability**: L-stable
-- **Use case**: General purpose (recommended)
+The diagonal coefficient is `γ = 1 - 1/√2` and the stage times are `[0, γ, 1]`.
+The implicit scheme is L-stable.
 
 ### RK443
 
@@ -71,14 +49,9 @@ and common stage times `c = [0, 1/2, 2/3, 1/2, 1]`.
 timestepper = RK443()
 ```
 
-- **Implicit part**: four diagonally implicit stages (γ = 1/2)
-- **Explicit part**: 4-stage explicit RK
-- **Accuracy**: O(Δt³)
-- **Stability**: L-stable
-- **Use case**: High accuracy requirements, stiff problems
+The four implicit stages use `γ = 1/2` and are L-stable.
 
-`RK443_IMEX` is a compatibility alias for `RK443`, so `RK443_IMEX()` constructs
-the same timestepper type and has the same CPU, GPU, and MPI execution paths.
+`RK443_IMEX` is a compatibility alias for `RK443` on all backends.
 
 ### RKSMR
 
@@ -94,8 +67,6 @@ timestepper = RKSMR()
 - **Use case**: incompressible spectral DNS where the classic SMR accuracy profile is desired
 
 ## Multistep IMEX Methods
-
-Implicit-Explicit methods treat stiff (linear) terms implicitly and non-stiff (nonlinear) terms explicitly.
 
 ### CNAB (Crank-Nicolson Adams-Bashforth)
 
@@ -131,12 +102,10 @@ problems, their implicit terms vanish and they use the matrix-free field path.
 
 ## Where each scheme runs
 
-The same scheme can take different code paths depending on the architecture and
-the problem. The rule that never varies: a configuration with no correct path
-**raises** at the first `step!` and names the working alternative. Nothing
-silently drops an implicit operator or substitutes a lower-order scheme.
+An unsupported operator or backend raises an error. Field and diagonal paths
+have additional mass and constraint requirements below.
 
-| Configuration | Runs | Refuses (loudly) |
+| Configuration | Supported | Unsupported |
 |---|---|---|
 | Serial CPU, pure Fourier | every scheme (global-matrix path); an attached `SpectralLinearOperator` is applied per mode by RK111/222/443, RKSMR, RKGFY, SBDF2 | an attached operator with any other scheme (`ArgumentError` naming the six) |
 | Serial CPU, any Chebyshev/Jacobi axis | every IMEX RK and multistep scheme through per-mode tau subproblems | ETD (singular mass matrix of a tau/DAE system); an attached `SpectralLinearOperator` (`ArgumentError`) |
@@ -156,31 +125,19 @@ variable-step Adams–Bashforth with the previous accepted right-hand side.
 The Fourier diagonal IMEX solvers reject a step if any mode has a zero or
 nonfinite implicit denominator. Under MPI this rejection applies to every rank.
 
-For `RK222`, `RK443`, and `SBDF2`, MPI CPU problems whose state consists entirely
-of spatial Fourier fields skip global sparse matrix assembly at construction.
-Equation parsing and validation still run; implicit operators are built as
-rank-local Fourier multipliers. This avoids retaining unused global matrices.
-Mixed-basis problems, states containing zero-dimensional fields, and other
-schemes retain their existing construction paths.
-
-Above 4096 coefficients, serial CPU ETD selects an implicit fallback before
-building the dense matrix functions. The choice depends on the scheme and on
-whether white-noise forcing is registered.
-
-`RK222()`, `RK443()`, and `SBDF2()` select internal diagonal solves on GPU Fourier
-problems. CPU matrix and subproblem paths retain the same numerical scheme.
-CPU/device parity is covered by `test/test_gpu_timesteppers_jlarray.jl`.
-
+For `RK222`, `RK443`, and `SBDF2`, MPI CPU solvers with only spatial Fourier
+fields build rank-local multipliers and skip global sparse assembly. Mixed
+bases and states with zero-dimensional fields use the usual assembly path.
 
 ## How Boundary Conditions Are Enforced During Time Stepping
 
-Tarang's stepper is aware of the fact that boundary-condition rows are *algebraic* (have no time derivative), which makes the full system a **differential-algebraic equation** (DAE) rather than a pure ODE. If you write a BC like `T(z=0) = 1`, the corresponding row of the combined `M·dX/dt + L·X = F` system has `M_row = 0`, and the raw accumulated IMEX-RK stage RHS formula produces the **wrong scaling factor** for that row.
+Boundary rows in `M·dX/dt + L·X = F` have zero mass. The implicit stage must
+therefore impose `L_row·X = F_BC` directly. For example, using the evolution
+formula unchanged in RK222 would multiply the wall value by `1/γ ≈ 3.414`.
 
-Concretely, for RK222 (`γ = 1 − 1/√2 ≈ 0.293`), the naive formula enforces `L_row·X = (1/γ)·F_BC = (2+√2)·F_BC ≈ 3.414·F_BC` instead of `F_BC`. A `T(z=0) = 1` BC would produce `T(z=0) ≈ 3.414` in grid space.
+### Algebraic rows in an implicit stage
 
-### The `apply_bc_override!` fix
-
-`step_subproblem_rk!` handles this by **overriding** the BC-row entries of the stage RHS at each stage:
+`apply_bc_override!` replaces the selected entries of the stage right-hand side.
 
 ```
 # (pseudo-code — internal stepper logic, not user API)
@@ -203,7 +160,7 @@ matrix. This includes wall conditions, gauge constraints, and full-field
 equations such as `q = f`, where `f` can be a constant or a spatially varying
 parameter field.
 
-`step_subproblem_multistep!` does the same thing for CNAB / SBDF — the override coefficient there is `b[0]` (the implicit-diagonal coefficient of the multistep formula) instead of `dt·a_ii`, but the mechanism is identical.
+CNAB and SBDF use the multistep solve coefficient `b[0]` for the same override.
 
 ### Time- and space-dependent BCs
 
@@ -215,35 +172,26 @@ profiles that stay fixed in time can reuse values computed during setup.
 2. `_apply_bc_values_to_equations!(solver, stage_time)` — writes the fresh value into `equation_data[eq_idx]["F"]` (as `ConstantOperator` for scalar values or `ArrayOperator` for spatially-varying ones).
 3. `gather_alg_F!` picks up the new F on the next read.
 
-This per-stage refresh (gated on `has_time_dependent_bcs`, so it's free when BCs are constant) preserves the stepper's formal order of accuracy for rapidly-varying BCs. Without it, a multi-stage RK method would freeze the BC at the `t+dt` value and see `O(dt)` error at intermediate stages, silently dropping the order from 2 to 1.
+Refreshing moving data at each stage avoids freezing the wall value at the
+end of the step. Check temporal convergence for the particular PDE.
 
-### Multistep steppers fall through to the same code path
+### Multistep constraints
 
-RK dispatch via `step_rk_imex!` → `step_subproblem_rk!` is the obvious path, but `CNAB1`/`CNAB2`/`SBDF1..4` also dispatch through the subproblem path whenever `problem.compiled.subproblems` is available. The dispatch happens inside each `step_<scheme>!` function: it computes the scheme's `(a, b, c)` coefficient tuples and calls the generic `step_subproblem_multistep!(state, solver, sps, a, b, c)`.
+CNAB and SBDF enforce constraints in the per-mode solve. Global-matrix IMEX
+steppers can project numeric algebraic targets such as `v - u = 2`. Use
+per-mode subproblems for field-valued, inhomogeneous tau boundary data.
 
-Every IMEX stepper that supports the subproblem path enforces these boundary values automatically. The global-matrix path also enforces numeric algebraic targets when it can project them onto the equation's coefficient rows. For example, a periodic system with `v - u = 2` satisfies that constraint at the end of each IMEX step. Use the subproblem path for inhomogeneous tau boundary conditions with field-valued data.
-
-!!! warning "Give each tau variable its own lift"
-    Write `lift(tau1, basis, -1) + lift(tau2, basis, -2)`, not two lifts to the same
-    mode. Duplicate lifts make every per-mode stage matrix singular, and the
-    problem is refused when its equations are parsed, with an error naming the two
-    lifts. (The CPU used to accept the rank-deficient system through a
-    least-squares fallback; with a *moving* boundary condition that recurrence was
-    exponentially unstable — fine for a few dozen steps, then growing without
-    bound while the boundary values stayed exact.) A lift *inside* a derivative
-    operator, as in `div(grad(b) + ez*lift(tau1, b, -1)) + lift(tau2, b, -1)`, is
-    a different row and is fine. For a rank-deficient CPU stage such as a
-    pressure-gauge mode, sparse QR checks that the right-hand side is in the
-    matrix's column space to roundoff. An inconsistent stage rejects the step
-    and restores the accepted field values.
-
-### Why not just always use the override
-
-The override path is only correct for algebraic rows with `F ≠ 0` that we want to enforce directly. Applying it to PDE rows (which have `M ≠ 0`) would break the time integration. The row classification is done once per subproblem at matrix-build time — `sp.bc_rows` lists exactly the rows where the override is needed, and nothing else.
+!!! warning "Independent tau lifts"
+    Two direct lifts in one equation need separate modes, e.g. `-1` and `-2`.
+    A lift inside a derivative gives a different column and may share a mode
+    with a direct lift. Duplicate columns are rejected during parsing. For a
+    rank-deficient CPU stage, sparse QR checks consistency to roundoff. An
+    inconsistent stage restores the last accepted field values.
 
 ## Exponential Time Differencing (ETD)
 
-Exponential integrators solve the linear part of the ODE **exactly** using matrix exponentials, while treating nonlinear terms explicitly. This is fundamentally different from IMEX methods.
+ETD propagates the linear part with a matrix exponential and evaluates the
+nonlinear terms explicitly.
 
 ### How ETD Works
 
@@ -258,8 +206,6 @@ where L is the linear operator and N(u) is the nonlinear term, ETD methods use t
 ```math
 u(t_{n+1}) = e^{h L} u(t_n) + \int_0^h e^{(h-\tau)L} N(u(t_n + \tau)) d\tau
 ```
-
-The key insight is that `exp(hL)` propagates the linear part **exactly**, eliminating stability constraints from stiff linear terms entirely.
 
 ### ETD vs IMEX
 
@@ -287,14 +233,7 @@ Stage 2 (corrector): u_{n+1} = c + h * phi_2(hL) * (N(c) - N(u_n))
 
 where phi_1(z) = (exp(z) - 1) / z and phi_2(z) = (exp(z) - 1 - z) / z².
 
-The corrector needs **both** `N(u_n)` and `N(c)`, and the difference must be weighted by
-`phi_2` — a corrector that applies `phi_1` to `N(c)` alone is only first order.
-
-- **Linear part**: Exact via exp(hL) and phi functions
-- **Nonlinear part**: Explicit 2-stage Runge-Kutta
-- **Accuracy**: O(dt^2)
-- **Stability**: Unconditionally stable for linear terms
-- **Use case**: Very stiff diffusion, reaction-diffusion
+Weight the nonlinear difference `N(c) − N(u_n)` by `phi_2` to retain second order.
 
 ### ETD_CNAB2
 
@@ -312,43 +251,17 @@ u_{n+1} = exp(hL) * u_n
           + h * w * phi_2(hL) * (N(u_n) - N(u_{n-1}))
 ```
 
-Despite the name, the linear term is **not** treated with Crank-Nicolson — "CNAB" refers only
-to the two-step structure. Note that the history term carries `phi_2`, not `phi_1`: applying a
-single `phi_1` to a plain AB2 extrapolation `(3/2)N_n − (1/2)N_{n−1}` is second order only in
-the `hL → 0` limit, and loses accuracy exactly in the stiff regime ETD exists for.
-
-- **Linear part**: Exact via exponential propagator
-- **Nonlinear part**: Adams-Bashforth extrapolation
-- **Accuracy**: O(dt^2)
-- **Startup**: Uses ETD_RK222 for first step
-- **Use case**: Long time integrations with stiff diffusion
+After an `ETD_RK222` startup step, exponential Adams–Bashforth uses `phi_2` to
+weight the forcing history. This preserves second order for stiff linear terms.
 
 ### ETD_SBDF2
 
-Second-order exponential multistep method.
+`ETD_SBDF2` uses the same second-order exponential Adams–Bashforth update
+and `ETD_RK222` startup as `ETD_CNAB2`.
 
 ```julia
 timestepper = ETD_SBDF2()
 ```
-
-**Algorithm:**
-Uses the same implemented variable-step two-step exponential update as `ETD_CNAB2`:
-```
-w = h_n / h_{n-1}
-u_{n+1} = exp(hL) * u_n + h * phi_1(hL) * N_n
-          + h * w * phi_2(hL) * (N_n - N_{n-1})
-```
-
-This is the same second-order exponential-multistep update as `ETD_CNAB2` — both are the ETD
-analogue of AB2, obtained by interpolating `N` linearly between `t_{n-1}` and `t_n` and
-integrating the variation-of-constants formula exactly. The two schemes differ only in
-bookkeeping; pick either.
-
-- **Linear part**: Exact via exponential + phi functions
-- **Nonlinear part**: BDF-style extrapolation
-- **Accuracy**: O(dt^2)
-- **Startup**: Uses ETD_RK222 for first step
-- **Use case**: Stiff problems requiring multistep efficiency
 
 ### Phi Functions
 
@@ -369,32 +282,11 @@ near zero. For a global matrix, `phi_functions_matrix(L, dt)` computes all three
 functions together by scaling and squaring. The cache is reused for the same
 operator and timestep.
 
-### When to Use ETD
+### Linear operator setup
 
-**Ideal for:**
-- Fourier-based spectral methods (L is diagonal)
-- Very stiff diffusion (high viscosity/diffusivity)
-- Reaction-diffusion equations
-- Problems where IMEX requires very small dt
-
-**Less suitable for:**
-- Non-diagonal L (Chebyshev with BCs) - use IMEX instead
-- Large serial problems (see the size limit below)
-- Problems with complex boundary conditions
-
-### Setup (none required)
-
-You do **not** build or install a linear operator. `InitialValueSolver` runs
-`build_solver_matrices!`, which assembles `L_matrix`, `M_matrix` and `F_vector` from the
-equation strings and stores them in `problem.parameters`; the ETD steppers read `L_matrix`
-from there (and use `M_matrix` when present). Anything you write on the **left-hand side** of the
-equation is the linear operator L that gets propagated exactly; anything on the right-hand side is
-the nonlinear term N. So writing `add_equation!(problem, "∂t(T) - nu*lap(T) = 0")` is all it takes
-for `ETD_RK222()` to propagate `nu·∇²` with `exp(hL)` — see the complete example below.
-
-Because the solver assembles these matrices itself, application code should **not** invent or
-manually insert a separate `"L_matrix"`: a hand-built matrix will not share the solver's state
-ordering, and the stepper will silently propagate the wrong operator.
+`InitialValueSolver` assembles the mass and linear operators in its state
+ordering. Put the terms to propagate exponentially on the left. For example,
+`"∂t(T) - nu*lap(T) = 0"` propagates diffusion with `exp(hL)`.
 
 ### Size limit (serial)
 
@@ -406,10 +298,8 @@ and `ETD_SBDF2` uses SBDF2 after startup. With registered white noise,
 timestep. An error in a forcing callback or RHS evaluation propagates to the
 caller and rejects the attempted step.
 
-ETD also refuses tau / DAE formulations outright: a boundary-condition row has no time
-derivative, so the mass matrix is singular and `-M⁻¹L` does not exist
-(`ArgumentError: ETD timesteppers do not support a singular mass matrix`). Use an IMEX RK
-or multistep scheme on wall-bounded problems.
+ETD requires an invertible mass matrix to form `-M⁻¹L`. Use an IMEX scheme
+for tau constraints or other zero-mass rows.
 
 ### Mass operators on field and diagonal paths
 
@@ -424,27 +314,24 @@ imposed by the constraint refresh described in
 
 ### Algebraic constraints on field and diagonal paths
 
-Pure-Fourier GPU solvers, the matrix-free MPI path, and the diagonal-IMEX and
-explicit field steppers have no implicit stage solve. Their algebraic equations
-(rows without a `dt` term) are imposed by a spectral refresh of the state before
-every RHS evaluation and after every step. The refresh solves each equation
-exactly, per Fourier mode, for one algebraic variable `v` whose operator is
-diagonal in Fourier space — any sum of constant multiples of `v`, `lap(v)`,
-`fraclap(v, α)`, nested Laplacians and derivatives of `v` — plus any linear
-combination of other fields, their diagonal derivatives, and constants. A 0-D tau
-variable needs a gauge row such as `integ(v) = 0`, which fixes the mean of `v`;
-without a tau, a mode where the operator vanishes (the mean, for `lap(v)`) is set
-to zero. A vector variable is refreshed from `u - expr = 0`, e.g.
-`u - skew(grad(psi)) = 0`, and equations are solved in dependency order.
+Pure-Fourier GPU, matrix-free MPI, and diagonal or explicit field steppers
+refresh algebraic rows (equations without `dt`) before each RHS evaluation
+and after each step. They solve one unknown per row and Fourier mode in
+dependency order.
 
-Anything else — algebraic variables coupled across equations, a singular
-operator, a row that only restricts time-stepped fields such as `div(u) = 0` —
-raises `ArgumentError` naming the equation: at construction on GPU and
-matrix-free MPI solvers, on the first step otherwise. On CPU global-matrix and
-subproblem solvers the stage solve imposes every constraint; there the refresh only
-makes a state that did not come from a solve (the initial condition, or one edited
-between steps) consistent before the RHS reads it, and never writes a value it
-cannot solve exactly.
+- A scalar row can combine constant multiples of `v`, its derivatives,
+  `lap(v)`, `fraclap(v, α)`, and nested Laplacians. It can also contain other
+  fields, their diagonal derivatives, and constants.
+- With a 0-D tau, add a gauge such as `integ(v) = 0` to fix the mean.
+  Without a tau, a mode where the operator vanishes is set to zero.
+- For a vector, supply a substitution such as `u - skew(grad(psi)) = 0`.
+
+Coupled algebraic unknowns, unsupported singular operators, and rows that
+only restrict stepped fields (such as `div(u) = 0`) raise `ArgumentError`.
+GPU and matrix-free MPI solvers check at construction, other field paths at
+the first step. CPU matrix and subproblem solvers impose constraints in the
+stage solve. They refresh exactly solvable rows before evaluating an initial
+or manually edited state.
 
 Diagonal implicit operators compose nested self-Laplacians, including
 `lap(lap(u))`, with their full Fourier multiplier. A term such as `lap(v)` in
@@ -453,10 +340,8 @@ path. Use a coupled matrix solve or place the coupling on the explicit RHS.
 
 ### Under MPI (pure-Fourier)
 
-The serial size limit does **not** apply to a distributed pure-Fourier problem: a global dense
-matrix exponential cannot run on distributed field vectors, so the distributed path steps each
-Fourier mode with its own scalar exponential and never forms a global matrix (verified: a 128×128
-Fourier heat problem, 8320 coefficients, steps at np=2 with no fallback).
+Distributed pure-Fourier ETD applies a scalar exponential to each mode.
+The serial dense-matrix size limit does not apply.
 
 `ETD_RK222` evaluates a predictor and corrector on each step. `ETD_CNAB2` and
 `ETD_SBDF2` take one ETD-RK2 startup step, then retain the most recent accepted
@@ -465,9 +350,8 @@ with the current-to-previous timestep ratio and one new RHS evaluation.
 
 ### Example: 1D Heat Equation with ETD
 
-The linear part is propagated exactly, so for a purely linear problem ETD is exact at *any*
-timestep — `dt = 0.1` here is far past the explicit diffusive stability limit and still lands on
-the analytic answer.
+For pure linear diffusion the exponential update is exact to roundoff, even
+at `dt = 0.1`, beyond the explicit diffusive stability limit in this example.
 
 ```julia
 using Tarang
@@ -549,12 +433,9 @@ IMEX methods allow larger timesteps by treating diffusion implicitly:
 \Delta t < \frac{C \cdot \Delta x}{u_{max}}
 ```
 
-only constrained by advection, not diffusion.
-
-!!! warning "Explicitly-treated diffusion still limits dt"
-    That holds only for diffusion the timestepper actually treats implicitly. A
-    **spatially varying** coefficient — most importantly an LES eddy viscosity νₑ —
-    cannot go down the implicit path, so it is stepped explicitly and imposes
+!!! warning "Explicit diffusion limits the step"
+    A spatially varying diffusivity, such as an LES eddy viscosity, enters
+    the explicit RHS. Its stability bound is
 
     ```math
     \Delta t \le \frac{2}{\nu_{max} \sum_i \rho_i}
@@ -570,9 +451,8 @@ only constrained by advection, not diffusion.
 
 ### With CFL
 
-`CFL` is constructed from the **solver** (not the problem), and velocities are registered as
-`VectorField`s. The canonical use is to hand the controller to `run!`, which recomputes `dt`
-every `cadence` iterations and updates `solver.dt` for you:
+Construct `CFL` from the solver and register velocity fields with
+`add_velocity!`. Passing `cfl=cfl` to `run!` updates `solver.dt` every `cadence` iterations.
 
 ```julia
 solver = InitialValueSolver(problem, RK222(); dt=1e-3)
@@ -632,11 +512,8 @@ option.
 
 ## Performance Comparison
 
-The RK counts below are RHS evaluations actually paid per step. They are one FEWER
-than the number of tableau rows: every built-in additive tableau is stiffly accurate
-with a strictly lower-triangular explicit part, so the final row's `F` carries weight
-zero everywhere and the steppers skip evaluating it (`_rk_final_stage_rhs_unused`).
-Implicit solves still run on every row after the explicit first one.
+The last explicit RHS has zero weight in the built-in additive tableaux.
+Each method evaluates one fewer RHS than it has tableau rows.
 
 | Method | Tableau rows | RHS evaluations/step | Implicit/exponential work | Memory |
 |--------|--------------|----------------------|---------------------------|--------|
@@ -650,19 +527,15 @@ Implicit solves still run on every row after the explicit first one.
 | ETD_RK222 | — | 2 | cached `exp(hL)`, `phi_1`, and `phi_2` actions | Dense n×n (serial) |
 | ETD_CNAB2 / ETD_SBDF2 | — | 1 | cached exponential/φ actions after ETD-RK2 startup | Dense n×n (serial) |
 
-The implicit factorization is cached and reused while `dt` and the operator are unchanged, so the
-factorization is paid once, not per step. Two consequences:
-
-- **Adaptive steps can cost more than fixed steps**, because changing `dt` invalidates the cached
-  factorization. (This is why `CFL` has a `threshold` ratio — it refuses to commit a new `dt` for
-  a change smaller than that, rather than refactorizing every recomputation.)
-- For ETD, the O(n³) exponential is likewise paid once per distinct `dt`, but the dense n×n
-  storage is permanent — which is why serial ETD is capped at n = 4096 coefficients.
+Fixed `dt` and a fixed operator allow reuse of the implicit factorization.
+The CFL `threshold` suppresses small timestep changes that would require
+refactorization. Serial ETD likewise reuses its dense exponential, which costs
+`O(n³)` to compute and `O(n²)` to store.
 
 ## Example Usage
 
-The timestepper is the only thing that changes between the three families — the problem, the
-fields and the loop are identical. This 2-D advection-diffusion problem runs with any of them:
+Compare schemes on the same 2D advection–diffusion problem by changing the
+timestepper constructor.
 
 ```julia
 using Tarang
@@ -696,22 +569,14 @@ while solver.sim_time < t_end
 end
 ```
 
-Swapping `RK443()` for `SBDF2()` or `ETD_RK222()` changes nothing else and, at this timestep,
-agrees to 6 digits (`max|s| = 0.999497` after 5 steps). In particular, the ETD stepper needs no
-extra setup: the problem equations already define the assembled linear operator it propagates.
+After five steps, `RK443()`, `SBDF2()`, and `ETD_RK222()` give `max|s| = 0.999497`
+to six digits.
 
 ## Stochastic Forcing
 
-For turbulence simulations requiring external energy injection, see [Stochastic Forcing](stochastic_forcing.md).
-
-Key points:
-- Forcing is generated once per timestep, constant across substeps
-- Required for proper Stratonovich calculus treatment
-- Supports ring, isotropic, and custom forcing spectra
-
-Register the forcing on the **problem**, against the variable it drives, before building the
-solver — `add_stochastic_forcing!` is the supported entry point, and the stepper picks the
-forcing up from there.
+Register the forcing against its target field before constructing the solver.
+One random draw is held fixed across the stages of each accepted step.
+[Stochastic forcing](stochastic_forcing.md)
 
 ```julia
 s = ScalarField(domain, "s")                      # starts at zero

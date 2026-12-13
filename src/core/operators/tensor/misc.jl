@@ -47,10 +47,11 @@ function evaluate_outer(outer_op::Outer, layout::Symbol=:g)
     # Outer product is nonlinear (pointwise multiply) — must be done in grid space.
     for i in 1:dim_left
         for j in 1:dim_right
-            ensure_layout!(left.components[i], :g)
-            ensure_layout!(right.components[j], :g)
-            ensure_layout!(result.components[i,j], :g)
-            get_grid_data(result.components[i,j]) .= get_grid_data(left.components[i]) .* get_grid_data(right.components[j])
+            a, b = left.components[i], right.components[j]
+            _check_field_arithmetic_compatibility(a, b, "multiply")
+            component = result.components[i,j]
+            preset_scales!(component, a.scales)
+            grid_data!(component) .= grid_data!(a) .* grid_data!(b)
         end
     end
 

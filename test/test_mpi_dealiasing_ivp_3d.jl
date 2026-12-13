@@ -51,6 +51,8 @@ const MAX_REF   = 1.4991659750206703
     for _ in 1:NSTEPS
         step!(solver, DT)
     end
+    @test !isempty(dist.padded_product_workspaces)
+    @test isempty(Tarang._get_evaluator(dist).nl_result_pool)
 
     ensure_layout!(u, :g)
     pg = get_grid_data(u)
@@ -59,4 +61,6 @@ const MAX_REF   = 1.4991659750206703
         @test isapprox(sum(abs2, g), SUMSQ_REF; rtol=1e-9)
         @test isapprox(maximum(g),  MAX_REF;   rtol=1e-9)
     end
+    close(dist)
+    @test isempty(dist.padded_product_workspaces)
 end

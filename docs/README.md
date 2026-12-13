@@ -2,88 +2,49 @@
 
 This directory contains the source for Tarang.jl documentation, built using [Documenter.jl](https://github.com/JuliaDocs/Documenter.jl).
 
-## Documentation Structure
+## Documentation structure
 
-```
-docs/
-├── make.jl                 # Documentation build script
-├── Project.toml            # Documentation dependencies
-├── README.md              # This file
-└── src/                   # Documentation source
-    ├── index.md           # Home page
-    ├── assets/            # CSS, images, etc.
-    ├── getting_started/   # Installation and first steps
-    │   ├── installation.md
-    │   ├── first_steps.md
-    │   └── running_with_mpi.md
-    ├── tutorials/         # Detailed tutorials
-    │   ├── overview.md
-    │   ├── ivp_2d_rbc.md
-    │   ├── ivp_3d_turbulence.md
-    │   ├── qg_turbulence.md
-    │   ├── boundary_conditions.md
-    │   └── analysis_and_output.md
-    ├── pages/             # User guide and advanced topics
-    │   ├── coordinates.md
-    │   ├── bases.md
-    │   ├── domains.md
-    │   ├── fields.md
-    │   ├── operators.md
-    │   ├── problems.md
-    │   ├── solvers.md
-    │   ├── timesteppers.md
-    │   ├── parallelism.md
-    │   ├── configuration.md
-    │   └── optimization.md
-    ├── api/               # API reference
-    │   ├── coordinates.md
-    │   ├── bases.md
-    │   ├── domains.md
-    │   ├── fields.md
-    │   ├── operators.md
-    │   ├── problems.md
-    │   ├── solvers.md
-    │   └── analysis.md
-    ├── examples/          # Example gallery
-    │   ├── gallery.md
-    │   ├── fluid_dynamics.md
-    │   └── heat_transfer.md
-    └── notebooks/         # Jupyter notebook tutorials
-        ├── rayleigh_benard.md
-        ├── channel_flow.md
-        └── taylor_green.md
-```
+[`make.jl`](make.jl) defines the website navigation, build settings, and
+deployment. Only the manual under [`src/`](src/) is published.
 
-## Building Documentation Locally
+| Location under `docs/` | What belongs here |
+|:---|:---|
+| [`src/index.md`](src/index.md) | Home page and quick start |
+| [`src/getting_started/`](src/getting_started/) | Installation, first steps, and MPI setup |
+| [`src/problems/`](src/problems/) | Initial value, linear and nonlinear boundary value, and eigenvalue workflows |
+| [`src/tutorials/`](src/tutorials/) | Worked PDE tutorials, boundary conditions, analysis, and output |
+| [`src/pages/`](src/pages/) | User guides, including configuration, fields, solvers, and parallelism |
+| [`src/api/`](src/api/) | API reference, including GPU backends, forcing, models, and I/O |
+| [`src/examples/`](src/examples/) | [Script index](src/examples/index.md), gallery, and focused examples |
+| [`src/notebooks/`](src/notebooks/) | Markdown walkthroughs of channel flow, convection, and the Taylor–Green vortex |
+| [`src/assets/`](src/assets/) | Styles, plots, movies, and downloadable data and code |
+| [`development/`](development/) | Repository guides to [architecture](development/architecture.md) and [testing](development/testing.md) |
+| [`figures/`](figures/) | Separate Julia project and scripts for generating tutorial assets |
 
-### Prerequisites
+The [runnable examples](../examples/) live at the repository root. The
+files in `docs/src/examples/` explain how to use them. Keep the script
+index in sync when renaming or adding examples.
 
-Use Julia 1.10 or later from a checkout of Tarang.jl. The docs environment
-loads Tarang from that checkout. Pre-rendered QG movies ship with the manual,
-so building or viewing the webdocs requires no GPU.
+## Building documentation locally
 
-### Setup and Build
-
-**Option 1: Use the build script (easiest)**
+Use Julia 1.10 or later. From the repository root, install the package and
+documentation dependencies and build the manual.
 
 ```bash
-# From repository root
-./docs/build_docs.sh
+julia --project=. -e 'using Pkg; Pkg.instantiate()'
+julia --project=docs -e 'using Pkg; Pkg.develop(path="."); Pkg.instantiate()'
+julia --project=docs docs/make.jl
 ```
 
-**Option 2: Manual build**
+The docs project points to the parent checkout. Check the package path in
+the build log, especially after moving a checkout. Run the
+last command again after editing the manual. Pre-rendered QG and SQG movies
+ship with the sources, so the build needs no GPU.
 
-```bash
-# From repository root
-julia --project=docs/ -e 'using Pkg; Pkg.develop(PackageSpec(path=pwd())); Pkg.instantiate()'
-julia --project=docs/ docs/make.jl
-```
+For a fresh environment, [`build_docs.sh`](build_docs.sh) removes the local
+`docs/Manifest.toml` and generated `docs/build/` before resolving dependencies.
 
-This will generate HTML documentation in `docs/build/`.
-
-### Preview
-
-Open `docs/build/index.html`, or serve the site from the repository root:
+Open `docs/build/index.html` or serve the preview from the repository root.
 
 ```bash
 python3 -m http.server 8000 --directory docs/build
@@ -101,233 +62,76 @@ the checkout with Documenter, publishes to the `gh-pages` branch using
 | Release tag | Versioned docs and the [stable manual](https://spectralfluid.github.io/Tarang.jl/stable/) for the latest stable release |
 | Same-repository pull request | Preview at `https://spectralfluid.github.io/Tarang.jl/previews/PR<number>/` |
 
-## Writing Documentation
+## Updating the manual
 
-### Markdown Files
+1. Edit a page in `docs/src/` or add a Markdown file in the relevant directory.
+   Register each new page once in the `pages` list in [`make.jl`](make.jl).
+2. Link the page from a related guide. Use relative links to Markdown files
+   and `@ref` for headings or docstrings that Documenter can resolve.
+3. Check the API and examples against the local implementation. The
+   [public API registry](../src/public_api.jl) loads supported names from
+   [`src/api/public/`](../src/api/public/).
+4. Run the checks below and inspect the HTML before opening a pull request.
 
-Write documentation in Markdown with Julia code blocks:
+### Examples and references
 
-```markdown
-# My Section
-
-This is regular markdown text.
-
-\```julia
-# Julia code example
-using Tarang
-x = RealFourier(coords["x"], size=128, bounds=(0.0, 2π))
-\```
-```
-
-### Docstrings
-
-Document functions using Julia docstrings:
-
-```julia
-"""
-    my_function(x, y)
-
-Description of function.
-
-# Arguments
-- `x`: First argument
-- `y`: Second argument
-
-# Returns
-- Result description
-
-# Examples
-\```julia
-result = my_function(1, 2)
-\```
-"""
-function my_function(x, y)
-    return x + y
-end
-```
-
-Include docstrings in documentation with:
-
-```markdown
-\```@docs
-my_function
-\```
-```
-
-### Math Equations
-
-Use LaTeX for math:
-
-```markdown
-Inline math: $E = mc^2$
-
-Display math:
-\```math
-\\frac{\\partial u}{\\partial t} = \\nu \\nabla^2 u
-\```
-```
-
-### Admonitions
-
-Use info boxes for important notes:
-
-```markdown
-!!! note "Note Title"
-    This is a note with important information.
-
-!!! warning "Be Careful"
-    This warns about potential issues.
-
-!!! tip "Helpful Tip"
-    This provides helpful tips.
-```
-
-Types: `note`, `warning`, `tip`, `info`, `danger`
-
-### Cross-References
-
-Link to other documentation pages:
-
-```markdown
-See [Installation](getting_started/installation.md) for details.
-
-Link to API: [ScalarField](@ref)
-```
-
-### Code Examples
-
-Include runnable examples:
+Give runnable snippets their own imports, setup, and a result the reader can
+check. Mark continuations in the surrounding text. For example, a page in
+`docs/src/pages/` can demonstrate a field resize and link to the basis API.
 
 ````markdown
 ```julia
 using Tarang
 
-# Create a field
-T = ScalarField(dist, "T", bases)
-
-# Initialize
-fill!(T, 1.0)
+u = ScalarField(PeriodicDomain(16), "u")
+set!(u, sin)
+set_scales!(u, 1.5)
+@assert size(grid_data!(u)) == (24,)
 ```
+
+See [Real Fourier bases](../api/bases.md#RealFourier) for the grid convention.
 ````
 
-## Documentation Style Guide
+Use an `@docs` block to include an existing docstring in the reference. Link
+other pages to the canonical entry. See [the bases API](src/api/bases.md)
+for an example.
 
-### Structure
+### Writing guidelines
 
-1. **Start with overview**: Brief introduction to the topic
-2. **Show examples early**: Practical examples before theory
-3. **Progress from simple to complex**: Build up concepts
-4. **Include complete examples**: Full working code when possible
-5. **Add troubleshooting**: Common issues and solutions
+Start with the calculation the reader wants to perform. Give a small working
+example before discussing performance or backend restrictions. In API pages,
+include the call signature, arguments, return value, and any changes to the
+input fields. Link to related functions and the guide that uses them.
 
-### Writing Style
+Use double backticks for inline mathematics and a `math` block for a displayed
+equation. Put restrictions next to the code they affect.
 
-- **Use active voice**: "Create a field" not "A field is created"
-- **Be concise**: Short paragraphs and sentences
-- **Code-first**: Show code examples liberally
-- **Explain why**: Not just what, but why use this approach
-- **Link related topics**: Help users discover related content
+````markdown
+For diffusivity ``\kappa > 0`` the heat equation is
 
-### Code Examples
-
-- **Complete**: Include all necessary imports and setup
-- **Runnable**: Code should work if copied
-- **Annotated**: Comments explaining key points
-- **Realistic**: Use meaningful variable names and realistic parameters
-
-### API Documentation
-
-For each function/type:
-1. Brief one-line description
-2. Detailed description of behavior
-3. Arguments with types and descriptions
-4. Return value description
-5. Examples showing usage
-6. Related functions
-
-Example:
-```julia
-"""
-    RealFourier(coord, size, bounds)
-
-Create a real-valued Fourier basis for a periodic coordinate.
-
-Uses sine/cosine representation for real data, saving memory compared to
-complex Fourier basis.
-
-# Arguments
-- `coord::Coordinate`: Coordinate this basis discretizes
-- `size::Int`: Number of modes (must be even)
-- `bounds::Tuple{Float64,Float64}`: Domain boundaries (min, max)
-
-# Returns
-- `RealFourier`: Configured Fourier basis
-
-# Examples
-\```julia
-x = Coordinate("x")
-basis = RealFourier(x, size=128, bounds=(0.0, 2π))
-\```
-
-# See Also
-- [`ComplexFourier`](@ref): Complex Fourier basis
-- [`ChebyshevT`](@ref): Chebyshev polynomials for bounded domains
-"""
+```math
+\partial_t T = \kappa \nabla^2 T .
 ```
 
-## Adding New Pages
+!!! note "Distributed fields"
+    Choose the grid resolution before constructing a distributed field.
+````
 
-1. **Create markdown file** in appropriate directory
-2. **Add to make.jl** in `pages` array:
-   ```julia
-   pages = [
-       ...
-       "New Section" => "path/to/new_page.md",
-       ...
-   ]
-   ```
-3. **Build and test** locally
-4. **Commit and push** - documentation will auto-deploy
-
-## Maintenance
-
-### Regular Updates
-
-- Keep examples up-to-date with API changes
-- Add tutorials for new features
-- Update performance benchmarks
-- Fix broken links and typos
-
-### Testing
+### Checks
 
 ```bash
-# Validate the documented code fences and API names
 julia --project=. test/test_webdocs_code.jl
-
-# Build the manual, including doctests and internal cross-reference checks
 julia --project=docs docs/make.jl
 ```
 
-## Contributing
+[`test/test_webdocs_code.jl`](../test/test_webdocs_code.jl) checks navigation,
+repository paths, architecture loaders, selected API names, and code fences.
+The [testing guide](development/testing.md) describes optional CPU and MPI
+example runs. Documenter runs doctests and checks internal cross-references.
+Missing docstrings in the manual produce warnings. Broken references and
+invalid `@docs` entries fail the build.
 
-Contributions to documentation are welcome! See [the contributing guide](src/pages/contributing.md) for guidelines.
-
-### Documentation PRs
-
-For documentation changes:
-1. Fork the repository
-2. Create a branch: `git checkout -b docs/my-improvement`
-3. Make changes in `docs/src/`
-4. Test locally: `julia --project=docs docs/make.jl`
-5. Submit pull request
-
-### Guidelines
-
-- Follow the style guide above
-- Test all code examples
-- Add images/diagrams when helpful
-- Check spelling and grammar
-- Link to related pages
+For pull requests and issue reporting, see [Contributing](../CONTRIBUTING.md).
 
 ## Resources
 

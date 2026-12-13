@@ -4,8 +4,8 @@
 This module provides subgrid-scale (SGS) closure models for Large Eddy Simulation:
 
 1. **Smagorinsky Model** (Smagorinsky, 1963): Classic eddy-viscosity model
-2. **Anisotropic Minimum Dissipation (AMD)** (Rozema et al., 2015): Modern model
-   that handles anisotropic grids and properly switches off in laminar regions
+2. **Anisotropic Minimum Dissipation (AMD)** (Rozema et al., 2015) uses
+   directional filter widths and clips negative predictions by default.
 
 ## Mathematical Background
 
@@ -15,11 +15,12 @@ LES solves the filtered equations:
 
     ∂ū_i/∂t + ū_j ∂ū_i/∂x_j = -∂p̄/∂x_i + ν∇²ū_i - ∂τᵢⱼ/∂x_j
 
-where τᵢⱼ = ūᵢūⱼ - (u̅ᵢu̅ⱼ) is the subgrid stress tensor.
+Here τᵢⱼ is the filtered product of velocities minus the product of filtered
+velocities, and p̄ is the filtered pressure divided by the constant density.
 
 ### Eddy Viscosity Models
 
-Both models approximate the subgrid stress as:
+In three dimensions both models approximate the deviatoric subgrid stress as
 
     τᵢⱼ - (1/3)τₖₖδᵢⱼ = -2νₑS̄ᵢⱼ
 
@@ -195,50 +196,21 @@ end
 """
     SmagorinskyModel{T, N, A, Arch}
 
-Classic Smagorinsky (1963) subgrid-scale model.
-
-## Mathematical Formulation
-
-The eddy viscosity is:
-
-    νₑ = (Cₛ Δ)² |S̄|
-
-where:
-- Cₛ is the Smagorinsky constant (typically 0.1-0.2)
-- Δ is the filter width (grid spacing)
-- |S̄| = √(2 S̄ᵢⱼ S̄ᵢⱼ) is the strain rate magnitude
-
-## Fields
-
-- `C_s::T`: Smagorinsky constant
-- `filter_width::NTuple{N, T}`: Filter width in each direction (Δx, Δy, ...)
-- `eddy_viscosity::A`: Cached eddy viscosity field (Array or CuArray)
-- `strain_magnitude::A`: Cached |S̄| field
-- `architecture::Arch`: CPU() or GPU() architecture
+The Smagorinsky (1963) closure uses `νₑ = (Cₛ Δ)² |S̄|`. The effective filter
+width Δ is the geometric mean of the `N` directional widths. The model
+stores `eddy_viscosity` and `strain_magnitude` in arrays of type `A` with
+element type `T` on architecture `Arch`.
 
 ## Example
 
 ```julia
-# Create model for 256³ domain with Δ = 2π/256
-model = SmagorinskyModel(
-    C_s = 0.17,
-    filter_width = (2π/256, 2π/256, 2π/256),
-    field_size = (256, 256, 256)
-)
+using Tarang
 
-# Create GPU model
-model_gpu = SmagorinskyModel(
-    C_s = 0.17,
-    filter_width = (2π/256, 2π/256, 2π/256),
-    field_size = (256, 256, 256),
-    architecture = GPU()
-)
-
-# Compute eddy viscosity from velocity gradients
-compute_eddy_viscosity!(model, ∂u∂x, ∂u∂y, ∂u∂z, ∂v∂x, ∂v∂y, ∂v∂z, ∂w∂x, ∂w∂y, ∂w∂z)
-
-# Access the result
-νₑ = get_eddy_viscosity(model)
+# Simple shear u = y, v = 0 gives |S̄| = 1.
+model = SmagorinskyModel(filter_width=(0.1, 0.1), field_size=(8, 8))
+z = zeros(8, 8)
+νₑ = compute_eddy_viscosity!(model, z, ones(8, 8), z, z)
+@assert all(≈((0.17 * 0.1)^2), νₑ)
 ```
 """
 mutable struct SmagorinskyModel{T<:AbstractFloat, N, A<:AbstractArray{T, N}, Arch<:AbstractArchitecture} <: EddyViscosityModel
@@ -256,8 +228,8 @@ end
         C_s = 0.17,
         filter_width,
         field_size,
-        dtype = Float64,
-        architecture = CPU()
+        architecture = CPU(),
+        dtype = _default_field_dtype(architecture)
     )
 
 Create a Smagorinsky SGS model.
@@ -267,17 +239,11 @@ Create a Smagorinsky SGS model.
 - `C_s::Real`: Smagorinsky constant (default: 0.17, suitable for isotropic turbulence)
 - `filter_width::NTuple{N, Real}`: Grid spacing (Δx, Δy) or (Δx, Δy, Δz)
 - `field_size::NTuple{N, Int}`: Grid dimensions
-- `dtype::Type`: Floating point type (default: Float64)
+- `dtype::Type`: Gradient and buffer precision (default `Float32` on Metal, `Float64` otherwise)
 - `architecture::AbstractArchitecture`: CPU() or GPU() (default: CPU())
 
-## Recommended Constants
-
-| Flow Type | C_s |
-|-----------|-----|
-| Isotropic turbulence | 0.17-0.20 |
-| Channel flow | 0.10-0.12 |
-| Mixing layers | 0.10-0.14 |
-| Free shear flows | 0.10-0.12 |
+Choose `C_s` for the flow and filter. The model applies a constant coefficient
+throughout the grid and includes no wall damping.
 """
 function SmagorinskyModel(;
     C_s::Real = 0.17,
@@ -310,23 +276,6 @@ function SmagorinskyModel(;
     )
 end
 
-"""
-    compute_eddy_viscosity!(model::SmagorinskyModel, velocity_gradients...)
-
-Compute eddy viscosity from velocity gradient components.
-
-Uses shared scalar kernels broadcast over CPU or GPU arrays.
-
-## 2D Case
-```julia
-compute_eddy_viscosity!(model, ∂u∂x, ∂u∂y, ∂v∂x, ∂v∂y)
-```
-
-## 3D Case
-```julia
-compute_eddy_viscosity!(model, ∂u∂x, ∂u∂y, ∂u∂z, ∂v∂x, ∂v∂y, ∂v∂z, ∂w∂x, ∂w∂y, ∂w∂z)
-```
-"""
 # ----------------------------------------------------------------------------
 # Pointwise kernels
 # ----------------------------------------------------------------------------
@@ -352,6 +301,13 @@ end
     return sqrt(T(2) * (u_x^2 + v_y^2 + w_z^2 + T(2) * (S12^2 + S13^2 + S23^2)))
 end
 
+"""
+    compute_eddy_viscosity!(model::SmagorinskyModel, velocity_gradients...)
+
+Update `model.strain_magnitude` and return the updated `model.eddy_viscosity`
+array. Pass all derivatives of each velocity component in turn, for example
+`(u_x, u_y, v_x, v_y)` in two dimensions.
+"""
 function compute_eddy_viscosity!(
     model::SmagorinskyModel{T, 2, A, Arch},
     ∂u∂x::AbstractArray{T}, ∂u∂y::AbstractArray{T},
@@ -410,60 +366,25 @@ end
 """
     AMDModel{T, N, A, Arch}
 
-Anisotropic Minimum Dissipation model (Rozema et al., 2015).
+The anisotropic minimum dissipation model (Rozema et al., 2015) weights
+velocity and scalar gradients by the filter width along each derivative
+direction. The `eddy_viscosity` and `eddy_diffusivity` arrays are updated
+independently. With `clip_negative=true`, both coefficients are nonnegative.
 
-## Mathematical Formulation
-
-The eddy viscosity is:
-
-    νₑ = max(0, νₑ†)
-
-where the predictor is:
-
-    νₑ† = -C (Δₖ² ∂uᵢ/∂xₖ ∂uⱼ/∂xₖ Sᵢⱼ) / (∂uₘ/∂xₙ ∂uₘ/∂xₙ)
-
-Key features:
-- Uses **anisotropic filter widths** Δₖ in each direction
-- Automatically **switches off** in laminar/transitional regions
-- Provides **minimum dissipation** required for subgrid energy transfer
-- No explicit filtering or test-filtering required
-
-## Fields
-
-- `C::T`: Poincaré constant (model constant)
-- `filter_width::NTuple{N, T}`: Anisotropic filter widths (Δx, Δy, Δz)
-- `eddy_viscosity::A`: Cached eddy viscosity field (Array or CuArray)
-- `eddy_diffusivity::A`: Cached eddy diffusivity (for scalars)
-- `architecture::Arch`: CPU() or GPU() architecture
-
-## Model Constant Recommendations
-
-| Discretization | C |
-|----------------|---|
-| Spectral methods | 1/12 ≈ 0.0833 |
-| 4th-order finite difference | 0.212 |
-| 2nd-order finite difference | 0.3 |
+For incompressible 2D flow with equal filter widths, the viscosity
+contraction vanishes even when the strain and scalar diffusivity are nonzero.
 
 ## Example
 
 ```julia
-# Create AMD model for anisotropic grid
-model = AMDModel(
-    C = 1/12,  # Spectral method
-    filter_width = (2π/256, 2π/256, 2π/64),  # Anisotropic
-    field_size = (256, 256, 64)
-)
+using Tarang
 
-# Create GPU AMD model
-model_gpu = AMDModel(
-    C = 1/12,
-    filter_width = (2π/256, 2π/256, 2π/64),
-    field_size = (256, 256, 64),
-    architecture = GPU()
-)
-
-# Compute eddy viscosity
-compute_eddy_viscosity!(model, ∂u∂x, ∂u∂y, ∂u∂z, ∂v∂x, ∂v∂y, ∂v∂z, ∂w∂x, ∂w∂y, ∂w∂z)
+# Planar strain (u, v) = (−x, y) and scalar b = x.
+model = AMDModel(filter_width=(0.2, 0.1), field_size=(8, 16))
+z, a = zeros(8, 16), ones(8, 16)
+νₑ = compute_eddy_viscosity!(model, -a, z, z, a)
+κₑ = compute_eddy_diffusivity!(model, -a, z, z, a, a, z)
+@assert all(≈(0.00125), νₑ) && all(≈(1 / 300), κₑ)
 ```
 
 ## References
@@ -489,8 +410,8 @@ end
         filter_width,
         field_size,
         clip_negative = true,
-        dtype = Float64,
-        architecture = CPU()
+        architecture = CPU(),
+        dtype = _default_field_dtype(architecture)
     )
 
 Create an Anisotropic Minimum Dissipation (AMD) SGS model.
@@ -500,8 +421,8 @@ Create an Anisotropic Minimum Dissipation (AMD) SGS model.
 - `C::Real`: Poincaré constant (default: 1/12 for spectral methods)
 - `filter_width::NTuple{N, Real}`: Anisotropic grid spacing (Δx, Δy) or (Δx, Δy, Δz)
 - `field_size::NTuple{N, Int}`: Grid dimensions
-- `clip_negative::Bool`: Clip negative eddy viscosity (default: true)
-- `dtype::Type`: Floating point type (default: Float64)
+- `clip_negative::Bool`: Clip negative viscosity and diffusivity to zero (default `true`)
+- `dtype::Type`: Gradient and buffer precision (default `Float32` on Metal, `Float64` otherwise)
 - `architecture::AbstractArchitecture`: CPU() or GPU() (default: CPU())
 """
 function AMDModel(;
@@ -642,22 +563,10 @@ end
 """
     compute_eddy_viscosity!(model::AMDModel, velocity_gradients...)
 
-Compute AMD eddy viscosity from velocity gradient components.
-
-Uses shared scalar kernels broadcast over CPU or GPU arrays.
-
-## 2D Case
-```julia
-compute_eddy_viscosity!(model, ∂u∂x, ∂u∂y, ∂v∂x, ∂v∂y)
-```
-
-## 3D Case
-```julia
-compute_eddy_viscosity!(model, ∂u∂x, ∂u∂y, ∂u∂z, ∂v∂x, ∂v∂y, ∂v∂z, ∂w∂x, ∂w∂y, ∂w∂z)
-```
-
-The AMD formula uses anisotropic scaling:
-    νₑ† = -C (Δₖ² ∂uᵢ/∂xₖ ∂uⱼ/∂xₖ Sᵢⱼ) / (∂uₘ/∂xₙ ∂uₘ/∂xₙ)
+Update and return `model.eddy_viscosity`. Pass the four (2D) or nine (3D)
+velocity gradients in component-major order. The model weights each pair
+of derivatives along direction `k` by `filter_width[k]^2`. A zero velocity
+gradient gives zero viscosity.
 """
 function compute_eddy_viscosity!(
     model::AMDModel{T, 2, A, Arch},
@@ -719,18 +628,11 @@ end
 """
     compute_eddy_diffusivity!(model::AMDModel, velocity_gradients..., scalar_gradients...)
 
-Compute eddy diffusivity for scalar transport using AMD model.
-
-Uses shared scalar kernels broadcast over CPU or GPU arrays.
-
-For a scalar field b with gradient ∇b, the AMD eddy diffusivity
-(Abkar, Bae & Moin 2016, eq. 2.7) contracts over the scaled-gradient direction k
-and all velocity components i:
-
-    κₑ = max(0, κₑ†),   κₑ† = -C · [ Σₖ δₖ² (∂ₖ uᵢ)(∂ₖ b)(∂ᵢ b) ] / [ (∂ₗ b)(∂ₗ b) ]
-
-Pass every velocity-gradient component ∂uᵢ/∂xₖ (2D: 4; 3D: 9) in component-major
-order, followed by the scalar gradients ∂b/∂xₖ.
+Update and return `model.eddy_diffusivity` for one scalar (Abkar, Bae &
+Moin, 2016). Pass the full velocity gradient in component-major order,
+followed by the scalar derivatives in coordinate order. A zero scalar
+gradient gives zero diffusivity. Each call overwrites the previous scalar's
+diffusivity and leaves `model.eddy_viscosity` unchanged.
 """
 function compute_eddy_diffusivity!(
     model::AMDModel{T, 2, A, Arch},
@@ -800,17 +702,13 @@ end
 """
     compute_sgs_stress(model::EddyViscosityModel, strain_components...)
 
-Compute the deviatoric subgrid stress tensor:
+Return the deviatoric subgrid stress for the current eddy viscosity and
+the independent components of the symmetric strain tensor.
 
     τᵢⱼᵈ = -2 νₑ S̄ᵢⱼ
 
-GPU-aware: Uses broadcasting which works for both CPU and GPU arrays.
-
-## 2D Output
-Returns (τ11, τ12, τ22).
-
-## 3D Output
-Returns (τ11, τ12, τ13, τ22, τ23, τ33).
+The result is a tuple of new arrays in the same order as the inputs,
+`(τ11, τ12, τ22)` in 2D or `(τ11, τ12, τ13, τ22, τ23, τ33)` in 3D.
 """
 function compute_sgs_stress(
     model::EddyViscosityModel,
@@ -885,14 +783,13 @@ get_filter_width(model::EddyViscosityModel) = model.filter_width
 """
     mean_eddy_viscosity(model::EddyViscosityModel; global_reduce=true)
 
-Compute the domain-averaged eddy viscosity.
+Return the arithmetic mean of the eddy viscosity over grid points.
+Each grid point has equal weight, including on nonuniform grids.
 
 !!! warning "Collective under MPI"
-    With `global_reduce=true` (the default) this is a **collective** call on
-    `MPI.COMM_WORLD`: every rank must call it, or the ones that do will hang.
-    In particular `rank == 0 && @info mean_eddy_viscosity(model)` deadlocks —
-    compute on all ranks first, then log on one. Pass `global_reduce=false` for
-    this rank's slab only, which is safe to call from a subset of ranks.
+    With `global_reduce=true` (the default), every rank in `MPI.COMM_WORLD`
+    must participate. Compute the mean on all ranks before logging it on one.
+    Pass `global_reduce=false` to average this rank's slab only.
 """
 function mean_eddy_viscosity(model::EddyViscosityModel; global_reduce::Bool=true)
     n = length(model.eddy_viscosity)
@@ -928,8 +825,9 @@ end
 """
     reset!(model::EddyViscosityModel)
 
-Reset the eddy viscosity field to zero.
-GPU-aware: fill!() works for both CPU and GPU arrays.
+Zero the viscosity and the model's other buffer (strain magnitude for
+Smagorinsky, scalar diffusivity for AMD). Return the model with its
+parameters unchanged.
 """
 function reset!(model::EddyViscosityModel)
     fill!(model.eddy_viscosity, zero(eltype(model.eddy_viscosity)))
@@ -1007,16 +905,10 @@ end
 """
     sgs_dissipation(model::EddyViscosityModel, strain_magnitude::AbstractArray)
 
-Compute the subgrid-scale dissipation rate:
-
-    εₛₛ = νₑ |S̄|²
-
-where `|S̄| = √(2 S̄ᵢⱼS̄ᵢⱼ)` (the convention used by `compute_eddy_viscosity!`).
-The exact dissipation is εₛₛ = -τᵢⱼ S̄ᵢⱼ = 2 νₑ S̄ᵢⱼS̄ᵢⱼ = νₑ |S̄|² with that `|S̄|`;
-an extra factor of 2 here would double-count (the strain magnitude already carries it).
-
-GPU-aware: Uses broadcasting which works for both CPU and GPU arrays.
-Returns the dissipation field.
+Return a new array of subgrid dissipation rates per unit mass,
+`νₑ |S̄|²`. The strain magnitude `|S̄| = √(2 S̄ᵢⱼS̄ᵢⱼ)` already includes
+the factor of two. Use `model.strain_magnitude` for Smagorinsky. For AMD,
+compute the magnitude from the same velocity gradients used for viscosity.
 """
 function sgs_dissipation(model::EddyViscosityModel, strain_magnitude::AbstractArray{T}) where T
     νₑ = model.eddy_viscosity
@@ -1025,10 +917,10 @@ function sgs_dissipation(model::EddyViscosityModel, strain_magnitude::AbstractAr
 end
 
 """
-    mean_sgs_dissipation(model::EddyViscosityModel, strain_magnitude::AbstractArray)
+    mean_sgs_dissipation(model::EddyViscosityModel, strain_magnitude; global_reduce=true)
 
-Compute domain-averaged SGS dissipation rate.
-GPU-aware: Uses broadcasting and sum() which work for both CPU and GPU arrays.
+Return the arithmetic mean of `sgs_dissipation(model, strain_magnitude)`
+over grid points, with equal weight per point.
 
 !!! warning "Collective under MPI"
     See [`mean_eddy_viscosity`](@ref) — with `global_reduce=true` every rank must

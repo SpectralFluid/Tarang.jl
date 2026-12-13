@@ -137,6 +137,7 @@ mutable struct NetCDFFileHandler
 
     # Cache of variable names already created in the current file set
     _created_vars::Set{String}
+    _check_saved_schema::Bool
     _staging_cache::NetCDFStagingCache
     
     function NetCDFFileHandler(base_path::String, dist, vars;
@@ -176,7 +177,7 @@ mutable struct NetCDFFileHandler
                      comm, rank, size,
                      -1, -1,  # last_sim_div, last_wall_div (uninitialized)
                      -1, -Inf, 0.0, 0.0, false,
-                     Set{String}(),  # _created_vars
+                     Set{String}(), mode == "append",
                      NetCDFStagingCache(; max_bytes=staging_max_bytes, max_entries=staging_max_entries))
 
         if mode == "overwrite"
@@ -266,7 +267,7 @@ function _handler_file_for_set(handler::NetCDFFileHandler, set_num::Int, rank::I
     return joinpath(set_path, @sprintf("%s_p%d.nc", set_name, rank))
 end
 
-function _append_file_state(filename::String, handler::NetCDFFileHandler)
+function _append_file_state(filename::String)
     sim_times = vec(group_ncread(filename, NETCDF_TIME_GROUP, "sim_time"))
     attrs = netcdf_file_info(filename).gatts
     # Unlimited dimensions can include an unfinished tail. Only committed records
@@ -295,7 +296,35 @@ function _append_file_state(filename::String, handler::NetCDFFileHandler)
         end
     end
     sim_time = record_count > 0 ? Float64(last(sim_times)) : -Inf
-    return (; record_count, total_count, iteration, sim_time, wall_time)
+    return (; record_count, total_count, iteration, sim_time, wall_time,
+            mpi_size=Int(get(attrs, "mpi_size", 1)), rank=Int(get(attrs, "processor_rank", 0)),
+            merged=haskey(attrs, "source_files"))
+end
+
+function _append_set_on_disk(handler, number)
+    name = "$(handler.name)_s$number"
+    dir = joinpath(output_root(handler), name)
+    single = joinpath(dir, name * ".nc")
+    files = sort!([p for p in readdir(dir; join=true) if _merge_rank_filename(basename(p), name) && isfile(p)];
+                  by=_processor_rank_from_path)
+    per_rank = !isempty(files)
+    if per_rank
+        if isfile(single) && !haskey(netcdf_file_info(single).gatts, "source_files")
+            error("append recovery: independent serial and processor output coexist in '$dir'")
+        end
+    elseif isfile(single)
+        push!(files, single)
+    else
+        return nothing
+    end
+    saved = _append_file_state(first(files))
+    if per_rank
+        _processor_rank_from_path.(files) == 0:saved.mpi_size-1 ||
+            error("append recovery: missing processor file in '$dir', expected ranks 0:$(saved.mpi_size-1)")
+    end
+    compatible = !saved.merged && saved.mpi_size == handler.size &&
+                 per_rank == !(handler.parallel == "gather" && handler.size == 1)
+    return (; number, files, saved, compatible)
 end
 
 """Recover the append position and the clock of the last committed record."""
@@ -313,23 +342,22 @@ function _recover_append_state!(handler::NetCDFFileHandler)
         end
         active = nothing
         for number in sort!(unique!(sets); rev=true)
-            file = _handler_file_for_set(handler, number, 0)
-            isfile(file) || continue
-            saved = _append_file_state(file, handler)
-            active === nothing && (active = (; number, saved))
+            disk = _append_set_on_disk(handler, number)
+            disk === nothing && continue
+            active === nothing && (active = disk)
             # A failed first write after rollover leaves an empty active set.
             # Retry there, using the previous committed set for the clock.
-            saved.record_count > 0 && return (; active, clock_set=number, clock=saved)
+            disk.saved.record_count > 0 && return (; active, clock_set=disk)
         end
-        return active === nothing ? nothing : (; active, clock_set=active.number, clock=active.saved)
+        return active === nothing ? nothing : (; active, clock_set=active)
     end
     handler.size > 1 && (state = MPI.bcast(state, 0, handler.comm))
     state === nothing && return handler
     active = state.active
-    handler.set_num = active.number
-    handler.file_write_num = active.saved.record_count
-    handler.total_write_num = active.saved.total_count
-    clock = state.clock
+    handler.set_num = active.number + !active.compatible
+    handler.file_write_num = active.compatible ? active.saved.record_count : 0
+    clock = state.clock_set.saved
+    handler.total_write_num = max(active.saved.total_count, clock.total_count)
     if clock.record_count > 0
         handler.last_iteration = clock.iteration
         handler.last_sim_time = clock.sim_time
@@ -340,17 +368,16 @@ function _recover_append_state!(handler::NetCDFFileHandler)
         handler.wall_dt === nothing || (handler.last_wall_div = floor(Int, clock.wall_time / handler.wall_dt))
     end
     _output_collectively(handler, "NetCDFFileHandler append validation") do
-        for number in unique((active.number, state.clock_set))
-            file = _handler_file_for_set(handler, number)
-            isfile(file) || error("append recovery: missing processor file '$file'")
-            expected = number == active.number ? active.saved : clock
-            local_record = _append_file_state(file, handler)
-            for key in (:record_count, :total_count, :iteration, :sim_time)
-                local_record[key] == expected[key] || error(
-                    "append recovery: inconsistent $key in '$file'")
-            end
-            if number == active.number && local_record.record_count > 0
-                union!(handler._created_vars, group_variable_names(file, NETCDF_VARS_GROUP))
+        sets = active.number == state.clock_set.number ? (active,) : (active, state.clock_set)
+        for disk in sets
+            for i in (handler.rank + 1):handler.size:length(disk.files)
+                file = disk.files[i]
+                local_record = _append_file_state(file)
+                local_record.rank == i - 1 || error("append recovery: inconsistent processor rank in '$file'")
+                for key in (:record_count, :total_count, :iteration, :sim_time, :mpi_size)
+                    local_record[key] == disk.saved[key] || error(
+                        "append recovery: inconsistent $key in '$file'")
+                end
             end
         end
     end
@@ -419,10 +446,8 @@ snapshots.add_task(b, name='buoyancy')
 snapshots.add_task(-d3.div(d3.skew(u)), name='vorticity')
 """
 function add_task!(handler::NetCDFFileHandler, task; layout="g", name=nothing, scales=nothing, postprocess=nothing)
-    # Default name
-    if name === nothing
-        name = string(task)
-    end
+    name = isnothing(name) ? string(task) : string(name)
+    _check_output_task_name(handler, name)
     
     # Create operator following Tarang patterns
     operator = create_operator(task, handler.vars, handler.dist)
@@ -476,12 +501,14 @@ function add_task!(handler::NetCDFFileHandler, task; layout="g", name=nothing, s
     task_dict["local_size"] = prod(local_shape)
     # Create tuple of ranges for local slices (convert 0-indexed start to 1-indexed Julia ranges)
     task_dict["local_slices"] = Tuple(i:j for (i,j) in zip(local_start .+ 1, local_start .+ local_shape))
-    if handler.mode == "append" && name in handler._created_vars
-        task_dict["resumed_set"] = handler.set_num
-    end
     
     push!(handler.tasks, task_dict)
     return handler
+end
+
+function _check_output_task_name(handler, name)
+    any(t -> t["name"] == name, handler.tasks) &&
+        throw(ArgumentError("Output task '$name' is already registered"))
 end
 
 """
@@ -1536,6 +1563,16 @@ function process!(handler::NetCDFFileHandler; iteration=nothing, wall_time=nothi
 
         write_index = handler.file_write_num
         _output_collectively(handler, "process! time metadata") do
+            if handler._check_saved_schema && !needs_create
+                # An interrupted first record can already have variables on disk.
+                union!(handler._created_vars, group_variable_names(filename, NETCDF_VARS_GROUP))
+                for task in handler.tasks
+                    task["name"] in handler._created_vars && (task["resumed_set"] = handler.set_num)
+                end
+                missing = setdiff(handler._created_vars, (task["name"] for task in handler.tasks))
+                isempty(missing) || throw(ArgumentError(
+                    "Cannot append to '$filename' without existing tasks: $(join(sort!(collect(missing)), ", "))"))
+            end
             # Also establishes the marker before extending legacy append files.
             ncputatt(filename, "global", Dict(
                 "committed_writes" => write_index - 1,
@@ -1561,7 +1598,9 @@ function process!(handler::NetCDFFileHandler; iteration=nothing, wall_time=nothi
         handler.last_sim_time = sim_time
         handler.last_wall_time = wall_time
         handler.skip_replayed_records = false
+        handler._check_saved_schema = false
     catch e
+        handler._check_saved_schema = true
         handler.set_num = prior_state.set_num
         handler.total_write_num = prior_state.total_write_num
         handler.file_write_num = prior_state.file_write_num
@@ -1613,6 +1652,7 @@ end
 function refresh_solver_diagnostics!(handler::NetCDFFileHandler)
     solver = handler.solver
     solver === nothing && return nothing
+    solver isa InitialValueSolver && _sync_ivp_geometry!(solver)
 
     if hasfield(typeof(solver), :timestepper_state)
         ts_state = solver.timestepper_state
@@ -1640,6 +1680,38 @@ Write individual task data to NetCDF file
 """
 function fallback_coordinate_data(coord_length::Int)
     return coord_length == 1 ? [0.0] : collect(range(0.0, 1.0, length=coord_length))
+end
+
+function _output_basis_signature(basis)
+    meta = basis.meta
+    return (nameof(typeof(basis)), meta.element_label, meta.size, meta.bounds,
+            meta.COV === nothing ? nothing : meta.COV.native_bounds, meta.constant_mode_value,
+            basis isa JacobiBasis ? (basis.a, basis.b, basis.a0, basis.b0) : ())
+end
+
+# Grid coordinate variables describe only axes that survived postprocessing.
+# Store the source geometry for slices and the transform convention for spectra.
+function _output_geometry(task, operator, layout, staged_shape)
+    selections = get(task, "slice_selections", ())
+    isempty(selections) && layout !== :c && return nothing
+    field = operator isa Union{VectorField,TensorField} ? first(operator.components) : operator
+    axes = if field isa ScalarField && !isempty(field.bases)
+        grid_shape = layout === :c ? _coefficient_grid_shape(field, get_scaled_shape(field)) :
+                     get_scaled_shape(field, task["scales"])
+        ops = _field_transform_bundle(field).forward_ops
+        map(eachindex(field.bases)) do d
+            (_output_basis_signature(field.bases[d]), grid_shape[d], layout === :c ? ops[d].op : :grid)
+        end
+    else
+        ()
+    end
+    isempty(axes) && isempty(selections) && return nothing
+    n = length(task["global_shape"])
+    shape = field isa ScalarField && field.dist.size > 1 ? task["global_shape"] : staged_shape[end-n+1:end]
+    cuts = [(axis, _output_slice_index(value, shape[axis])) for (axis, value) in selections]
+    descriptor = repr((axes=Tuple(axes), slices=Tuple(cuts)))
+    # NC_CHAR attributes are read as ASCII by NetCDF.jl.
+    return isascii(descriptor) ? descriptor : "utf8hex:" * bytes2hex(codeunits(descriptor))
 end
 
 function _output_grid_axis(task, operator, data_dim_index, is_complex_data)
@@ -1810,6 +1882,45 @@ function _postprocess_task_data(task::Dict, data, precision::Type=Float64,
     return data, is_complex_data, nc_type
 end
 
+"""Create a coordinate or verify that the saved physical grid describes this task."""
+function _ensure_output_coordinate!(filename, dim_name, task, operator, shape, i, complex_data)
+    n = shape[i]
+    coords = physical_coordinate_data(task, operator, shape, i, complex_data)
+    attrs = coordinate_attributes(dim_name, task, operator, i, complex_data)
+    if group_var_exists(filename, NETCDF_GRIDS_GROUP, dim_name)
+        info = group_variable_metadata(filename, NETCDF_GRIDS_GROUP, dim_name)
+        only(info.dim_lengths) == n || throw(DimensionMismatch(
+            "Coordinate '$dim_name' has length $(only(info.dim_lengths)), expected $n"))
+        coords === nothing && return
+        saved = group_ncread(filename, NETCDF_GRIDS_GROUP, dim_name)
+        label = get(info.atts, "coordinate", nothing)
+        bounds = get(info.atts, "bounds", nothing)
+        # Old custom callbacks supplied an unlabelled index axis. It carries no
+        # physical coordinate to validate or replace.
+        label === nothing && dim_name != attrs["coordinate"] && return
+        if (label === nothing || label == attrs["coordinate"]) &&
+           (bounds === nothing || bounds == attrs["bounds"]) && saved ≈ coords
+            return
+        end
+
+        # Older profiles labelled a normalized placeholder with the input axis
+        # at this position. Only repair a grid with that exact provenance.
+        if haskey(task, "retained_axes") && saved == fallback_coordinate_data(n)
+            old_index = i - complex_data - length(get_operator_tensorsig(operator))
+            old_basis = get_operator_domain(operator)["domain"].bases[old_index]
+            if label == old_basis.meta.element_label && bounds == collect(old_basis.meta.bounds)
+                group_nccreate(filename, NETCDF_GRIDS_GROUP, dim_name, dim_name, n; atts=attrs)
+                group_ncwrite(coords, filename, NETCDF_GRIDS_GROUP, dim_name)
+                return
+            end
+        end
+        throw(ArgumentError("Physical grid for task '$(task["name"])' differs from saved coordinate '$dim_name'"))
+    end
+    coords === nothing && (coords = fallback_coordinate_data(n))
+    group_nccreate(filename, NETCDF_GRIDS_GROUP, dim_name, dim_name, n; atts=attrs)
+    group_ncwrite(coords, filename, NETCDF_GRIDS_GROUP, dim_name)
+end
+
 function write_task_data!(handler::NetCDFFileHandler, filename::String, task::Dict, write_index::Int, stage_cache::NetCDFStagingCache)
     init_mpi!(handler)  # Ensure MPI info is available
     task_name = task["name"]
@@ -1822,6 +1933,7 @@ function write_task_data!(handler::NetCDFFileHandler, filename::String, task::Di
     operator, data = _output_collectively(handler, "write_task_data!($(task_name)) staging") do
         _stage_task_data!(handler, task, stage_cache, layout_symbol)
     end
+    staged_shape = size(data)
     data, is_complex_data, nc_type =
         _output_collectively(handler, "write_task_data!($(task_name)) postprocess") do
             _postprocess_task_data(task, data, handler.precision, stage_cache)
@@ -1837,42 +1949,34 @@ function write_task_data!(handler::NetCDFFileHandler, filename::String, task::Di
         variable_exists = group_var_exists(filename, NETCDF_VARS_GROUP, task_name)
     end
 
-    # Older files stored normalized placeholder grids for reduced axes. Check
-    # the existing task-specific coordinates once when appending to that set.
-    check_saved_grid = variable_exists && haskey(task, "retained_axes") &&
-                       get(task, "resumed_set", nothing) == handler.set_num
+    geometry = _output_geometry(task, operator, layout_symbol, staged_shape)
+    schema = (nc_type, layout_symbol, is_complex_data, geometry)
+    check_saved_grid = variable_exists && (get(task, "resumed_set", nothing) == handler.set_num ||
+                                            !haskey(task, "write_schema"))
     if !variable_exists || check_saved_grid
         data_shape = size(data)
-        dim_names = ["sim_time"]
-        for i in 1:length(data_shape)
-            push!(dim_names, output_dimension_name(task_name, task, operator, i, is_complex_data))
+        if check_saved_grid
+            info = group_variable_metadata(filename, NETCDF_VARS_GROUP, task_name)
+            info.element_type == nc_type || throw(ArgumentError(
+                "Task '$task_name' requests $nc_type precision, but the saved variable uses $(info.element_type)"))
+            Tuple(info.dim_lengths[2:end]) == data_shape || throw(DimensionMismatch(
+                "Task '$task_name' has shape $data_shape, expected $(Tuple(info.dim_lengths[2:end]))"))
+            get(info.atts, "layout", string(layout_symbol)) == string(layout_symbol) &&
+                Bool(get(info.atts, "complex_split", 0)) == is_complex_data || throw(ArgumentError(
+                    "Layout or complex representation changed for task '$task_name'"))
+            get(info.atts, "source_geometry", nothing) == geometry || throw(ArgumentError(
+                "Cannot verify matching slice or coefficient geometry for output task '$task_name'"))
+            dim_names = info.dim_names
+        else
+            dim_names = ["sim_time"; [output_dimension_name(task_name, task, operator, i, is_complex_data)
+                                      for i in eachindex(data_shape)]]
         end
-        
-        # Create spatial coordinate variables if they don't exist
         for (i, dim_name) in enumerate(dim_names[2:end])
-            coord_exists = group_var_exists(filename, NETCDF_GRIDS_GROUP, dim_name)
-            
-            coord_exists && !check_saved_grid && continue
-            coord_length = data_shape[i]
-            coord_data = physical_coordinate_data(task, operator, data_shape, i, is_complex_data)
-            if coord_exists
-                coord_data === nothing && continue
-                # A legacy placeholder was labelled by position in the input
-                # field. Leave coordinates with different provenance alone.
-                old_index = i - is_complex_data - length(get_operator_tensorsig(operator))
-                old_basis = get_operator_domain(operator)["domain"].bases[old_index]
-                attrs = group_variable_metadata(filename, NETCDF_GRIDS_GROUP, dim_name).atts
-                get(attrs, "coordinate", nothing) == old_basis.meta.element_label || continue
-                get(attrs, "bounds", nothing) == collect(old_basis.meta.bounds) || continue
-                saved = group_ncread(filename, NETCDF_GRIDS_GROUP, dim_name)
-                saved == fallback_coordinate_data(coord_length) || continue
-            end
-            coord_data === nothing && (coord_data = fallback_coordinate_data(coord_length))
-            coord_atts = coordinate_attributes(dim_name, task, operator, i, is_complex_data)
-            group_nccreate(filename, NETCDF_GRIDS_GROUP, dim_name, dim_name, coord_length, atts=coord_atts)
-            group_ncwrite(coord_data, filename, NETCDF_GRIDS_GROUP, dim_name)
+            _ensure_output_coordinate!(filename, dim_name, task, operator, data_shape, i, is_complex_data)
         end
-        check_saved_grid && delete!(task, "resumed_set")
+        delete!(task, "resumed_set")
+    elseif task["write_schema"] != schema
+        throw(ArgumentError("The precision, layout or source geometry of task '$task_name' changed within this output set"))
     end
 
     if !variable_exists
@@ -1889,6 +1993,7 @@ function write_task_data!(handler::NetCDFFileHandler, filename::String, task::Di
             "grid_space" => grid_space_flag,  # 1 = true (NetCDF doesn't support Bool)
             "layout" => string(layout_symbol)  # Convert Symbol to String
         )
+        geometry === nothing || (var_atts["source_geometry"] = geometry)
         if task["scales"] !== nothing
             var_atts["scales"] = string(task["scales"])
         end
@@ -1916,13 +2021,15 @@ function write_task_data!(handler::NetCDFFileHandler, filename::String, task::Di
 
         group_nccreate(filename, NETCDF_VARS_GROUP, task_name, dim_args..., t=nc_type, atts=var_atts)
     end
+    task["write_schema"] = schema
     push!(handler._created_vars, task_name)
     
     # Write data with time index
     # Reshape data to include time dimension: (x,) -> (1, x) for writing at time index
     data_with_time = reshape(data, 1, size(data)...)
     start_indices = [write_index; ones(Int, length(size(data)))]
-    group_ncwrite(data_with_time, filename, NETCDF_VARS_GROUP, task_name, start=start_indices)
+    group_ncwrite(data_with_time, filename, NETCDF_VARS_GROUP, task_name;
+                  start=start_indices, full_record=true)
     end  # _output_collectively
 
     return true
@@ -2164,6 +2271,7 @@ function add_slice_task!(handler::NetCDFFileHandler, field; slices=Dict(), dim=n
     add_task!(handler, operator; name, layout, scales)
     task = last(handler.tasks)
     shape, ranges = task["global_shape"], task["local_slices"]
+    task["slice_selections"] = sort!(collect(selections); by=first)
     task["retained_axes"] = Tuple(i for i in eachindex(shape) if !haskey(selections, i))
     task["postprocess"] = data -> _slice_output_data(data, selections, shape, ranges, comm)
     return handler
@@ -2242,12 +2350,10 @@ Add a task that computes min/max over the domain.
 function add_extrema_task!(handler::NetCDFFileHandler, field; name=nothing)
     field_name = get_field_name(field)
 
-    # Add min task
     min_name = name !== nothing ? "$(name)_min" : "$(field_name)_min"
-    _add_global_reduction!(_global_extremum_val, handler, field, MPI.MIN; name=min_name)
-
-    # Add max task
     max_name = name !== nothing ? "$(name)_max" : "$(field_name)_max"
+    _check_output_task_name(handler, max_name)
+    _add_global_reduction!(_global_extremum_val, handler, field, MPI.MIN; name=min_name)
     _add_global_reduction!(_global_extremum_val, handler, field, MPI.MAX; name=max_name)
 
     return handler
@@ -2279,7 +2385,8 @@ end
 
 function _global_mean_val(data, field)
     ld = _local_reduction_data(data)
-    s, n = _allreduce_moments((sum(ld), length(ld)), _reduction_comm(field))
+    s, n = _allreduce_moments((sum(_wide_sample, ld; init=zero(promote_type(eltype(ld), Float64))), length(ld)),
+                              _reduction_comm(field))
     return s / n
 end
 
@@ -2323,12 +2430,15 @@ function _global_var_val(data, field)
     moments = _variance_moments(ld)
     comm = _reduction_comm(field)
     comm === nothing || (moments = MPI.Allreduce(moments, _moment_sum_op(), comm))
-    return real(float(eltype(ld)))(_sample_variance(moments))
+    return _sample_variance(moments)
 end
+
+_wide_sample(x::T) where {T} = convert(promote_type(T, Float64), x)
+_rms_abs2(x) = abs2(_wide_sample(x))
 
 function _global_rms_val(data, field)
     ld = _local_reduction_data(data)
-    s2, n = _allreduce_moments((sum(abs2, ld), length(ld)), _reduction_comm(field))
+    s2, n = _allreduce_moments((sum(_rms_abs2, ld; init=0.0), length(ld)), _reduction_comm(field))
     return sqrt(s2 / n)
 end
 
@@ -2361,8 +2471,9 @@ function _distributed_spatial_reduction(reduce, data, shape, ranges, reduced, ke
             return moments
         end
         dims = reduced .+ leading
-        f = reduce === netcdf_rms ? abs2 : identity
-        sums = dropdims(sum(f, data; dims); dims)
+        f = reduce === netcdf_rms ? _rms_abs2 : _wide_sample
+        initial = f(zero(eltype(data)))
+        sums = dropdims(sum(f, data; dims, init=initial); dims)
         totals = zeros(eltype(sums), result_shape)
         view(totals, placement...) .= sums
         return totals
@@ -2496,6 +2607,18 @@ end
 
 # Spatial axes follow any vector/tensor component axes in the staged array.
 # Slice positions are global even when only part of the plane is on this rank.
+function _output_slice_index(value, n)
+    index = if value isa Integer
+        value
+    elseif value isa AbstractFloat
+        clamp(round(Int, value * (n - 1)) + 1, 1, n)
+    else
+        throw(ArgumentError("Invalid slice position $value"))
+    end
+    1 <= index <= n || throw(BoundsError(1:n, index))
+    return index
+end
+
 function _slice_output_data(data, selections, shape, ranges, comm)
     isempty(selections) && return data
     components = ndims(data) - length(shape)
@@ -2509,15 +2632,7 @@ function _slice_output_data(data, selections, shape, ranges, comm)
     owns_slice = true
     for (axis, value) in selections
         1 <= axis <= length(shape) || throw(ArgumentError("Invalid spatial slice axis $axis"))
-        n = shape[axis]
-        index = if value isa Integer
-            value
-        elseif value isa AbstractFloat
-            clamp(round(Int, value * (n - 1)) + 1, 1, n)
-        else
-            throw(ArgumentError("Invalid slice position $value"))
-        end
-        1 <= index <= n || throw(BoundsError(1:n, index))
+        index = _output_slice_index(value, shape[axis])
         owns_slice &= index in ranges[axis]
         indices[components + axis] = index - first(ranges[axis]) + 1
     end
@@ -2567,7 +2682,8 @@ function close!(handler::NetCDFFileHandler)
         @warn "Failed to update final attributes" exception=e
     end
 
-    # Clear the variable-creation cache so it does not carry over
+    # A subsequent write with this handle must re-read the saved schema.
+    handler._check_saved_schema = true
     empty!(handler._created_vars)
     empty!(handler._staging_cache)
 
@@ -2657,27 +2773,24 @@ end
 # Simple mean implementation to avoid dependency
 function netcdf_mean(x; dims=nothing)
     if dims === nothing
-        return sum(x) / length(x)
+        return sum(_wide_sample, x; init=zero(promote_type(eltype(x), Float64))) / length(x)
     else
         # Compute the number of elements being averaged over
         dim_sizes = isa(dims, Integer) ? size(x, dims) : prod((size(x, d) for d in dims); init=1)
-        return sum(x, dims=dims) ./ dim_sizes
+        return sum(_wide_sample, x; dims, init=zero(promote_type(eltype(x), Float64))) ./ dim_sizes
     end
 end
 
-netcdf_rms(x; dims) = sqrt.(sum(abs2, x; dims) ./ prod(d -> size(x, d), dims; init=1))
+netcdf_rms(x; dims) = sqrt.(sum(_rms_abs2, x; dims, init=zero(real(promote_type(eltype(x), Float64)))) ./
+                            prod(d -> size(x, d), dims; init=1))
 
 # Simple variance implementation
 function netcdf_var(x; dims=nothing)
-    if dims === nothing
-        m = netcdf_mean(x)
-        return sum((x .- m) .^ 2) / max(1, length(x) - 1)
-    else
-        m = netcdf_mean(x, dims=dims)
-        # Compute the number of elements being averaged over
-        n = isa(dims, Integer) ? size(x, dims) : prod((size(x, d) for d in dims); init=1)
-        return sum(abs2, x .- m; dims) ./ max(1, n - 1)
-    end
+    dims === nothing && return _sample_variance(_variance_moments(x))
+    kept = Tuple(d for d in 1:ndims(x) if d ∉ dims)
+    shape = ntuple(d -> d in dims ? 1 : size(x, d), ndims(x))
+    variances = map(s -> _sample_variance(_variance_moments(s)), eachslice(x; dims=kept))
+    return reshape(variances, shape)
 end
 
 # ============================================================================

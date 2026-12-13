@@ -1,27 +1,14 @@
 # Temporal Filters for Lagrangian Averaging
 
-Efficient computation of Lagrangian means using exponential time filters.
+Temporal filters update the mean as new samples arrive. `ExponentialMean`
+stores one array, `ButterworthFilter` stores two for a sharper cutoff, and
+`LagrangianFilter` also tracks displacement.
 
 **Reference:** Minz, Baker, Kafiabad & Vanneste (2025). ["Efficient Lagrangian averaging with exponential filters"](https://doi.org/10.1103/PhysRevFluids.10.074902). *Phys. Rev. Fluids* 10, 074902.
 
----
-
-## Quick Summary
-
-> **What:** Temporal filters that separate fast waves from slow mean flows
->
-> **Why:** Traditional averaging requires storing entire time history; these filters need only the current state
->
-> **Which filter to use:**
-> - `ExponentialMean` - Simple, low memory (1 array), moderate filtering
-> - `ButterworthFilter` - Sharp cutoff, 2x memory (2 arrays), excellent filtering
-> - `LagrangianFilter` - Full Lagrangian averaging with particle displacement tracking
-
----
-
 ## Quick Start
 
-### Basic Usage (3 lines of code)
+### Filter a field
 
 ```julia
 using Tarang
@@ -38,7 +25,7 @@ update!(filter, field_data, dt)
 mean_field = get_mean(filter)
 ```
 
-### Complete Working Example
+### Filter a time series
 
 ```julia
 using Tarang
@@ -74,35 +61,6 @@ println("Filtered mean: ", h_mean[1,1])  # ≈ 1.0 + 0.1*5.0 = 1.5
 
 ## Choosing a Filter
 
-```
-                    ┌─────────────────────────────────────┐
-                    │  Do you need Lagrangian averaging?  │
-                    │  (particle tracking, Stokes drift)  │
-                    └─────────────────────────────────────┘
-                                    │
-                    ┌───────────────┴───────────────┐
-                    ▼                               ▼
-                   YES                              NO
-                    │                               │
-                    ▼                               ▼
-           ┌────────────────┐              ┌─────────────────────┐
-           │LagrangianFilter│              │Need sharp wave-mean │
-           └────────────────┘              │   separation?       │
-                                           └─────────────────────┘
-                                                    │
-                                    ┌───────────────┴───────────────┐
-                                    ▼                               ▼
-                                   YES                              NO
-                                    │                               │
-                                    ▼                               ▼
-                          ┌──────────────────┐            ┌─────────────────┐
-                          │ButterworthFilter │            │ ExponentialMean │
-                          │  (recommended)   │            │   (simplest)    │
-                          └──────────────────┘            └─────────────────┘
-```
-
-### Filter Comparison
-
 | Feature | ExponentialMean | ButterworthFilter | LagrangianFilter |
 |---------|-----------------|-------------------|------------------|
 | **Use case** | Simple running mean | Wave-mean separation | Full Lagrangian averaging |
@@ -115,7 +73,7 @@ println("Filtered mean: ", h_mean[1,1])  # ≈ 1.0 + 0.1*5.0 = 1.5
 
 ## The Key Parameter: α
 
-The parameter `α` (alpha) is the **inverse averaging timescale**:
+`α` is the inverse averaging timescale.
 
 $$\alpha = \frac{1}{T_{\text{avg}}}$$
 
@@ -150,7 +108,7 @@ $$\alpha = \frac{1}{T_{\text{avg}}}$$
 
 ### ExponentialMean
 
-First-order filter. Simple and memory-efficient.
+First-order filter with one state array.
 
 ```julia
 # Constructor
@@ -173,7 +131,7 @@ filter_response(filter, ω)       # Returns |H(iω)|² at frequency ω
 
 ### ButterworthFilter
 
-Second-order filter. Sharper cutoff, recommended for wave-mean separation.
+Second-order filter with a sharper cutoff for wave–mean separation.
 
 ```julia
 # Constructor
@@ -350,14 +308,12 @@ Output:
 20.0       0.002494       0.000006
 ```
 
-!!! note "Key observation"
-    At ω = 10α, Butterworth passes only 0.01% vs Exponential's 1% — that's 100x better filtering!
+At `ω = 10α`, the Butterworth filter transmits about 0.01% of the input power
+and the exponential filter about 1%.
 
 ---
 
 ## Background Theory
-
-This section explains the physics behind temporal filters. Skip if you just want to use the filters.
 
 ### The Wave-Mean Flow Problem
 
@@ -499,8 +455,6 @@ for step in 1:nsteps
 end
 ```
 
-**How it works:**
-
 For the filter ODE $d\bar{h}/dt = -\alpha\bar{h} + \alpha h$, ETD computes:
 
 $$\bar{h}^{n+1} = e^{-\alpha\Delta t}\bar{h}^n + (1 - e^{-\alpha\Delta t})h^n$$
@@ -552,22 +506,16 @@ L = linear_operator_coefficients(filter)
 
 ## Troubleshooting
 
-### Common Issues
+### Slow convergence
 
-**1. Filter not converging to expected mean**
-
-*Cause:* Not enough spinup time.
-
-*Solution:* Run for at least $5/\alpha$ time units before trusting results.
+Allow at least ``5/α`` time units for spin-up before estimating the mean.
 ```julia
 T_spinup = 5 / α  # Minimum spinup time
 ```
 
-**2. Oscillations in filtered output**
+### Oscillations in the filtered output
 
-*Cause:* Timestep too large for stability.
-
-*Solution:* Use ETD integration (unconditionally stable):
+Check the explicit stability bound or use ETD.
 ```julia
 coeffs = precompute_etd_coefficients(filter, dt)
 update_etd!(filter, h, coeffs)  # Always stable!
@@ -578,26 +526,22 @@ Or use RK2 for explicit methods:
 update!(filter, h, dt, Val(:RK2))  # 2× larger stability region
 ```
 
-**3. High frequencies leaking through**
+### High-frequency leakage
 
-*Cause:* Using ExponentialMean when ButterworthFilter is needed.
+Use a Butterworth filter for a sharper cutoff.
 
-*Solution:* Switch to Butterworth for sharper cutoff.
+### Memory use
 
-**4. Memory issues with large 3D fields**
-
-*Cause:* ButterworthFilter uses 2x memory.
-
-*Solution:* Use ExponentialMean if memory is critical:
+`ExponentialMean` uses one state array per field.
 ```julia
 # ButterworthFilter: 2 arrays
 # ExponentialMean: 1 array (half the memory)
 filter = ExponentialMean((Nx, Ny, Nz); α=α)
 ```
 
-**5. Need to couple with implicit timestepper**
+### Coupling to an implicit solver
 
-*Solution:* Use IMEX integration:
+Use the IMEX update for the chosen SBDF method.
 ```julia
 coeffs = precompute_imex_coefficients(filter, dt; scheme=:SBDF2)
 update_imex!(filter, (h_n, h_nm1), coeffs)
@@ -620,7 +564,3 @@ update_imex!(filter, (h_n, h_nm1), coeffs)
 3. **Bühler, O.** (2014). *Waves and Mean Flows* (2nd ed.). Cambridge University Press.
 
 4. **Gilbert, A. D., & Vanneste, J.** (2018). Geometric generalised Lagrangian-mean theories. *J. Fluid Mech.*, 839, 95-134.
-
----
-
-*Document version 2.0 | December 2024 | Tarang.jl*

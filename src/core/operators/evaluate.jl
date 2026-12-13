@@ -410,24 +410,46 @@ end
 Evaluate indexing operator: array[indices...].
 """
 function evaluate_index(op::IndexOperator, layout::Symbol=:g)
-    array_val = _eval_operand(op.array, layout)
-    # Evaluate and coerce to Int in one pass (one allocation instead of two).
-    indices = map(idx -> (v = _eval_operand(idx, layout); v isa Number ? Int(v) : v), op.indices)
-
-    if array_val isa ScalarField
-        ensure_layout!(array_val, layout)
-        data = layout == :g ? get_grid_data(array_val) : get_coeff_data(array_val)
-        if data === nothing
-            throw(ArgumentError(
-                "Field '$(array_val.name)' has no data in layout :$layout. " *
-                "Call `ensure_layout!(field, :$layout)` or `allocate_data!(field)` first."))
-        end
-        return data[indices...]
-    elseif array_val isa AbstractArray
-        return array_val[indices...]
-    else
-        throw(ArgumentError("Cannot index into $(typeof(array_val))"))
+    array_val = _eval_operand(op.array, :g)
+    indices = map(op.indices) do idx
+        value = _eval_operand(idx, :g)
+        value isa Number ? Int(value) : value
     end
+    return _rhs_index(array_val, indices, layout)
+end
+
+_rhs_index(field::ScalarField, indices, ::Symbol) = _field_grid_sample(field, indices)
+_rhs_index(array::AbstractArray, indices, ::Symbol) = array[indices...]
+_rhs_index(value, indices, ::Symbol) = throw(ArgumentError("Cannot index into $(typeof(value))"))
+
+"""Sample a field in physical space using global Julia grid indices."""
+function _field_grid_sample(field::ScalarField, indices)
+    grid = grid_data!(field)
+    data = _logical_local_grid(grid)
+    dist = field.dist
+    if dist.size == 1
+        return is_gpu_array(get_local_data(grid)) && all(i -> i isa Integer, indices) ?
+            only(Array(view(data, indices...))) : data[indices...]
+    end
+    all(i -> i isa Integer, indices) || throw(ArgumentError("Distributed field samples require integer grid indices"))
+    shape = grid isa PencilArrays.PencilArray ? Tuple(PencilArrays.size_global(grid)) :
+            isempty(field.bases) ? size(data) : get_scaled_shape(field)
+    index = Tuple(CartesianIndices(shape)[indices...])
+    ranges = if grid isa PencilArrays.PencilArray
+        PencilArrays.range_local(grid, PencilArrays.LogicalOrder())
+    else
+        ntuple(d -> size(data, d) == shape[d] ? (1:shape[d]) : local_indices(dist, d, shape[d]), length(shape))
+    end
+    owns = all(d -> index[d] in ranges[d], eachindex(index))
+    # A lower-dimensional field may be replicated across part of the mesh.
+    owner = MPI.Allreduce(owns ? dist.rank : typemax(Int), MPI.MIN, dist.comm)
+    owner == typemax(Int) && error("No rank owns grid index $index of field $(field.name)")
+    value = zero(eltype(data))
+    if dist.rank == owner
+        position = map((i, r) -> i - first(r) + 1, index, ranges)
+        value = is_gpu_array(get_local_data(grid)) ? only(Array(view(data, position...))) : data[position...]
+    end
+    return MPI.Bcast(value, owner, dist.comm)
 end
 
 # ============================================================================

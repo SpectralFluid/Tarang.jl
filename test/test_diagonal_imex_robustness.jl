@@ -30,6 +30,45 @@ using Test
 using LinearAlgebra
 using Tarang
 
+@testset "Diagonal IMEX uses the working Fourier grid" begin
+    dt = 1e-3
+    for (n, k) in ((6, 2), (9, 4), (12, 5)), kind in (:advection, :damping, :laplacian, :attached, :custom)
+        u = ScalarField(PeriodicDomain(8), "u")
+        set_scales!(u, n / 8)
+        set!(u, x -> sin(k*x))
+        problem = InitialValueProblem([u])
+        equation = kind == :advection ? "dt(u) + d(u,x) = 0" : kind == :damping ?
+                   "dt(u) + u = 0" : kind == :laplacian ? "dt(u) - lap(u) = 0" : "dt(u) = 0"
+        add_equation!(problem, equation)
+        solver = InitialValueSolver(problem, Tarang.DiagonalIMEX_RK222(); dt)
+        if kind in (:attached, :custom)
+            mode_squared = Float64.(0:n÷2).^2
+            op = kind == :attached ? SpectralLinearOperator(u, :laplacian) :
+                 SpectralLinearOperator(u, :custom; coefficients=mode_squared)
+            @test op.coefficients ≈ mode_squared
+            set_spectral_linear_operator!(solver, op)
+        end
+        step!(solver)
+        x = (0:n-1) .* (2π / n)
+        expected = kind == :advection ? sin.(k .* (x .- dt)) :
+                   exp(-(kind == :damping ? 1 : k^2)*dt) .* sin.(k .* x)
+        @test maximum(abs.(grid_data!(u) .- expected)) < 1e-6
+    end
+    for attach in (true, false)
+        u = ScalarField(PeriodicDomain(8), "u")
+        set!(u, x -> cos(2x))
+        coeff_data!(u)
+        set_scales!(u, 1.5)
+        @test u.current_layout === :c && size(get_coeff_data(u)) == (5,)
+        p = InitialValueProblem([u])
+        add_equation!(p, attach ? "dt(u) = 0" : "dt(u) - lap(u) = 0")
+        solver = InitialValueSolver(p, Tarang.DiagonalIMEX_RK222(); dt)
+        attach && set_spectral_linear_operator!(solver, SpectralLinearOperator(u, :laplacian))
+        step!(solver)
+        @test grid_data!(u) ≈ exp(-4dt) .* cos.((0:11) .* π/3) atol=1e-8
+    end
+end
+
 import Tarang: SpectralLinearOperator, SPECTRAL_OPERATOR_TYPES
 
 # ---------------------------------------------------------------------------
@@ -431,6 +470,55 @@ end
     @test :custom in SPECTRAL_OPERATOR_TYPES
     @test !(:viscosity in SPECTRAL_OPERATOR_TYPES)
     @test length(SPECTRAL_OPERATOR_TYPES) == 4
+end
+
+@testset "A live Fourier resize rebuilds the solver at its accepted time" begin
+    function advection()
+        domain = PeriodicDomain(8)
+        u = ScalarField(domain, "u")
+        set!(u, cos)
+        problem = InitialValueProblem([u])
+        add_equation!(problem, "dt(u) + d(u,x) = 0")
+        return problem, u
+    end
+    for ts in (RK222(), Tarang.DiagonalIMEX_RK222(), CNAB2()), n in (9,12)
+        problem, u = advection()
+        solver = InitialValueSolver(problem, ts; dt=0.001)
+        step!(solver)
+        step!(solver)
+        mode = (n - 1) ÷ 2
+        resized = n == 9 ? u : only(solver.state)
+        set_scales!(resized, n / 8)
+        set!(resized, x -> cos(mode*x))
+        reference, v = advection()
+        set_scales!(v, n / 8)
+        set!(v, x -> cos(mode*x))
+        fresh = InitialValueSolver(reference, ts; dt=0.001)
+        for _ in 1:2
+            step!(fresh)
+            step!(solver)
+            @test size(grid_data!(u)) == (n,)
+            @test grid_data!(u) ≈ grid_data!(v) atol=1e-12
+        end
+        @test solver.iteration == 4
+        @test solver.sim_time ≈ 0.004
+    end
+
+    problem, u = advection()
+    solver = InitialValueSolver(problem, RK222(); dt=0.001)
+    step!(solver)
+    original_equation = only(problem.equations)
+    compiled, history = problem.compiled, solver.timestepper_state
+    set_scales!(u, 1.5)
+    problem.equations[1] = "dt(u) + u[1] = 0"
+    @test_throws ArgumentError step!(solver)
+    @test problem.compiled === compiled
+    @test solver.timestepper_state === history
+    @test solver.sim_time == 0.001
+    problem.equations[1] = original_equation
+    step!(solver)
+    @test size(grid_data!(u)) == (12,)
+    @test solver.sim_time == 0.002
 end
 
 end # testset

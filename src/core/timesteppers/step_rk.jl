@@ -227,9 +227,11 @@ function step_rk_imex!(state::TimestepperState, solver::InitialValueSolver; ts::
         # When M is absent, uses (I + dt*a*L). When M is singular (DAE),
         # (M + dt*a*L) is still non-singular because L fills constraint rows.
         a_ii = A_imp[s, s]
-        if M_is_singular && abs(a_ii) >= 1e-14
+        samples = if M_is_singular && abs(a_ii) >= 1e-14
             _refresh_bcs_for_stage!(solver, t + ts.c_implicit[s] * dt)
             _apply_global_algebraic_rhs!(rhs_vec, state, solver.problem, zero_mass_rows, dt * a_ii)
+        else
+            nothing
         end
         if !has_mass
             if abs(a_ii) < 1e-14
@@ -266,6 +268,7 @@ function step_rk_imex!(state::TimestepperState, solver::InitialValueSolver; ts::
                     end
                 end
                 _rk_imex_ldiv!(Xs_vec, lhs, rhs_vec, ts, s)
+                _complete_global_samples!(Xs_vec, lhs, state, samples, dt * a_ii)
             end
         end
 
@@ -276,6 +279,9 @@ function step_rk_imex!(state::TimestepperState, solver::InitialValueSolver; ts::
             Xs_fields = _timestep_field_state!(state, :imex_rk_stage_state, current_state)
             vector_to_fields!(Xs_fields, Xs_vec, current_state)
             _evaluate_global_rhs!(F_exp_vecs[s], state, solver, Xs_fields, t + c[s] * dt)
+            # The explicit first stage of a DAE inherits the initial fields.
+            # Its RHS evaluation also materializes any algebraic diagnostics.
+            M_is_singular && iszero(a_ii) && fields_to_vector!(Xs_vec, Xs_fields)
             mul!(F_imp_vecs[s], L_matrix, Xs_vec)
         end
     end
@@ -334,8 +340,9 @@ function _solve_constrained_mass_update!(dest::AbstractVector{ComplexF64},
     lhs_solver, zero_rows = _get_constrained_mass_solver!(state, M_matrix, L_matrix)
     constrained_rhs = _timestep_vector_buffer!(state, :imex_rk_constrained_rhs, length(rhs))
     copyto!(constrained_rhs, rhs)
-    _apply_global_algebraic_rhs!(constrained_rhs, state, solver.problem, zero_rows, 1.0)
+    samples = _apply_global_algebraic_rhs!(constrained_rhs, state, solver.problem, zero_rows, 1.0)
     _rk_ldiv!(dest, lhs_solver, constrained_rhs)
+    _complete_global_samples!(dest, lhs_solver, state, samples, 1.0)
     return dest
 end
 
@@ -423,29 +430,40 @@ function _apply_global_algebraic_rhs!(rhs::AbstractVector{ComplexF64},
                                       problem::Problem,
                                       zero_rows::Vector{Int},
                                       scale::Float64)
-    isempty(zero_rows) && return rhs
+    isempty(zero_rows) && return nothing
     for row in zero_rows
         rhs[row] = 0
     end
 
+    samples = nothing
     offset = 0
     for equation in problem.equation_data
         n = equation.equation_size
         if n > 0 && _is_zero_m_term(equation.mass)
-            value = _global_algebraic_rhs_value(equation)
-            if !iszero(value)
-                unit = n == 1 ? (1.0,) : _global_algebraic_rhs_unit!(state, equation)
+            value = _global_algebraic_rhs_value(equation, problem.variables)
+            if value isa IndexOperator
+                samples === nothing && (samples = _GlobalGridSample[])
+                push!(samples, _global_grid_sample(state, problem, equation, value, zero_rows, offset))
+            elseif value isa ScalarField || !iszero(value)
+                coefficients = if value isa ScalarField
+                    data = vec(coeff_data!(value))
+                    length(data) == n || throw(DimensionMismatch("Algebraic RHS has $(length(data)) coefficients for $n rows"))
+                    data
+                else
+                    n == 1 ? (1.0,) : _global_algebraic_rhs_unit!(state, equation)
+                end
+                weight = value isa ScalarField ? scale : scale * value
                 first_row = searchsortedfirst(zero_rows, offset + 1)
                 last_row = searchsortedlast(zero_rows, offset + n)
                 for i in first_row:last_row
                     row = zero_rows[i]
-                    rhs[row] = (scale * value) * unit[row - offset]
+                    rhs[row] = weight * coefficients[row - offset]
                 end
             end
         end
         offset += n
     end
-    return rhs
+    return samples
 end
 
 function _global_algebraic_rhs_unit!(state::TimestepperState, equation::EquationIR)
@@ -470,7 +488,73 @@ function _global_algebraic_rhs_unit!(state::TimestepperState, equation::Equation
     end
 end
 
-function _global_algebraic_rhs_value(eq_data)
+struct _GlobalGridSample
+    field::Int
+    indices::Tuple{Vararg{Int}}
+    rows::Vector{Int}
+    unit::Vector{ComplexF64}
+end
+
+Base.:(==)(a::_GlobalGridSample, b::_GlobalGridSample) =
+    a.field == b.field && a.indices == b.indices && a.rows == b.rows && a.unit == b.unit
+
+function _global_grid_sample(state, problem, equation, expr, zero_rows, offset)
+    slot = _find_state_index_for_operand(expr.array, last(state.history), problem.variables)
+    if !(expr.array isa ScalarField) || slot === nothing || any(i -> has(i, problem.variables...), expr.indices)
+        throw(ArgumentError("A global implicit grid sample requires a scalar state field and fixed grid indices"))
+    end
+    inds = Tuple(Int(evaluate_solver_expression(i, problem.variables)) for i in expr.indices)
+    n = equation.equation_size
+    rows = filter(r -> offset < r <= offset + n, zero_rows)
+    unit = n == 1 ? ComplexF64[1] : _global_algebraic_rhs_unit!(state, equation)
+    return _GlobalGridSample(slot, inds, rows, unit[rows .- offset])
+end
+
+function _read_global_samples!(values, samples, fields, coefficients, template)
+    vector_to_fields!(fields, coefficients, template)
+    for (i, sample) in enumerate(samples)
+        value = _field_grid_sample(fields[sample.field], sample.indices)
+        values[2i-1], values[2i] = real(value), imag(value)
+    end
+    return values
+end
+
+# For A*x = b + B*y with grid samples y = S*x, solve the small system
+# (I - S*A⁻¹*B)*y = S*A⁻¹*b. RFFT samples are real-linear, so each
+# complex sample has separate real and imaginary response columns.
+function _complete_global_samples!(solution, lhs, state, samples, scale)
+    samples === nothing && return solution
+    template = last(state.history)
+    fields = _timestep_field_state!(state, :global_sample_fields, template)
+    m = 2 * length(samples)
+    values = zeros(m)
+    key = (lhs, scale)
+    if get(state.timestepper_data, :sample_response_source, nothing) !== key ||
+       get(state.timestepper_data, :global_grid_samples, nothing) != samples
+        responses = Matrix{ComplexF64}(undef, length(solution), m)
+        feedback = Matrix{Float64}(I, m, m)
+        rhs = similar(solution)
+        for j in 1:m
+            sample = samples[cld(j, 2)]
+            fill!(rhs, 0)
+            rhs[sample.rows] .= (isodd(j) ? scale : im * scale) .* sample.unit
+            column = view(responses, :, j)
+            _rk_ldiv!(column, lhs, rhs)
+            _read_global_samples!(values, samples, fields, column, template)
+            feedback[:, j] .-= values
+        end
+        state.timestepper_data[:sample_response] = (responses, lu(feedback))
+        state.timestepper_data[:sample_response_source] = key
+        state.timestepper_data[:global_grid_samples] = samples
+    end
+    responses, factor = state.timestepper_data[:sample_response]
+    _read_global_samples!(values, samples, fields, solution, template)
+    ldiv!(factor, values)
+    mul!(solution, responses, values, 1, 1)
+    return solution
+end
+
+function _global_algebraic_rhs_value(eq_data, variables)
     F_expr = get(eq_data, "F_expr", nothing)
     F_expr === nothing && (F_expr = get(eq_data, "F", nothing))
     if F_expr === nothing || F_expr isa ZeroOperator
@@ -479,6 +563,13 @@ function _global_algebraic_rhs_value(eq_data)
         return ComplexF64(F_expr.value)
     elseif F_expr isa Number
         return ComplexF64(F_expr)
+    elseif F_expr isa IndexOperator
+        # A sample of the stage itself is imposed after the base linear solve.
+        has(F_expr, variables...) && return F_expr
+        return ComplexF64(evaluate_solver_expression(F_expr, variables; layout=:g))
+    elseif F_expr isa Union{ArrayOperator,AbstractArray}
+        template = _equation_forcing_template(eq_data, variables)
+        return evaluate_solver_expression(F_expr, variables; layout=:c, template)
     elseif _is_const_or_param(F_expr)
         return ComplexF64(_extract_scalar(F_expr))
     else

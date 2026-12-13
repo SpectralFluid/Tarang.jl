@@ -60,7 +60,9 @@ function validate_problem(problem::Problem)
                 lhs, _ = split_equation(equation)
                 parse_expression(strip(lhs), problem.namespace) isa Union{Interpolate, Integrate}
             end)
-        if !has_explicit_bcs && !has_implicit_bcs
+        domain = problem.domain
+        periodic = domain !== nothing && !isempty(domain.bases) && all(b -> b isa FourierBasis, domain.bases)
+        if !periodic && !has_explicit_bcs && !has_implicit_bcs
             push!(errors, "Boundary value problem requires boundary conditions")
         end
     end

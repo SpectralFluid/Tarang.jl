@@ -1,11 +1,9 @@
 # KernelOperation: Portable CPU/GPU Kernels
 
-Use `KernelOperation` when you want a single KernelAbstractions kernel to run
-on both CPU and GPU backends through Tarang's architecture abstraction.
+`KernelOperation` launches one KernelAbstractions kernel on CPU or GPU.
 
-Import the kernel macros by name rather than with `using KernelAbstractions`:
-KernelAbstractions also exports `CPU`, so a bare `using Tarang, KernelAbstractions`
-makes `CPU()` ambiguous and `device = CPU()` fails with an `UndefVarError`.
+Import the kernel macros explicitly. Both packages export `CPU`, so importing
+both names unqualified makes `CPU()` ambiguous.
 
 ```julia
 using Tarang
@@ -23,7 +21,7 @@ scale_op = KernelOperation(scale_kernel!) do y, α, x
 end
 
 # Example data
-device = CPU()  # or GPU(), which requires CUDA.jl to be loaded
+device = CPU()  # For a GPU, first load the package for your backend.
 x = ones(device, Float64, 1024)
 y = zeros(device, Float64, 1024)
 
@@ -31,8 +29,7 @@ y = zeros(device, Float64, 1024)
 scale_op(device, y, 2.0, x)   # y == fill(2.0, 1024)
 ```
 
-The same wrapper works on multi-dimensional arrays as long as the kernel indexes
-them that way and the do-block returns the matching `ndrange` tuple:
+For multidimensional indexing, return the matching `ndrange` tuple.
 
 ```julia
 @kernel function scale2d!(y, α, @Const(x))
@@ -49,22 +46,12 @@ Y = zeros(device, Float64, 8, 4)
 op2(device, Y, 2.5, X)        # Y == fill(2.5, 8, 4)
 ```
 
-Key points:
+- Pass the target architecture as `device`. For example, `GPU(backend=:cuda, device_id=1)` selects the second CUDA device. For [Metal](../pages/gpu_computing.md), use `Float32` arrays and scalars such as `2f0`.
+- `workgroup_size(device, ndrange)` selects the workgroup size.
+- Override the default range per call. `scale_op(device, y, 3.0, x; ndrange=512)` touches only the first 512 elements.
+- Launches wait by default. With `wait=false`, call `wait(handle)` before reading the result or pass `dependencies=handle` to a later launch.
 
-- Backend selection is driven by `device`: `CPU()`, or `GPU()` once CUDA.jl is
-  loaded (`GPU()` carries the CUDA device, so `GPU(device_id=1)` picks the second
-  one). Without CUDA.jl loaded, `GPU()` throws a clear error telling you to load it.
-- The workgroup size is chosen for you by `workgroup_size(device, ndrange)`
-  (`workgroup_size(CPU(), 1024) == 64`) inside `launch!`.
-- Pass `ndrange` to override the do-block default for a single call:
-  `scale_op(device, y, 3.0, x; ndrange=512)` touches only `y[1:512]`.
-- Launches wait for completion by default. Pass `wait=false` to queue GPU work
-  asynchronously. Call `wait(handle)` before reading the result or pass the
-  handle as `dependencies=handle` to a later launch.
-
-If you do not want the wrapper, `launch!` takes the raw kernel and an explicit
-`ndrange`, and accepts either an architecture or an array (whose architecture it
-infers):
+To launch a raw kernel, pass `launch!` the architecture or an array and an explicit `ndrange`.
 
 ```julia
 launch!(device, scale_kernel!, y, 4.0, x; ndrange=length(y))

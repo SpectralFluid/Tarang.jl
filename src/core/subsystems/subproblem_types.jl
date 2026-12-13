@@ -30,6 +30,7 @@ struct _BVPFactorization
     snapshot::SparseMatrixCSC
     choice::Any
     factor::Any
+    pinned::Bool
 end
 
 mutable struct SubproblemRuntimeCache
@@ -342,7 +343,7 @@ function subproblem_field_size(sp::Subproblem, field::ScalarField)
     coefficient_sizes = field.domain === nothing ?
                         ntuple(i -> bases[i] === nothing ? 1 : bases[i].meta.size,
                                length(bases)) :
-                        coefficient_shape(field.domain, field.dtype)
+                        _coeff_shape(field)
     # 0-D tau fields (no bases) contribute 1 DOF.
     dofs = 1
     if !isempty(bases)

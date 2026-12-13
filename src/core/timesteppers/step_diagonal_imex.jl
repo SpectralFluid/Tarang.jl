@@ -85,16 +85,25 @@ function _serial_diagonal_imex_Lmap!(state::TimestepperState, solver::InitialVal
         return state.timestepper_data[:sdi_Lmap]::DiagonalLMap
     end
 
+    fields = last(state.history)
+    for field in fields
+        # set_scales! can retain a spectrum formed on the previous grid.
+        # Build the first stage and its multipliers on the same working grid.
+        if field.dist.size == 1 && field.current_layout === :c && !isempty(field.bases)
+            _, shape, _ = forward_layout(field.bases, get_scaled_shape(field), field.dtype)
+            size(get_coeff_data(field)) == shape || grid_data!(field)
+        end
+    end
     lmap = if L_attached !== nothing
         # Legacy semantics: one attached operator applies to EVERY spatial field.
         # A 0-D tau variable has no modes for it to act on: broadcasting the
         # operator against its scalar storage threw DimensionMismatch, so no
         # problem with a gauge (`integ(ψ) = 0`) could use an attached operator.
         coeffs = L_attached.coefficients
-        DiagonalLMap(i => coeffs for (i, field) in enumerate(solver.state)
+        DiagonalLMap(i => coeffs for (i, field) in enumerate(fields)
                      if !isempty(field.bases))
     else
-        _diagonal_imex_Lmap_from_equations(solver, scheme)
+        _diagonal_imex_Lmap_from_equations(solver, scheme, fields)
     end
 
     state.timestepper_data[:sdi_Lmap] = lmap
@@ -107,10 +116,10 @@ Build the per-field diagonal implicit operators from the problem's `L`
 expressions. Mirrors `_get_distributed_diagonal_Lhats!`, including its refusal
 to continue when a term is not diagonal in the field's basis.
 """
-function _diagonal_imex_Lmap_from_equations(solver::InitialValueSolver, scheme::AbstractString)
+function _diagonal_imex_Lmap_from_equations(solver::InitialValueSolver, scheme::AbstractString,
+                                            sfields=solver.state)
     lmap = DiagonalLMap()
     problem = solver.problem
-    sfields = solver.state
 
     for eq_data in problem.equation_data
         M_expr = get(eq_data, "M", nothing)
@@ -694,7 +703,8 @@ function _diagonal_deriv_grid(field::ScalarField, coord::Coordinate, order::Int)
     fill!(factors, one(eltype(factors)))
     uses_rfft = _axis_uses_rfft(_field_transform_bundle(field), axis)
     _apply_spectral_derivative_distributed!(factors, basis, axis, order, field.dist;
-                                            uses_rfft, real_field=field.dtype <: Real)
+                                            uses_rfft, real_field=field.dtype <: Real,
+                                            grid_size=get_scaled_shape(field)[axis])
     return _local_coeff(factors)
 end
 

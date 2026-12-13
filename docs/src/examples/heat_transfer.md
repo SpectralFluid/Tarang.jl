@@ -1,12 +1,8 @@
 # Heat Transfer Examples
 
-Collection of heat transfer simulations with Tarang.jl.
-
-A bounded (Chebyshev) direction carries boundary conditions with the **tau method**:
-one `tau` variable per boundary condition, lifted into the bulk equation and declared
-with `add_bc!`. Boundary conditions are *never* declared with `add_equation!` —
-a constant BC happens to come out right that way, but anything space- or time-dependent
-is silently ignored.
+Use Fourier bases along periodic directions and Chebyshev bases at walls.
+Register wall data with `add_bc!` and include the matching tau unknowns.
+The examples cover diffusion, convection, and steady conduction.
 
 ## Pure Diffusion
 
@@ -52,10 +48,8 @@ run!(solver; stop_iteration=2000, progress=false)   # to t = 2.0, effectively st
 ensure_layout!(T, :g)
 ```
 
-The field relaxes from the step to the linear profile. Note that the equation string
-refers to fields by their **field name** (the `"T"`, `"tau1"`, `"tau2"` you passed to the
-constructor) — if the Julia variable and the field name disagree, the parser warns
-`Unknown variable` and silently substitutes zero.
+Equation strings use each field's registered name. The solution relaxes to
+the linear conduction profile.
 
 !!! warning "1-D pure-Chebyshev InitialValueProblem: BCs are enforced to O(1/N), not to machine precision"
     With no periodic direction, the tau variables must live on `()`, and the
@@ -107,18 +101,15 @@ ensure_layout!(T, :c)
 run!(solver; stop_iteration=100, progress=false)
 ```
 
-!!! note "Only one bounded direction per domain"
-    Tarang couples a single non-periodic axis. A domain with **two** Chebyshev
-    directions (a box with Dirichlet walls on all four sides) does not build — the tau
-    subproblem is not square and the solve fails with a `DimensionMismatch`. Keep at
-    most one Chebyshev axis; make the others Fourier.
+!!! note "One bounded direction"
+    These examples couple a single Chebyshev axis. Use Fourier for the other axes.
 
 ## Convection-Diffusion
 
 ### Advection by Known Velocity
 
-A constant advecting velocity is just a parameter, and `U*∂x(T)` is linear, so it goes on
-the implicit (left) side with the diffusion term.
+A prescribed constant velocity `U` makes `U*∂x(T)` linear. It can be treated
+implicitly with diffusion.
 
 ```julia
 problem = InitialValueProblem([T, tau1, tau2])
@@ -213,8 +204,8 @@ version with output.
 
 ## Boundary Conditions
 
-These slot into the 2D problem above, in place of its two Dirichlet conditions. They must
-be declared with `add_bc!`; the tau variables are what make them enforceable.
+In the 2D example, replace the two Dirichlet conditions with the desired
+constraints and retain the tau variables.
 
 ### Convective (Robin) BC
 
@@ -231,9 +222,7 @@ with `kappa=0.5`, `dt=1e-3` to `t = 10`: `T(z=1) = 0.09090909` and
 once the transient has decayed — at `t = 3` the residual is still `2.9e-6`, which is the
 slowest mode, not a tau error.
 
-Coefficients may be literals (as above) or names registered with `add_parameters!`. A BC
-string cannot see plain Julia globals — an unregistered name warns `Unknown variable` and
-is silently treated as zero.
+Register named coefficients with `add_parameters!` or use literals.
 
 ### Insulated (Neumann) BC
 
@@ -266,10 +255,7 @@ Measured at `t = 0.1`: `T(z=0) = 0.587785`, against `sin(2π·0.1) = 0.587785`.
 
 ### Laplace Equation
 
-Steady heat conduction. This is a linear boundary value problem (LinearBoundaryValueProblem): boundary
-conditions are enforced with the **tau method** (one `tau` variable per BC, lifted
-into the bulk equation and declared with `add_bc!`). The bounded direction here is
-`z` (Chebyshev); the periodic `x` direction is separable.
+Use a `LinearBoundaryValueProblem` for steady conduction with prescribed walls.
 
 ```julia
 coords = CartesianCoordinates("x", "z")
@@ -298,17 +284,11 @@ Tarang.ensure_layout!(T, :g)            # scatter writes coefficients; switch to
 
 Recovers the exact conduction profile: `max|T - (1-z)| = 2.5e-16`.
 
-!!! note "1D pure-Chebyshev BVP"
-    The example keeps a periodic `x` direction, but a pure single-axis Chebyshev
-    BVP (no Fourier) also works — drop the `x` axis and put the `tau` variables on
-    `()`. The solver builds one coupled tau subproblem over the Chebyshev spectrum,
-    and it is machine-precision accurate (`max|T - (1-x)| = 2.5e-16`).
+For a 1D Chebyshev BVP, drop the Fourier axis and define the taus on `()`.
 
 ### Poisson Equation
 
-With heat source. Like the Laplace example this is a steady LinearBoundaryValueProblem, so the wall
-boundary conditions use the **tau method** (`tau` variables + `lift` + `add_bc!`).
-The source must sit on the right-hand side.
+For internal heating, place the prescribed spatial source on the RHS.
 
 ```julia
 coords = CartesianCoordinates("x", "z")
@@ -341,13 +321,10 @@ Tarang.ensure_layout!(T, :g)
 
 Recovers the exact solution `T = sin(πz)/π²` to `4.7e-16`.
 
-The build prints a warning that a "boundary condition right-hand side" of type
-`NegateOperator{ScalarField}` is "being enforced as ZERO". For the `-q` *equation* source
-this is a false alarm — the source is applied and the boundary conditions are enforced.
-Checked by giving the same problem a nonzero wall value (`T(z=0) = 1`, exact solution
-`sin(πz)/π² + 1 - z`): the solve reproduces it to `5.6e-16`, holds `T(z=0) = 1.0000000000`,
-and differs from the source-free `1 - z` by `1/π²`, so the source is demonstrably there.
-The warning is real and worth heeding when it names a genuine *boundary* right-hand side.
+Assembly can report that `NegateOperator{ScalarField}` is “being enforced as ZERO”.
+Here the warning refers to the equation source `-q`, which the solver applies.
+Setting `T(z=0) = 1` recovers `sin(πz)/π² + 1 - z` to `5.6e-16`. If the
+warning names a boundary value, check that wall against the prescribed value.
 
 ## Heat Transfer Analysis
 
@@ -380,7 +357,7 @@ ensure_layout!(T, :c)
 Nu = compute_nusselt(T, coords["z"], dist, xbasis, zbasis)
 ```
 
-This returns `Nu = 1.0000000000`, as it must.
+The linear conduction profile gives `Nu = 1`.
 
 ### Thermal Boundary Layer
 

@@ -1,8 +1,7 @@
 # Fields
 
-Fields represent physical quantities distributed across the computational domain.
-
-Every snippet on this page runs against the small 2D domain set up here:
+Use scalar fields for temperature or pressure, vector fields for velocity, and
+tensor fields for quantities such as stress. The examples use this 2D domain.
 
 ```julia
 using Tarang
@@ -20,8 +19,6 @@ domain  = Domain(dist, bases)
 
 ### ScalarField
 
-Single-component fields like temperature or pressure.
-
 ```julia
 # Create scalar field
 T = ScalarField(dist, "temperature", (x_basis, z_basis), Float64)
@@ -30,8 +27,7 @@ p = ScalarField(dist, "pressure", (x_basis, z_basis), Float64)
 
 ### VectorField
 
-Multi-component fields like velocity. One component per coordinate of the
-coordinate system.
+One component per coordinate.
 
 ```julia
 # Create velocity field
@@ -44,9 +40,7 @@ uz = u.components[2]  # z-component, named "u_z"
 
 ### TensorField
 
-Rank-2 tensor fields like stress tensors. The components are a dense `dim × dim`
-matrix of `ScalarField`s named after the coordinate pairs (`tau_xx`, `tau_xz`, …);
-there is no symmetric-storage variant.
+The components form a `dim × dim` matrix of scalar fields named by coordinate pair.
 
 ```julia
 tau = TensorField(dist, coords, "tau", bases, Float64)
@@ -77,6 +71,35 @@ global_shape(domain, :g)   # (16, 8)  — full grid
 global_shape(domain, :c)   # (9, 8)   — coefficients (rfft halves the first axis)
 local_shape(domain, :g)    # this rank's slab
 ```
+
+## Field resolution
+
+The basis size sets the reference resolution. On a single rank, use
+`set_scales!` to resample a field. Each new axis has
+`ceil(Int, basis.meta.size * scale)` points. Read the active grid shape from
+the field when allocating data for it.
+
+```julia
+using Tarang
+
+wave = ScalarField(PeriodicDomain(16), "wave")
+set!(wave, sin)
+set_scales!(wave, 1.5)
+@assert size(grid_data!(wave)) == (24,)
+set_scales!(wave, 1.0)
+@assert size(grid_data!(wave)) == (16,)
+```
+
+Resize coupled fields together, including any tau fields on shared axes.
+An [initial value solver](../problems/initial_value.md) rebuilds its operators
+and starts new timestepper history. If the field has an attached spectral
+operator, forcing, or temporal filter, construct the solver and attachment at
+the desired resolution. For a [linear boundary value problem](../problems/linear_boundary_value.md),
+resize the prescribed forcing to match before calling `solve!` again.
+
+Distributed fields reject resolution changes. Choose their resolution when
+constructing the bases. [Dealiasing](../api/bases.md#Dealiasing) uses temporary padding
+for nonlinear products and leaves the field on its active grid.
 
 ## Data Access
 
@@ -123,8 +146,7 @@ get_grid_data(p) .= 1.0
 
 ### From Function
 
-`local_grids(dist, bases...)` returns each rank's *local* slice of every axis, so
-broadcasting over it is correct in serial and under MPI alike:
+Broadcast over `local_grids(dist, bases...)` to fill this rank's grid.
 
 ```julia
 function initialize_field!(field, f)
@@ -192,10 +214,9 @@ get_grid_data(T) ./= global_max(T)
 
 ### Reductions
 
-Under MPI `get_grid_data(field)` is a `PencilArray`, and `sum`/`maximum`/`minimum`
-on a `PencilArray` are **already collective** — they return the global value. Wrapping
-one in another reduction double-reduces (the "global sum" comes out `nprocs ×` too
-large). Reduce `parent(...)` — the rank-local storage — and then reduce once:
+Under MPI, `sum`, `maximum`, and `minimum` on a `PencilArray` are collective.
+For a manual reduction, reduce `parent(get_grid_data(field))` locally and
+combine the results once.
 
 ```julia
 # Local operations: parent() keeps the reduction local
@@ -208,7 +229,7 @@ global_maximum = reduce_scalar(reducer, local_max, MPI.MAX)
 global_total   = reduce_scalar(reducer, local_sum, MPI.SUM)
 ```
 
-The ready-made field helpers do exactly this and are usually what you want:
+The field helpers perform the collective reduction directly.
 
 ```julia
 global_max(T)    # Float64, same value on every rank
@@ -301,9 +322,8 @@ divu = evaluate(divergence(u))
 max_div = global_max(divu)   # ~1e-15 — collective, same answer on every rank
 ```
 
-In *equation strings* the same operator is written `div(...)`, but in Julia code you
-must call `divergence` — a bare `div(u)` resolves to `Base.div` (integer division)
-and raises a `MethodError`.
+Use `div` in an equation string and `divergence(u)` in Julia code. Julia's
+`Base.div` performs integer division.
 
 ## Memory Management
 
@@ -324,9 +344,6 @@ for step in 1:10
     get_grid_data(T) .+= dt .* work
 end
 ```
-
-(For real runs use a [timestepper](timesteppers.md); this is only to show the buffer
-reuse pattern.)
 
 ### In-place Operations
 
@@ -353,8 +370,8 @@ local_size = size(get_grid_data(T))
 global_size = (x_basis.meta.size, z_basis.meta.size)   # or global_shape(domain, :g)
 ```
 
-Under MPI the field data is a `PencilArray`, which knows which slice of the global
-grid this rank owns (in serial it is a plain `Array` and this call does not apply):
+A distributed `PencilArray` reports its global index ranges. In serial the
+field data is a plain array.
 
 ```julia
 using PencilArrays

@@ -638,7 +638,8 @@ function solve(s::SPQRSolver{T}, rhs::AbstractMatrix) where T
 end
 
 function solve!(dest::AbstractVector, s::SPQRSolver{T}, rhs::AbstractVector;
-                require_consistent::Bool=false, warn_inconsistent::Bool=false) where T
+                require_consistent::Bool=false, warn_inconsistent::Bool=false,
+                system::AbstractString="implicit timestep", rhs_norm=nothing) where T
     length(rhs) == s.m ||
         throw(DimensionMismatch("SPQR rhs length $(length(rhs)) does not match matrix rows $(s.m)"))
     length(dest) == s.n ||
@@ -666,10 +667,11 @@ function solve!(dest::AbstractVector, s::SPQRSolver{T}, rhs::AbstractVector;
             # whose RHS is small next to the matrix terms (the Nyquist pressure
             # mode of a Rayleigh–Bénard run, residual ~1e-12·‖b‖).
             residual = norm(view(q_rhs, s.rank + 1:s.m))
-            scale = s.r_norm * norm(view(rank_rhs, 1:s.rank)) + norm(rhs)
+            rhs_scale = rhs_norm === nothing ? norm(rhs) : rhs_norm
+            scale = s.r_norm * norm(view(rank_rhs, 1:s.rank)) + rhs_scale
             tolerance = 32 * max(s.m, s.n) * eps(real(T)) * scale
             if residual > tolerance
-                message = "Inconsistent implicit timestep system (rank $(s.rank)/$(s.m), " *
+                message = "Inconsistent $system system (rank $(s.rank)/$(s.m), " *
                           "residual $residual exceeds $tolerance)"
                 require_consistent && throw(ArgumentError(message))
                 @warn message * ". Using the least-squares solution." maxlog=1

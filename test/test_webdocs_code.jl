@@ -3,7 +3,7 @@ using TOML
 import Tarang
 import NetCDF
 
-# Default mode validates every Julia, Bash, TOML, and Dockerfile fence under docs/src.
+# Check the manual's navigation and both user and contributor code examples.
 # Optional runtime modes execute self-contained examples in fresh temp dirs:
 #   TARANG_RUN_WEBDOCS_EXAMPLES=true      (CPU examples)
 #   TARANG_RUN_WEBDOCS_MPI_EXAMPLES=true  (MPI examples; defaults to two ranks)
@@ -19,6 +19,11 @@ end
 
 const WEBDOCS_ROOT = normpath(joinpath(@__DIR__, "..", "docs", "src"))
 const REPOSITORY_ROOT = normpath(joinpath(@__DIR__, ".."))
+const CONTRIBUTOR_GUIDES = [
+    joinpath(REPOSITORY_ROOT, "CONTRIBUTING.md"),
+    joinpath(REPOSITORY_ROOT, "docs", "development", "architecture.md"),
+    joinpath(REPOSITORY_ROOT, "docs", "development", "testing.md"),
+]
 
 function webdocs_markdown_files()
     files = String[]
@@ -30,6 +35,8 @@ function webdocs_markdown_files()
     end
     return sort!(files)
 end
+
+documentation_markdown_files() = vcat(webdocs_markdown_files(), CONTRIBUTOR_GUIDES)
 
 function webdocs_code_blocks(path::AbstractString)
     blocks = WebdocsCodeBlock[]
@@ -222,6 +229,43 @@ function run_webdocs_example(
     end
 end
 
+@testset "webdocs navigation and source references" begin
+    # Documenter also renders pages omitted from the sidebar, so a successful
+    # build alone does not flag a new page missing from the navigation.
+    files = webdocs_markdown_files()
+    pages = [replace(relpath(path, WEBDOCS_ROOT), '\\' => '/') for path in files]
+    makefile = read(joinpath(REPOSITORY_ROOT, "docs", "make.jl"), String)
+    menu = [m[1] for m in eachmatch(r"=>\s*\"([^\"]+\.md)\"", makefile)]
+    @test sort(menu) == sort(pages)
+
+    # Documenter only checks links in the published manual.
+    relative_link = r"\]\(([^:#)\s]+\.(?:md|jl))(?:#[^)]*)?\)"
+    for file in CONTRIBUTOR_GUIDES, m in eachmatch(relative_link, read(file, String))
+        @test isfile(joinpath(dirname(file), m[1]))
+    end
+
+    # Include paths inside runnable commands as well as inline code spans.
+    source_path = r"(?<![\w./-])((?:src|ext|test|examples|scripts|docs)/[\w./-]+\.(?:jl|sh))\b"
+    for file in vcat(files, CONTRIBUTOR_GUIDES), m in eachmatch(source_path, read(file, String))
+        @test isfile(joinpath(REPOSITORY_ROOT, m[1]))
+    end
+
+    # Derive the expected entry points from the checkout. Compare the first
+    # mention of each loader so later references in the prose can repeat.
+    architecture = read(joinpath(REPOSITORY_ROOT, "docs", "development", "architecture.md"), String)
+    documented = [m[1] for m in eachmatch(r"`(src/[\w/]+\.jl)`", architecture)]
+    for loader in ("src/Tarang.jl", "src/load_order.jl", "src/api/namespaces.jl")
+        source = read(joinpath(REPOSITORY_ROOT, loader), String)
+        includes = [replace(joinpath(dirname(loader), m[1]), '\\' => '/')
+                    for m in eachmatch(r"(?m)^\s*include\(\"([^\"]+)\"\)", source)]
+        @test unique(filter(in(includes), documented)) == includes
+    end
+    project = TOML.parsefile(joinpath(REPOSITORY_ROOT, "Project.toml"))
+    for extension in keys(project["extensions"])
+        @test occursin("ext/$extension.jl", architecture)
+    end
+end
+
 @testset "webdocs fence extraction" begin
     mktemp() do path, io
         write(io, join((
@@ -291,7 +335,7 @@ if get(ENV, "TARANG_RUN_WEBDOCS_MPI_EXAMPLES", "false") == "true"
         examples = WebdocsCodeBlock[]
         mpi_reason = "requires an MPI process context"
 
-        for path in webdocs_markdown_files(), block in webdocs_code_blocks(path)
+        for path in documentation_markdown_files(), block in webdocs_code_blocks(path)
             self_contained_tarang_example(block) || continue
             runtime_exclusion_reason(block) == mpi_reason || continue
             push!(examples, block)
@@ -346,7 +390,7 @@ if get(ENV, "TARANG_RUN_WEBDOCS_MPI_EXAMPLES", "false") == "true"
 end
 
 @testset "webdocs Julia fences parse" begin
-    markdown_files = webdocs_markdown_files()
+    markdown_files = documentation_markdown_files()
     @test !isempty(markdown_files)
 
     julia_blocks = WebdocsCodeBlock[]
@@ -385,7 +429,7 @@ end
     bare_mpi_launchers = String[]
     bash_available = Sys.which("bash") !== nothing
 
-    for path in webdocs_markdown_files(), block in webdocs_code_blocks(path)
+    for path in documentation_markdown_files(), block in webdocs_code_blocks(path)
         if block.language == "bash"
             push!(bash_blocks, block)
             executable_code = replace(block.code, r"(?m)^\s*#.*$" => "")
@@ -478,7 +522,7 @@ if get(ENV, "TARANG_RUN_WEBDOCS_EXAMPLES", "false") == "true"
         examples = WebdocsCodeBlock[]
         exclusions = Dict{String, Int}()
 
-        for path in webdocs_markdown_files(), block in webdocs_code_blocks(path)
+        for path in documentation_markdown_files(), block in webdocs_code_blocks(path)
             self_contained_tarang_example(block) || continue
             reason = runtime_exclusion_reason(block)
             if reason === nothing

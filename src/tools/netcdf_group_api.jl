@@ -266,7 +266,8 @@ function _group_put_vara(gid::Integer, varid::Integer, start, count, data::Array
     NetCDF.nc_put_vara_int(gid, varid, start, count, data)
 end
 
-function group_ncwrite(data::AbstractArray, filename::String, group::String, var_name::String; start=nothing)
+function group_ncwrite(data::AbstractArray, filename::String, group::String, var_name::String;
+                       start=nothing, full_record::Bool=false)
     # The synchronous C write only reads contiguous host storage.
     array = data isa Array ? data : Array(data)
     start_indices = start === nothing ? ones(Int, ndims(array)) : collect(Int, start)
@@ -279,6 +280,11 @@ function group_ncwrite(data::AbstractArray, filename::String, group::String, var
         # written into a rank-3 variable still handed a 2-entry vector to a C call
         # that reads 3 — the same read-past-the-end hazard as the read path.
         _, shape, unlimited = _group_var_layout(gid, varid)
+        if full_record
+            expected = (1, shape[2:end]...)
+            size(array) == expected || throw(DimensionMismatch(
+                "Task '$var_name' requires record shape $expected, received $(size(array))"))
+        end
         _validate_vara_indices(start_indices, count_indices, shape,
                                "group_ncwrite($(repr(group)), $(repr(var_name)))";
                                unlimited = unlimited)
@@ -374,9 +380,8 @@ function group_variable_names(filename::String, group::String)
             return names
         end
     catch err
-        # A file or group that cannot be opened has no variables to list. Anything
-        # other than a NetCDF failure is real.
-        err isa NetCDF.NetCDFError || rethrow()
+        # A set interrupted before its first task may have no variables group.
+        err isa NetCDF.NetCDFError && err.code == NetCDF.NC_ENOGRP || rethrow()
         return String[]
     end
 end

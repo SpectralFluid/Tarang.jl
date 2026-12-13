@@ -1,10 +1,7 @@
 # Notebook: Channel Flow
 
-This notebook demonstrates pressure-driven channel flow simulation.
-
-## Overview
-
-Channel flow (plane Poiseuille flow) is a fundamental benchmark for viscous flow simulations. Fluid flows between two parallel plates driven by a pressure gradient.
+Compute the velocity profile between two no-slip plates driven by a constant
+pressure gradient. Compare the result with the parabolic Poiseuille solution.
 
 The streamwise direction uses a Fourier basis and the wall-normal direction
 uses a Chebyshev basis. Run this example in serial. Its Fourier-first grid
@@ -29,8 +26,6 @@ dpdx = -8 * nu / Lz^2   # Driving pressure gradient (chosen so that u_max = 1)
 ```
 
 ## Domain
-
-The Fourier axis comes first, the Chebyshev axis last.
 
 ```julia
 Nx, Nz = 32, 24
@@ -59,8 +54,7 @@ tau_u2 = VectorField(dist, coords, "tau_u2", (x_basis,), Float64)
 
 ## Problem Definition
 
-The wall-normal derivative is reduced to first order with a lift term, which is what makes
-the tau method work: `grad_u = ∇u + ẑ·lift(τ₁)`.
+Lift the first velocity tau into the wall-normal gradient.
 
 ```julia
 ex, ez     = unit_vector_fields(coords, dist)
@@ -80,15 +74,13 @@ add_equation!(problem,
     "∂t(u) - nu*div(grad_u) + ∇(p) + τ_lift(tau_u2) = -u⋅∇(u) - dpdx*ex")
 ```
 
-Names used inside an equation string must be registered with `add_parameters!` — a string
-expression cannot see plain Julia globals (an unregistered name is silently substituted
-with 0).
+Register coefficients and substitutions with `add_parameters!` before using
+them in an equation string.
 
 ## Boundary Conditions
 
-Boundary conditions are declared with `add_bc!`, never with `add_equation!`: only `add_bc!`
-registers the condition with the boundary-condition manager. `$Lz` is interpolated by Julia
-before parsing, so the string the parser sees contains a numeric literal.
+Use `add_bc!` for both no-slip walls and the pressure gauge. Interpolating
+`$Lz` supplies the numeric upper-wall position.
 
 ```julia
 # No-slip at both walls
@@ -112,8 +104,7 @@ println("Expected u_max = $u_max")     # 1.0
 
 ## Initial Conditions
 
-`local_grids` returns this rank's grid vectors for each axis — use it instead of a global
-meshgrid.
+`local_grids` returns this rank's coordinate vectors.
 
 ```julia
 xg, zg = local_grids(dist, x_basis, z_basis)
@@ -127,8 +118,7 @@ ensure_layout!(u, :c)
 
 ## Solver
 
-`CFL` is constructed from the **solver**, and velocities are added as `VectorField`s. The
-controller is then handed to `run!`, which applies it every `cadence` iterations.
+Pass the solver to `CFL`, register velocity, and give the controller to `run!`.
 
 ```julia
 solver = InitialValueSolver(problem, RK222(); dt=1e-3)
@@ -170,8 +160,6 @@ u_profile    = mean(get_grid_data(ux), dims=1)[:]
 u_analytical = poiseuille.(zg)
 ```
 
-`u_profile` and `zg` are ordinary vectors, ready for the plotting package of your choice.
-
 ### Error Analysis
 
 ```julia
@@ -186,9 +174,8 @@ analytical one.
 
 ## Turbulent Channel (Higher Re)
 
-Turbulent flow needs a much larger Reynolds number (`Re = 5000`, `nu = 1/Re`), and with it a
-finer grid (`Nx = 256`, `Nz = 128`), a longer integration, and statistical averaging over the
-homogeneous `x` direction and over time. That is a production-scale run, not a notebook demo.
+At `Re = 5000`, use a finer grid (e.g. `256 × 128`) and a longer run. Average
+statistics over the homogeneous `x` direction and time.
 
 ## Exercises
 

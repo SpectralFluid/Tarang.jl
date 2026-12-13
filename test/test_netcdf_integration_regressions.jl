@@ -6,10 +6,10 @@ using Tarang
 
 MPI.Initialized() || MPI.Init()
 
-function _serial_output_field(name::String="u")
+function _serial_output_field(name::String="u"; size=4)
     coords = CartesianCoordinates("x")
     dist = Distributor(coords; comm=MPI.COMM_SELF, mesh=(1,), dtype=Float64)
-    basis = RealFourier(coords["x"]; size=4, bounds=(0.0, 2pi))
+    basis = RealFourier(coords["x"]; size, bounds=(0.0, 2pi))
     field = ScalarField(dist, name, (basis,), Float64)
     ensure_layout!(field, :g)
     return dist, field
@@ -64,6 +64,116 @@ end
 
 if get(ENV, "TARANG_TEST_NETCDF_OUTPUT", "1") != "0"
 @testset "NetCDF output integration regressions" begin
+    @testset "Float32 statistics accumulate in output precision" begin
+        domain = PeriodicDomain(32, 2; dtype=Float32)
+        u = ScalarField(domain, "u")
+        for pair in ((2f37, 2f37), (-1f20, 1f20), (16777214f0, 16777216f0))
+            data = grid_data!(u)
+            data .= [pair[1 + iseven(i)] for i in axes(data,1)]
+            reference = Float64.(data)
+            h = NetCDFFileHandler(joinpath(mktempdir(), "stats"), u.dist, Dict("u"=>u); precision=Float64)
+            add_mean_task!(h, u; name="mean")
+            add_mean_task!(h, u; dims=:x, name="meanx")
+            add_variance_task!(h, u; name="variance")
+            add_variance_task!(h, u; dims=:x, name="varx")
+            Tarang.process!(h; iteration=0, sim_time=0.)
+            file = current_file(h)
+            close(h)
+            @test only(Tarang.group_ncread(file, "vars", "mean")) ≈ mean(reference)
+            @test vec(Tarang.group_ncread(file, "vars", "meanx")) ≈ vec(mean(reference; dims=1))
+            @test only(Tarang.group_ncread(file, "vars", "variance")) ≈ var(reference)
+            @test vec(Tarang.group_ncread(file, "vars", "varx")) ≈ vec(var(reference; dims=1))
+        end
+    end
+
+    @testset "A coefficient series preserves its FFT grid and precision" begin
+        domain = PeriodicDomain(8)
+        u = ScalarField(domain, "u")
+        base = joinpath(mktempdir(), "coeff")
+        function writer(mode, precision)
+            h = NetCDFFileHandler(base, u.dist, Dict("u"=>u); mode, precision, parallel="virtual")
+            add_task!(h, u; layout=:c, name="u")
+            return h
+        end
+        set!(u, 1.)
+        h = writer("overwrite", Float32)
+        Tarang.process!(h; iteration=0, sim_time=0.)
+        file = current_file(h)
+        set_scales!(u, 9/8)
+        set!(u, 1.)
+        @test_throws ArgumentError Tarang.process!(h; iteration=1, sim_time=1.)
+        @test h.file_write_num == Tarang.netcdf_file_info(file).gatts["committed_writes"] == 1
+        set_scales!(u, 1.)
+        set!(u, 2.)
+        @test Tarang.process!(h; iteration=1, sim_time=1.)
+        close(h)
+
+        mismatch = writer("append", Float64)
+        set!(u, 1 + 2.0^-26)
+        @test_throws ArgumentError Tarang.process!(mismatch; iteration=2, sim_time=2.)
+        @test mismatch.file_write_num == Tarang.netcdf_file_info(file).gatts["committed_writes"] == 2
+        close(mismatch)
+        resumed = writer("append", Float32)
+        set!(u, 3.)
+        @test Tarang.process!(resumed; iteration=2, sim_time=2.)
+        close(resumed)
+
+        merged = joinpath(dirname(base), "combined.nc")
+        @test Tarang.merge_netcdf_files(base; output_name=merged, verbose=false)
+        raw = Tarang.group_variable_metadata(file, "vars", "u")
+        info = Tarang.group_variable_metadata(merged, "vars", "u")
+        @test info.element_type == raw.element_type == Float32
+        for key in ("layout", "grid_space", "complex_split", "source_geometry", "scales")
+            @test info.atts[key] == raw.atts[key]
+        end
+        @test Tarang.group_ncread(merged, "vars", "u")[:,1,1] == [8,16,24]
+    end
+
+    @testset "Task names are unique and Float32 RMS widens before squaring" begin
+        dom = PeriodicDomain(8, 6; dtype=Float32)
+        u = ScalarField(dom, "u")
+        set!(u, 2f20)
+        h = NetCDFFileHandler(joinpath(mktempdir(), "stats"), u.dist, Dict("u"=>u); precision=Float64)
+        add_rms_task!(h, u; name="rms")
+        @test_throws ArgumentError add_task!(h, u; name=:rms)
+        add_rms_task!(h, u; dims=:x, name="axis_max")
+        @test_throws ArgumentError add_extrema_task!(h, u; name="axis")
+        @test length(h.tasks) == 2
+        Tarang.process!(h; iteration=0, sim_time=0.)
+        for name in ("rms", "axis_max")
+            @test all(≈(Float64(2f20)), Tarang.group_ncread(current_file(h), "vars", name))
+        end
+        close(h)
+    end
+
+    @testset "Append verifies slice indices, removed coordinates and physical coefficient modes" begin
+        for kind in (:plane, :domain, :spectrum, :parity)
+            path = joinpath(mktempdir(), "series")
+            for attempt in 1:3
+                changed = attempt == 2
+                n = changed && kind == :parity ? 9 : 8
+                lx = changed && kind in (:domain, :spectrum) ? π : 2π
+                dom = PeriodicDomain(n, 6; L=(lx, 2π))
+                u = ScalarField(dom, "u")
+                set!(u, (x,y) -> cos(2π*x/lx) + sin(y))
+                output = NetCDFFileHandler(path, u.dist, Dict("u"=>u); mode=attempt == 1 ? "overwrite" : "append")
+                if kind in (:plane, :domain)
+                    idx = changed && kind == :plane ? 5 : attempt == 3 ? 0.0 : 1
+                    add_slice_task!(output, u; dim=:x, idx, name="result")
+                else
+                    add_task!(output, u; layout=:c, name="result")
+                end
+                if changed
+                    @test_throws ArgumentError Tarang.process!(output; iteration=2, sim_time=2.)
+                    @test Tarang.netcdf_file_info(current_file(output)).gatts["committed_writes"] == 1
+                else
+                    @test Tarang.process!(output; iteration=attempt, sim_time=Float64(attempt))
+                end
+                close(output)
+            end
+        end
+    end
+
     @testset "analysis tasks write the requested spatial reductions" begin
         coords = CartesianCoordinates("y", "x", "z")
         dist = Distributor(coords; comm=MPI.COMM_SELF, mesh=(1,), dtype=Float64)
@@ -339,6 +449,31 @@ if get(ENV, "TARANG_TEST_NETCDF_OUTPUT", "1") != "0"
         end
     end
 
+    @testset "append requires a complete spatial record" begin
+        base = joinpath(mktempdir(), "sizes")
+        dist, u = _serial_output_field(; size=8)
+        set!(u, 1)
+        first_write = NetCDFFileHandler(base, dist, Dict("u" => u))
+        add_task!(first_write, u; name="u")
+        @test Tarang.process!(first_write; iteration=0, sim_time=0.0)
+        file = Tarang.current_file(first_write)
+        close(first_write)
+
+        small_dist, small = _serial_output_field(; size=4)
+        resumed = NetCDFFileHandler(base, small_dist, Dict("u" => small); mode="append")
+        add_task!(resumed, small; name="u")
+        @test_throws DimensionMismatch Tarang.process!(resumed; iteration=1, sim_time=1.0)
+        @test resumed.file_write_num == Tarang.netcdf_file_info(file).gatts["committed_writes"] == 1
+        close(resumed)
+
+        set!(u, 2)
+        retry = NetCDFFileHandler(base, dist, Dict("u" => u); mode="append")
+        add_task!(retry, u; name="u")
+        @test Tarang.process!(retry; iteration=1, sim_time=1.0)
+        @test Tarang.group_ncread(file, "vars", "u") == [fill(1.0, 1, 8); fill(2.0, 1, 8)]
+        close(retry)
+    end
+
     @testset "reopening append retries an incomplete record" begin
         dist, u = _serial_output_field()
         base = joinpath(mktempdir(), "incomplete")
@@ -366,6 +501,61 @@ if get(ENV, "TARANG_TEST_NETCDF_OUTPUT", "1") != "0"
         @test Tarang.process!(resumed; iteration=1, sim_time=1.0)
         @test Tarang.group_ncread(Tarang.current_file(resumed), "vars", "second")[2, :] == fill(7.0, 4)
         @test Tarang.netcdf_file_info(Tarang.current_file(resumed)).gatts["committed_writes"] == 2
+    end
+
+    @testset "An interrupted row requires every existing task on retry" begin
+        for committed in (0, 1)
+            dist, u = _serial_output_field()
+            v = ScalarField(dist, "v", u.bases, u.dtype)
+            vars = Dict("u" => u, "v" => v)
+            base = joinpath(mktempdir(), "tasks")
+            h = NetCDFFileHandler(base, dist, vars)
+            fail = Ref(false)
+            add_task!(h, u; name="u")
+            add_task!(h, v; name="v", postprocess=x -> (fail[] ? error("injected") : x))
+            set!(u, 1)
+            committed == 1 && Tarang.process!(h; iteration=0, sim_time=0.)
+            set!(u, 22)
+            fail[] = true
+            @test_throws ErrorException Tarang.process!(h; iteration=1, sim_time=1.)
+            file = current_file(h)
+            close(h)
+            resumed = NetCDFFileHandler(base, dist, vars; mode="append")
+            add_task!(resumed, v; name="v")
+            @test_throws ArgumentError Tarang.process!(resumed; iteration=1, sim_time=1.)
+            @test Tarang.netcdf_file_info(file).gatts["committed_writes"] == committed
+            set!(u, 33)
+            add_task!(resumed, u; name="u")
+            @test Tarang.process!(resumed; iteration=1, sim_time=1.)
+            @test Tarang.group_ncread(file, "vars", "u")[end, :] == fill(33., 4)
+            @test Tarang.netcdf_file_info(file).gatts["committed_writes"] == committed + 1
+            close(resumed)
+        end
+    end
+
+    @testset "Appending full fields and profiles checks physical coordinates" begin
+        for profile in (false, true)
+            base = joinpath(mktempdir(), "coords")
+            for (iteration, length_z) in enumerate((1., 2., 1.))
+                domain = ChannelDomain(6, 8; Lz=length_z)
+                u = ScalarField(domain, "u")
+                set!(u, (x, z) -> z)
+                h = NetCDFFileHandler(base, u.dist, Dict("u" => u);
+                                      mode=iteration == 1 ? "overwrite" : "append")
+                if profile
+                    add_profile_task!(h, "u"; dim=:z, name="u")
+                else
+                    add_task!(h, u; name="u")
+                end
+                if iteration == 2
+                    @test_throws ArgumentError Tarang.process!(h; iteration, sim_time=Float64(iteration))
+                    @test Tarang.netcdf_file_info(current_file(h)).gatts["committed_writes"] == 1
+                else
+                    @test Tarang.process!(h; iteration, sim_time=Float64(iteration))
+                end
+                close(h)
+            end
+        end
     end
 
     @testset "failed rollover preserves the cumulative write count" begin
@@ -638,6 +828,37 @@ if get(ENV, "TARANG_TEST_NETCDF_MERGE", "1") != "0"
             @test !isfile(joinpath("metadata_less_scalar_s1",
                                    "metadata_less_scalar_s1.nc"))
         end
+    end
+
+    @testset "Legacy serial records at a merge destination survive" begin
+        base = joinpath(mktempdir(), "colliding")
+        dist, u = _serial_output_field()
+        h = NetCDFFileHandler(base, dist, Dict("u"=>u))
+        add_task!(h, u; name="u")
+        @test Tarang.process!(h; iteration=2, sim_time=2.)
+        file = current_file(h)
+        close(h)
+        sources = [_write_merge_slab(base, rank; start=2rank, count=2, global_count=4, mpi_size=2)
+                   for rank in 0:1]
+        @test !merge_netcdf_files(base; cleanup=true, verbose=false)
+        @test Tarang.group_ncread(file, "time", "sim_time") == [2.]
+        @test all(isfile, sources)
+        @test_throws ErrorException NetCDFFileHandler(base, dist, Dict("u"=>u); mode="append")
+    end
+
+    @testset "A merged-only set retains its clock when appending" begin
+        base = joinpath(mktempdir(), "archived")
+        for rank in 0:1
+            _write_merge_slab(base, rank; start=2rank, count=2, global_count=4, mpi_size=2)
+        end
+        @test merge_netcdf_files(base; cleanup=true, verbose=false)
+        dist, u = _serial_output_field()
+        h = NetCDFFileHandler(base, dist, Dict("u"=>u); mode="append")
+        @test h.set_num == 2 && h.total_write_num == 1
+        add_task!(h, u; name="u")
+        @test Tarang.process!(h; iteration=2, sim_time=2.)
+        @test Tarang.group_ncread(current_file(h), "time", "write_number") == [2]
+        close(h)
     end
 
     @testset "output cannot alias an input file" begin

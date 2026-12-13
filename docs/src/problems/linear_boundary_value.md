@@ -1,19 +1,18 @@
 # Linear Boundary Value Problems
 
-Use `LinearBoundaryValueProblem` for a steady linear system with prescribed
-boundary conditions. `BoundaryValueSolver` assembles and solves the linear
-system; no initial state or timestepper is required.
+Use `LinearBoundaryValueProblem` and `BoundaryValueSolver` to solve a steady
+linear system with prescribed boundary data.
 
 ## Formulation
 
-For ``Lu=f`` with boundary constraints ``Bu=g``, list the solution fields and
-any tau unknowns in the problem constructor. Put the linear operator and tau
-terms on the left, and prescribed forcing on the right. Add wall constraints
-with `add_bc!`.
+For ``Lu=f`` with ``Bu=g``, list the solution and tau fields as unknowns. Put
+the linear operator and tau terms on the left, forcing on the right, and
+wall constraints in `add_bc!`. The solver rejects a right-hand side that
+depends on an unknown. For example, write `0.5*u - lap(u) = 1` to include
+the linear term `0.5*u` in the operator.
 
-A scalar second-order equation on an interval needs two independent boundary
-constraints and two tau DOFs in the formulation below. The two taus jointly
-enforce both walls; neither is assigned to a particular wall.
+Two tau degrees of freedom jointly enforce the two independent constraints
+on a second-order scalar equation.
 
 ## Example: Poisson equation
 
@@ -50,14 +49,16 @@ ensure_layout!(u, :g)
 
 ## Results and constraints
 
-`solve!` returns the solver and updates the original fields. Use
-`ensure_layout!(u, :g)` before reading grid values. Check both the equation
-residual and boundary values; a square matrix alone does not ensure a unique
-solution. Problems with a nullspace may also need a gauge condition.
+`solve!` updates the original fields and returns the solver. Call
+`ensure_layout!(u, :g)` before checking the residual and wall values.
+A nullspace may require a gauge to make the solution unique.
 
-Spatial boundary data is supported. Steady solvers prepare boundary expressions
-at `t=0`; a time-evolving boundary belongs in an
-[initial value problem](initial_value.md).
+If you change the resolution of an unknown with `set_scales!` in serial,
+the next `solve!` rebuilds the matrices and factorizations. Resize the forcing
+and any tangential tau fields to match the new grid before that solve.
+
+Steady solvers evaluate spatial boundary data at `t=0`. For a moving wall,
+use an [initial value problem](initial_value.md).
 
 ## Further reading
 

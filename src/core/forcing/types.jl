@@ -106,44 +106,17 @@ abstract type DeterministicForcingType <: Forcing end
 # ============================================================================
 
 """
-    StochasticForcing{T, N, A<:AbstractArray{T,N}, CA<:AbstractArray{Complex{T},N}}
+    StochasticForcing(; field_size, kwargs...)
 
-Stochastic forcing in Fourier space with white-noise temporal correlation.
-Supports both CPU and GPU architectures.
+Create a white-in-time Fourier source on the global physical grid `field_size`.
+With `injection_metric=:direct`, the target rate refers to half the spatial
+mean square of the forced field. Choose `:vorticity_kinetic` to specify
+kinetic-energy input through 2D vorticity.
 
-## Mathematical Properties
-
-The forcing F̂(k,t) satisfies:
-- ⟨F̂(k,t)⟩ = 0                                          (zero mean)
-- ⟨F̂(k,t) F̂*(k',t')⟩ = Q̂(k) δ(k-k') δ(t-t')/(dt)     (white noise)
-
-## Implementation
-
-At each timestep, the forcing is computed as:
-    F̂(k) = √(Q̂(k)) · ξ(k) / √(dt)
-
-where ξ(k) is complex white noise with |ξ| = 1 and random phase.
-
-## Fields
-
-- `forcing_spectrum::A`: √Q̂(k) - square root of power spectrum
-- `energy_injection_rate::T`: Target energy injection rate ε
-- `injection_metric::Symbol`: Quadratic invariant used to normalize ε
-- `k_forcing::T`: Central forcing wavenumber k_f
-- `dk_forcing::T`: Forcing bandwidth δ_f
-- `dt::T`: Current timestep (for proper scaling)
-- `domain_size::NTuple{N,T}`: Domain size (Lx, Ly, ...)
-- `field_size::NTuple{N,Int}`: Grid size (Nx, Ny, ...)
-- `wavenumbers::NTuple{N,Vector{T}}`: Wavenumber arrays (kx, ky, ...)
-- `cached_forcing::AbstractArray{Complex{T},N}`: Cached forcing (constant within timestep)
-- `prevsol::Union{Nothing,AbstractArray{Complex{T},N}}`: Previous solution (for Stratonovich work)
-- `rng::AbstractRNG`: Random number generator (default: fresh MersenneTwister per instance for thread/parallel safety)
-- `random_phases::AbstractArray{T,N}`: Pre-allocated random phase buffer (on target architecture)
-- `diagnostic_weights`: Cached backend weights for the active GPU diagnostic layout
-- `last_update_time::Float64`: Time of last forcing update, matching solver time precision
-- `spectrum_type::Symbol`: Type of forcing spectrum
-- `enforce_hermitian::Bool`: Enforce Hermitian symmetry for real-valued fields
-- `architecture::AbstractArchitecture`: CPU() or GPU() architecture
+`forcing_spectrum` stores the amplitude on the full Fourier grid.
+`cached_forcing` holds the current complex source on the same grid and device.
+The generator uses one new set of random phases per step. The source amplitude
+scales as `1 / sqrt(dt)`, giving an increment with variance proportional to `dt`.
 """
 mutable struct StochasticForcing{T<:AbstractFloat, N, A<:AbstractArray{T,N}, CA<:AbstractArray{Complex{T},N}} <: StochasticForcingType
     forcing_spectrum::A                     # √Q̂(k) - amplitude spectrum
@@ -250,18 +223,18 @@ end
         dt = 0.01,
         spectrum_type = :ring,
         rng = Random.MersenneTwister(),
-        dtype = Float64,
         enforce_hermitian = true,
-        architecture = CPU()
+        architecture = CPU(),
+        dtype = _default_field_dtype(architecture)
     )
 
 Create a stochastic forcing configuration that works on CPU or GPU.
 
 ## Arguments
 
-- `field_size::NTuple{N,Int}`: Grid size (Nx, Ny, ...)
+- `field_size` gives the global physical grid size, such as `(Nx, Ny)`.
 - `domain_size::NTuple{N,Real}`: Domain size (Lx, Ly, ...), default 2π in each direction
-- `energy_injection_rate::Real`: Target energy injection rate ε (default: 1.0)
+- `energy_injection_rate` sets the nonnegative target rate ε (default 1.0).
 - `injection_metric::Symbol`: Quadratic invariant used to normalize ε. `:direct`
   uses unit Fourier weight; `:vorticity_kinetic` uses `1/|k|²` for nonzero
   modes (default: `:direct`). Use the latter when forcing 2-D vorticity and ε
@@ -271,11 +244,11 @@ Create a stochastic forcing configuration that works on CPU or GPU.
 - `dt::Real`: Initial timestep (default: 0.01)
 - `spectrum_type::Symbol`: Spectrum shape (default: :ring)
     - `:ring` - Gaussian ring in wavenumber space
-    - `:band` - Sharp band |k| ∈ [k_f - δ_f, k_f + δ_f]
+    - `:band` selects modes with `abs(k - k_forcing) < dk_forcing`.
     - `:lowk` - Low wavenumber forcing |k| < k_f
     - `:kolmogorov` - Forcing at large scales
 - `rng::AbstractRNG`: Random number generator (default: fresh MersenneTwister per instance for thread/parallel safety)
-- `dtype::Type`: Floating point type (default: Float64)
+- `dtype` sets the real precision (default `Float64` on CPU, `Float32` on Metal).
 - `enforce_hermitian::Bool`: Enforce Hermitian symmetry (set false for complex-valued fields)
 - `architecture::AbstractArchitecture`: CPU() or GPU() (default: CPU()). To register the
   forcing on a field, use that field's `dist.architecture`; `add_stochastic_forcing!`
@@ -284,27 +257,15 @@ Create a stochastic forcing configuration that works on CPU or GPU.
 ## Example
 
 ```julia
-# Create ring forcing for 2D turbulence on CPU
+using Tarang, Random
+
 forcing = StochasticForcing(
-    field_size = (256, 256),
-    domain_size = (2π, 2π),
-    energy_injection_rate = 0.1,
-    k_forcing = 10.0,   # Force at |k| ≈ 10
-    dk_forcing = 2.0,   # Bandwidth
-    dt = 0.001
+    field_size=(64, 64), domain_size=(2π, 2π),
+    energy_injection_rate=0.1, injection_metric=:vorticity_kinetic,
+    k_forcing=8.0, dk_forcing=2.0, dt=0.001,
+    rng=MersenneTwister(42),
 )
-
-# Create ring forcing for GPU
-using CUDA
-forcing_gpu = StochasticForcing(
-    field_size = (256, 256),
-    energy_injection_rate = 0.1,
-    k_forcing = 10.0,
-    architecture = GPU()
-)
-
-# In your simulation loop:
-generate_forcing!(forcing, t, substep)
+F = generate_forcing!(forcing, 0.0)
 ```
 """
 function StochasticForcing(;

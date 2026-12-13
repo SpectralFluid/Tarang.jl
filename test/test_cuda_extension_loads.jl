@@ -51,6 +51,13 @@ end
             @test haskey(Tarang.MatSolvers.SOLVER_REGISTRY, name)
         end
 
+        # CG and GMRES call axpy! in Tarang's module. An import of BLAS.axpy!
+        # sent CuVectors to host BLAS even when CUDA.jl was loaded.
+        for T in (Float32, ComplexF64)
+            V = CUDA.CuVector{T}
+            @test which(Tarang.axpy!, Tuple{T,V,V}).module === CUDA.CUBLAS
+        end
+
         # has_cuda() now reflects CUDA.functional() rather than a stale false
         @test Tarang.has_cuda() == CUDA.functional()
         real_grid = CUDA.CuMatrix{Float32}

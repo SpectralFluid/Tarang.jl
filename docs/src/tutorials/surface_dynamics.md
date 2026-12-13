@@ -1,23 +1,11 @@
 # Surface and Boundary Dynamics
 
-This tutorial covers solving advection-diffusion equations on domain boundaries, including Surface Quasi-Geostrophic (SQG) dynamics and general boundary-coupled systems.
+Use `BoundaryAdvectionDiffusion` for surface quasi-geostrophic (SQG) dynamics
+or a tracer carried by a prescribed flow. For a worked turbulence simulation,
+see [Decaying SQG turbulence](sqg_turbulence.md).
 
-## Overview
-
-Many physical systems involve dynamics confined to surfaces or boundaries:
-
-- **Surface Quasi-Geostrophic (SQG)**: Ocean/atmosphere surface temperature dynamics
-- **Passive tracers**: Concentration advected by prescribed flow
-- **Reactive surfaces**: Chemical species on catalytic surfaces
-
-Tarang provides a flexible `BoundaryAdvectionDiffusion` framework for these cases.
-
-!!! warning "Framework-level interior coupling is not functional"
-    The `BoundaryAdvectionDiffusion` framework declares an *interior-coupled* mode
-    (`InteriorDerivedVelocity` + `interior_coupling=`), but that path is not yet
-    implemented. The separate `QGSystem` API does run its interior inversion and
-    coupled surface step on one CPU rank or one GPU. Its MPI limitation is described below.
-    Everything else on this page is verified working in serial and under MPI.
+The dedicated `QGSystem` also couples surface buoyancy to interior potential
+vorticity on a single CPU rank or GPU.
 
 ## The Advection-Diffusion Equation
 
@@ -33,12 +21,9 @@ where:
 - `D(c)` is the diffusion operator
 - `S` is an optional source term
 
-The whole system is stepped with **explicit** timesteppers (`bad_step!`); there is no
-implicit solve in this module.
+`bad_step!` advances every term explicitly.
 
 ## Velocity Sources
-
-The key difference between problems is how the velocity `u` is obtained.
 
 ### Self-Derived Velocity (SQG-like)
 
@@ -71,25 +56,11 @@ bad = boundary_advection_diffusion_setup(
 )
 ```
 
-This is the path exercised by the complete SQG example below.
-
 ### Interior-Derived Velocity
 
-The intent of `InteriorDerivedVelocity(:perp_grad)` together with `interior_coupling=` is
-a full QG system: the boundary fields provide Neumann boundary conditions for a 3D
-elliptic problem, and the velocity is `∇⊥ψ` evaluated at each surface.
-
-**This mode does not currently work.** `boundary_advection_diffusion_setup` builds the
-interior LinearBoundaryValueProblem *without installing any boundary conditions on it*, so the first
-`bad_step!` — which solves that LinearBoundaryValueProblem — fails validation:
-
-```
-ArgumentError: Problem validation failed:
-Boundary value problem requires boundary conditions
-```
-
-Do not use `interior_coupling=` until that is fixed. For surface-only QG dynamics, use
-`SelfDerivedVelocity` (the SQG limit), which is fully functional.
+`InteriorDerivedVelocity` with `interior_coupling` requires an interior
+boundary-value solve. The generic setup omits its boundary conditions and
+fails validation. Use `QGSystem` for coupled surface and interior dynamics.
 
 ### Prescribed Velocity (Passive Tracer)
 
@@ -142,9 +113,7 @@ A `BoundaryAdvectionDiffusion` exposes its state through plain dictionaries:
 | `bad.params` | `"Lx"`, `"Ly"`, `"κ"`, `"α"` |
 | `bad.time`, `bad.iteration` | simulation time and step count |
 
-Grid coordinates come from `local_grids(bad.dist, bad.bases...)`, which returns each
-rank's *local* x and y vectors. Broadcast them (`x` against `y'`) rather than building a
-global meshgrid — that keeps the code correct under MPI.
+Broadcast over the per-rank coordinate vectors from `local_grids(bad.dist, bad.bases...)`.
 
 ## Diffusion Types
 
@@ -237,13 +206,9 @@ Step 100: E = 0.015409487302486865, max|u| = 0.47549001329457397
 Step 200: E = 0.015408863536076695, max|u| = 0.4755762567027247
 ```
 
-Raise `Nx`, `Ny` and `nsteps` for production runs; the numbers above are just a
-quick, reproducible check that the vortex is being advected and slowly dissipated.
-
 ## Multiple Boundaries
 
-A setup may carry several boundaries. Each gets its own field, its own velocity, and its
-own advection-diffusion equation, and `bad_step!` advances them all together:
+`bad_step!` advances one advection–diffusion equation per boundary.
 
 ```julia
 two = boundary_advection_diffusion_setup(
@@ -274,10 +239,8 @@ bad_enstrophy(two, "theta_bot")      # 0.0796 — one named surface at a time
 bad_enstrophy(two, "theta_top")      # 0.0199
 ```
 
-With `SelfDerivedVelocity` each surface inverts **its own** field, so the two surfaces
-evolve independently — they are two SQG problems sharing a timestepper. Coupling them
-through a shared interior is what `interior_coupling=` is for, and that path is not
-functional (see above).
+With `SelfDerivedVelocity` each surface inverts its own field and evolves
+independently on the shared timestep.
 
 `BoundarySpec` also takes a `field_name` keyword, which renames the underlying field
 without changing the dictionary key: `BoundarySpec("theta_bot", :z, 0.0;
@@ -321,9 +284,8 @@ bad_step!(sqg, dt; timestepper=:SSPRK3)
 
 ## Diagnostics
 
-All four reduce correctly under MPI (they perform their own `Allreduce`) — do not wrap
-them in a collective yourself. The corollary is that they are **collective calls**: every
-rank must reach them, so never hide one behind a rank guard.
+Call each diagnostic on every rank. The functions perform their own MPI
+reductions and return global values.
 
 ```julia
 rank = MPI.Comm_rank(MPI.COMM_WORLD)
@@ -424,20 +386,12 @@ mpiexecjl --project=. -n 4 julia my_sqg_simulation.jl
 The energy is bit-identical at 1, 2 and 4 processes
 (`E = 0.015409487302486865`), matching the serial run above.
 
-Two rules to keep the distributed version correct:
-
-- Build initial conditions from `local_grids(...)`, never from a global `range`/meshgrid.
-- Never wrap `bad_energy` / `bad_enstrophy` / `bad_max_velocity` / `bad_cfl_dt` in an
-  `MPI.Allreduce`; they already reduce globally.
-
 ## The dedicated `QGSystem`
 
-`qg_system_setup`, `qg_step!`, `qg_invert!` and `qg_energy` are exported and are intended
-to provide full QG with interior PV inversion. The interior problem uses two
-horizontal tau fields for the surface Neumann rows, plus a scalar tau and
-`integ(ψ) = 0` constraint for the horizontally uniform streamfunction gauge.
-Current surface-buoyancy arrays are projected into those boundary rows on every
-inversion, and the BVP solver is reused by subsequent calls and by `qg_step!`.
+`qg_invert!` solves the interior PV problem. Two horizontal tau fields impose
+the surface Neumann rows, and `integ(ψ) = 0` with a scalar tau fixes the
+uniform streamfunction mode. Each inversion updates the wall data and reuses
+the BVP solver, including when called from `qg_step!`.
 
 Use `device=GPU()` in `qg_system_setup` to run on a single GPU. The coupled step has been tested on CPU and Apple Metal. A distributed
 Fourier--Chebyshev field must keep the bounded Chebyshev axis local, while

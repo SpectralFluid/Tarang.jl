@@ -1,10 +1,11 @@
 # Tutorial: Eigenvalue Problems
 
-This tutorial demonstrates solving eigenvalue problems (EigenvalueProblem) with Tarang.jl for linear stability analysis.
+Compute growth rates for perturbations about a base flow, then locate neutral
+stability by varying a control parameter.
 
 ## Overview
 
-Eigenvalue problems arise in linear stability analysis where we seek modes of the form:
+Seek a normal mode of the form
 
 ```math
 \mathbf{u}(x,z,t) = \hat{\mathbf{u}}(z) e^{i k x + \sigma t}
@@ -14,13 +15,9 @@ where $\sigma$ is the eigenvalue (growth rate + frequency) and $\hat{\mathbf{u}}
 
 ## Eigenvalue Convention
 
-Tarang solves the generalized problem $-L\,\mathbf{x} = \sigma M\,\mathbf{x}$, where
-the mass matrix $M$ is built from the **time-derivative terms** `dt(·)`. The
-eigenvalue $\sigma$ replaces the time derivative ($\partial_t \to \sigma$), which
-matches the normal-mode ansatz $\mathbf{u}\sim e^{\sigma t}$. So you write the
-equation with `dt(u)` kept in place — **not** by multiplying the eigenvalue symbol
-into the equation. (`sigma*u = …` produces an empty $M$ and returns no
-eigenvalues.)
+Keep `dt(u)` in the linearized equations. It supplies the mass matrix in
+``-Lx=\sigma Mx``, so the returned eigenvalue is the growth rate for
+``u\propto e^{\sigma t}``.
 
 `dt(·)` must wrap a **variable**, not an expression: the mass matrix contributed by
 `dt(X)` is the identity on `X`. A problem in which the eigenvalue multiplies an
@@ -28,14 +25,12 @@ eigenvalues.)
 first be reduced to that shape by introducing an auxiliary variable (see
 [Orr-Sommerfeld Equation](#Orr-Sommerfeld-Equation) below).
 
-Bounded directions use the **tau method**, identical to the BVP: add one `tau`
-variable per boundary condition, lift it into the bulk equation with
-`lift(tau, derivative_basis(basis, 2), -k)`, and declare BCs with `add_bc!`.
+On a bounded axis, include tau unknowns, lift them into the equations, and
+specify homogeneous perturbation conditions with `add_bc!`.
 
 ### Coefficients on the implicit side
 
-Two rules that the solver does not enforce for you, and that silently change the
-physics if you break them:
+Register coefficients before assembling the eigenproblem.
 
 1. **Fold constant products into a single parameter.** A coefficient built from
    two parameters — `Ra*Pr*T_hat`, `Pr*k2*u_hat` — is assembled with a coefficient
@@ -51,9 +46,7 @@ physics if you break them:
 
 ## Basic EigenvalueProblem Setup
 
-A complete example — the 1D diffusion eigenproblem $\sigma u = \Delta u$
-with Dirichlet walls. Its spectrum is the Dirichlet Laplacian,
-$\sigma_n = -(n\pi/L_z)^2$.
+The 1D Dirichlet diffusion problem has exact growth rates ``\sigma_n=-(n\pi/L_z)^2``.
 
 ```julia
 using Tarang
@@ -95,10 +88,8 @@ eigenvalues     # Vector{ComplexF64},  length nev, ordered by `which`
 eigenvectors    # Matrix{ComplexF64},  column i = mode i
 ```
 
-`eigenvectors[:, i]` is the *i*-th mode as a single stacked coefficient vector in
-the subproblem's variable ordering (all state fields, then the taus) — not a
-dictionary keyed by field name. [Extracting Eigenmodes](#Extracting-Eigenmodes)
-below shows how to unpack it back into fields.
+Column `i` of `eigenvectors` stacks the coefficients for mode `i` in
+subproblem variable order. [Extracting Eigenmodes](#Extracting-Eigenmodes)
 
 Eigenvectors are only returned when the problem has a **single** subproblem, which
 is the case here (no Fourier axis, serial run). When the problem decomposes into
@@ -106,8 +97,6 @@ several per-Fourier-mode subproblems, or runs distributed, `eigenvectors` comes
 back as an empty `0×0` matrix and only the eigenvalues are meaningful.
 
 ## Rayleigh-Bénard Stability
-
-Classical linear stability problem for thermal convection.
 
 ### Governing Equations
 
@@ -130,9 +119,7 @@ The horizontal wavenumber $k$ is a *parameter* here, so the domain is the single
 bounded direction $z$. Each second-order equation carries two tau variables; the
 continuity equation carries a scalar gauge tau, fixed by `integ(p_hat) = 0`.
 
-Because parameter values are baked into the equations when `add_equation!` parses
-them, a parameter sweep must rebuild the problem — so wrap the whole setup in a
-function.
+Rebuild the problem for each parameter value. The helper below constructs and solves one EVP.
 
 ```julia
 using Tarang
@@ -197,8 +184,6 @@ At the textbook critical point ($\text{Ra}_c = 1707.76$, $k_c = 3.117$) the lead
 growth rate is zero to five digits, with 24 Chebyshev modes.
 
 ## Orr-Sommerfeld Equation
-
-Stability of parallel shear flows.
 
 ### Equation
 
@@ -275,22 +260,14 @@ println("c = ", round(c, digits=6))
 c = 0.264002 - 0.0im
 ```
 
-which is the textbook neutral point of plane Poiseuille flow:
-$\text{Re}_c = 5772.22$, $k_c = 1.02056$, $c_r = 0.264$, $c_i = 0$. The growth rate
-is zero only to roundoff — unrounded, $\text{Re}\,\sigma \approx -3\times10^{-9}$,
-whose trailing digits shift from run to run, which is why the printout above is
-rounded. Lowering the Reynolds number damps the mode and raising it destabilises —
-the same call at `Re = 4000` gives $c_i = -0.0045$, and at `Re = 10000` gives
-$c_i = +0.0032$.
+At the neutral point ($\text{Re}_c = 5772.22$, $k_c = 1.02056$), the wave
+speed is $c_r \approx 0.264$ and the computed growth rate is about
+$-3\times10^{-9}$. The mode decays at `Re = 4000` ($c_i = -0.0045$) and
+grows at `Re = 10000` ($c_i = +0.0032$).
 
 ## Parameter Studies
 
-Parameter values are substituted into the equations at `add_equation!` time, so a
-sweep **rebuilds the problem** for each value — that is what the `rbc_evp` /
-`growth` functions above are for. (Assigning to `evp.parameters[...]` after the
-equations are parsed changes nothing; and a `Problem` can only be handed to one
-solver, because building a solver merges the boundary conditions into its equation
-list.)
+Call `rbc_evp` for each Rayleigh number to rebuild the coefficient matrices.
 
 ### Scanning Rayleigh Number
 
@@ -384,10 +361,8 @@ println("max |mode − sin(πz)| = ",
 max |mode − sin(πz)| = 1.9e-12
 ```
 
-`profile` and `z` are plain vectors, ready for whichever plotting package you use.
-Note that `u_hat` here is a `Float64` field, so only the real part of the mode is
-kept; declare the fields `ComplexF64` (as in `rbc_evp`) when the eigenfunction is
-genuinely complex.
+Plot `profile` against `z`. Here `u_hat` stores the real part of the mode.
+Declare the fields `ComplexF64`, as in `rbc_evp`, to retain a complex eigenfunction.
 
 ## Solver Options
 

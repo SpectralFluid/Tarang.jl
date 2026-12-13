@@ -1,15 +1,13 @@
 # Analysis API
 
-Analysis tools for computing diagnostics, managing output, and monitoring simulations in real-time.
+Use these functions to control timesteps, record output, and compute field diagnostics.
 
 ## CFL Conditions
 
 ### CFL
 
-Computes adaptive timesteps based on the Courant-Friedrichs-Lewy (CFL) stability criterion.
-
-The controller wraps an **`InitialValueSolver`** — build the solver first, then the CFL, then hand
-the CFL to `run!`, which calls `compute_timestep` for you before every step.
+Construct `CFL` from an `InitialValueSolver`. Pass it to `run!` to update the
+timestep from the registered advective and diffusive limits.
 
 **Constructor**:
 ```julia
@@ -25,16 +23,15 @@ CFL(
 )
 ```
 
-**Arguments**:
-- `solver`: the `InitialValueSolver` whose `dt` will be driven
-- `initial_dt`: timestep used until the first CFL computation (and whenever no velocity is registered)
-- `cadence`: recompute the timestep every `cadence` calls; in between, the current `dt` is reused
-- `safety`: Safety factor (0 < safety < 1)
-- `threshold`: Relative-change hysteresis — a proposed `dt` within `threshold` of the current one is
-  ignored, so the implicit LHS factorization is not needlessly rebuilt. Set `0.0` to commit every change.
-- `max_change`: Maximum timestep increase factor per step
-- `min_change`: Maximum timestep decrease factor per step (a *ratio*, not a floor on `dt`)
-- `max_dt`: Maximum allowed timestep
+| Argument | Meaning |
+|:---|:---|
+| `solver` | The `InitialValueSolver` whose timestep the controller updates |
+| `initial_dt` | Starting timestep and fallback when no registered velocity or diffusivity limits the step |
+| `cadence` | Number of calls between timestep calculations |
+| `safety` | Fraction of the stability limit to use |
+| `threshold` | Keep the current `dt` when the relative change is within this fraction. Use `0.0` to accept every change. |
+| `max_change`, `min_change` | Upper and lower bounds on the ratio of successive timesteps when change limits apply |
+| `max_dt` | Largest allowed timestep |
 
 **Examples**:
 
@@ -55,14 +52,13 @@ cfl = CFL(solver; initial_dt=1e-3, safety=0.4, max_dt=0.01, cadence=5)
 
 #### add_velocity!
 
-Register a velocity field for the CFL calculation. The argument must be a **`VectorField`** — its
-components are the advecting velocities, each divided by the grid spacing along its own axis.
+Register an advecting `VectorField` with `add_velocity!`.
 
 ```julia
 add_velocity!(cfl, u)   # u is a VectorField
 ```
 
-Registering several `VectorField`s is supported; the controller takes the most restrictive of them:
+With several velocities, the controller applies the most restrictive limit.
 
 ```julia
 add_velocity!(cfl, u)        # advection velocity
@@ -71,15 +67,16 @@ add_velocity!(cfl, u_wave)   # a second velocity scale — also a VectorField
 
 #### compute_timestep
 
-Calculate the adaptive timestep. `run!` calls this automatically when you pass `cfl=`; call it
-yourself only if you drive the loop by hand.
+Call `compute_timestep` in a manual loop. `run!` calls it when given `cfl=`.
 
 ```julia
 dt = compute_timestep(cfl)
 ```
 
-**Returns**: Adaptive timestep satisfying the CFL condition, after `max_dt`, `max_change`/`min_change`
-and the `threshold` hysteresis have been applied.
+The controller reuses its current timestep between scheduled calculations.
+After a [solver grid change](../pages/fields.md#Field-resolution), the first
+call recomputes the limit on the new grid. It bypasses `cadence`, `threshold`,
+`min_change`, and `max_change` for that calculation. `max_dt` still applies.
 
 **Example** — the canonical form, letting `run!` drive the loop:
 
@@ -87,9 +84,7 @@ and the `threshold` hysteresis have been applied.
 run!(solver; stop_time=t_end, cfl=cfl)   # solver.dt is updated every step
 ```
 
-and the manual equivalent. Note that `proceed` reads its stop criteria off the solver, and a freshly
-built solver has none (`stop_sim_time = Inf`, `stop_iteration = typemax(Int)`) — `run!` sets them from
-its keywords, so a hand-written loop has to set them itself or it never terminates:
+Set a stop criterion before using `proceed` in a manual loop.
 
 ```julia
 solver.stop_sim_time = t_end            # otherwise proceed(solver) is always true
@@ -101,7 +96,6 @@ end
 
 **CFL Condition**:
 
-For explicit methods:
 ```math
 \Delta t \leq C \left( \max \sum_i \frac{|u_i|}{\Delta x_i} \right)^{-1}
 ```
@@ -128,9 +122,8 @@ cfl.velocities      # Registered VectorFields
 
 #### add_file_handler (recommended)
 
-Create a NetCDF output handler and **register it with the solver**, so `run!`
-writes it automatically at its own cadence and closes it at the end — no manual
-`process!`/`close!` in a step loop (easy to forget, silently drops output).
+Passing the solver to `add_file_handler` schedules the handler and closes it
+at the end of `run!`.
 
 **Syntax**:
 ```text
@@ -167,11 +160,8 @@ exported operator functions (`lap(u)`, `Gradient(u, coords)`, `curl(u)`, …) �
 `add_extrema_task!`.
 
 !!! note "The `vars` namespace"
-    The optional third positional `vars` is a name→field table used only by the
-    (limited) string-expression task parser. It defaults to the problem namespace.
-    **Prefer field/operator objects over string expressions** — the string parser
-    handles only trivial cases. Pass an explicit `Dict("name" => field)` only if
-    you rely on string tasks that reference a non-problem field.
+    String tasks resolve names against `vars`, which defaults to the problem
+    namespace. Supply a dictionary to name fields outside the problem.
 
 **Output files**:
 - Files are written under an *output root*, which is `dirname(base_path)` — or `base_path` itself if
@@ -204,15 +194,18 @@ NetCDFFileHandler(
     sim_dt=nothing, iter=nothing, wall_dt=nothing,
     max_writes=nothing,
     mode="overwrite",           # "overwrite" | "append"
-    parallel="gather",          # only "gather" is implemented — see below
+    parallel="gather",
 )
 ```
 
-`vars` must be a `Dict` — a bare vector of fields is a `MethodError` (`cannot convert
-Vector{Operand} to Dict{String,Any}`). Only `"gather"` is a working `parallel` mode: in serial it
-writes one file, under MPI one file per rank. Any other value is accepted silently and merely forces
-the per-rank file naming (`manual_s1/manual_s1_p0.nc`) even in serial — there is no MPI-IO or
-virtual-file write path behind it.
+Pass the fields in a `Dict`. With `parallel="gather"`, each set has one file
+in serial and one per rank under MPI. Other values force rank suffixes even
+in serial (e.g. `manual_s1/manual_s1_p0.nc`). MPI-IO and virtual files are
+unsupported.
+
+Give each output task a unique name. When appending to a file set or retrying an interrupted record, register every stored task with its original spatial shape and coordinates. A slice must select the same global grid indices. Coefficient data must use the same basis, physical domain, and transform grid, including its odd or even length. Older slice or coefficient files that lack this geometry require a new output series.
+
+Changing the MPI rank count or switching between a single file and processor files starts a new numbered set. The write number and scheduling clocks continue from the last committed record. A completed merge with cleaned-up processor files also resumes in a new set.
 
 **Methods**:
 ```julia
@@ -220,12 +213,9 @@ process!(handler)   # write if the handler's sim_dt/iter/wall_dt cadence is due
 close!(handler)     # finalize / stamp metadata
 ```
 
-!!! warning "Bind the solver, or the cadence and the timestamps are meaningless"
-    `process!(handler)` takes the iteration and sim-time it stamps from `handler.solver`. An
-    unbound handler reports `iteration = 0` and `sim_time = 0.0` on **every** call — so an `iter=`
-    cadence fires every time and every record carries `t = 0`. Either pass `solver=solver` to the
-    constructor, or call `process!(handler, solver)`. `add_file_handler(path, solver; …)` does this
-    for you.
+!!! warning "Manual handler clocks"
+    Pass `solver=solver` at construction or use `process!(handler, solver)`.
+    An unbound handler sees iteration and simulation time as zero on every call.
 
 **Example** (manual loop — only if not using `run!`):
 
@@ -248,8 +238,7 @@ This writes `output/manual_s1/manual_s1.nc` holding three records — the initia
 
 #### [`merge_netcdf_files`](@id analysis-merge-netcdf)
 
-Reconstruct the **per-process** files written under MPI into one global file. Serial output is
-already a single file, so there is nothing to merge.
+Merge per-rank files into a single dataset after an MPI run.
 
 The merger resolves paths relative to the **current working directory** and matches on the bare
 handler name, so run it from the handler's *output root* — the directory that directly contains
@@ -271,8 +260,7 @@ cd("output") do
 end
 ```
 
-The merged file keeps the same group layout as the per-rank files — read it with the group readers
-below, not with a bare `ncread`.
+The merged file uses the same NetCDF groups as its source files.
 
 ---
 
@@ -306,9 +294,7 @@ run!(solver; stop_time=10.0, cfl=cfl, callbacks=[10 => diagnostics])   # every 1
 
 ## Derived Fields
 
-To write a derived quantity (vorticity, Laplacian, a gradient component, …), build
-it as an **operator object** from the exported operator functions and add it as a
-task — `run!` evaluates and writes it like any field.
+Pass the derived operator to `add_task!`. The handler evaluates it at write time.
 
 ```julia
 handler = add_file_handler("output/derived", solver; sim_dt=0.1)
@@ -369,7 +355,7 @@ into your own vector from a callback (next section).
 
 ### Time averaging
 
-There is no separate averager type — accumulate a running mean in a callback:
+Accumulate a running mean in a callback.
 
 ```julia
 snaps = Vector{Array{Float64}}()
@@ -396,9 +382,10 @@ coefficient layout, then bins |f̂(k)|² by wavenumber magnitude, returning a Na
 centres, physical wavenumber), `power`, `bin_counts` and `bin_edges`.
 Each bin counts physical Fourier modes, including the conjugate partners represented
 by a real FFT. Real and complex Fourier storage give the same shell average for the same field.
+In one dimension, each bin sums the powers at `+k` and `-k` and averages those sums over
+the distinct absolute wavenumbers in the bin. DC and the even-grid Nyquist mode each count once.
 
-**Every axis of the field must be a Fourier basis.** On a mixed Fourier×Chebyshev field it throws
-`Unsupported field dimensions: 2 with 1 Fourier bases`.
+`power_spectrum` requires a Fourier basis on every axis.
 
 ```julia
 ps = power_spectrum(T)                  # T::ScalarField on an all-Fourier domain
@@ -422,9 +409,8 @@ E(k) and Z(k) = |ω̂(k)|² with the same NamedTuple shape.
 
 ## Flow Diagnostics
 
-Flow-property scalars are computed in a callback from the field grid data — use
-`get_grid_data` (not `.data`) and the MPI-aware reducers. Example: a Nusselt-like
-heat flux ⟨wT⟩ and an RMS-velocity Reynolds number, accumulated over time.
+Compute scalar flow diagnostics in a callback using `get_grid_data` and
+MPI-aware reductions. This example measures the Nusselt number.
 
 ```julia
 w = u.components[end]                                                # vertical velocity

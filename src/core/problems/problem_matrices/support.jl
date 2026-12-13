@@ -45,7 +45,7 @@ function _coeff_space_dofs(var::ScalarField)
     # Compute from basis metadata — always global, works for serial + MPI
     if !isempty(var.bases)
         var.domain === nothing && return prod(b.meta.size for b in var.bases if b !== nothing)
-        return prod(coefficient_shape(var.domain, var.dtype))
+        return prod(_coeff_shape(var))
     end
 
     # Tau variables (empty bases): always 1 DOF (0D scalar gauge variable).

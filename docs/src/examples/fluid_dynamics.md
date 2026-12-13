@@ -1,31 +1,19 @@
 # Fluid Dynamics Examples
 
-Collection of fluid dynamics simulations with Tarang.jl. Each example is a complete, self-contained
-script that runs as it stands; the resolutions and step counts are kept small so they finish in
-seconds to a couple of minutes, and the numbers quoted after each one are what it prints. Raise `N`
-and the stop criterion for production runs.
+These scripts simulate channel flow, shear instability, convection, internal
+waves, and decaying turbulence at resolutions suitable for a short run.
 
 ## Incompressible Navier-Stokes
 
-Which formulation you write is decided by the geometry, because the incompressibility constraint
-is solved through the tau method on a *coupled* (non-periodic) axis:
+Choose an incompressible formulation for the domain geometry.
 
 | geometry | formulation |
 |----------|-------------|
 | walls in one direction, periodic in the others | primitive variables `u`, `p` + Chebyshev tau method |
 | fully periodic | vorticity–streamfunction (2D) |
 
-Two configurations that look natural but do **not** work:
-
-- **Two bounded axes** (Chebyshev × Chebyshev — the classic lid-driven cavity) cannot be built.
-  Tarang couples exactly one non-periodic axis; the remaining axes must be separable (Fourier).
-  Even with correct tau variables and lifts, the solve fails with
-  `DimensionMismatch: second dimension of A, 12, does not match the first dimension of B, 144`.
-- **Primitive variables in a fully periodic box.** `div(u) + tau_p = 0` is accepted, but with no
-  coupled axis the constraint is never enforced: starting from a random (non-solenoidal) field,
-  `max|div u|` was 2.918 before and 2.920 after 20 `RK222()` steps, and `SBDF2()` throws
-  `SingularException`. Use the vorticity–streamfunction form in a periodic box, where
-  `u = skew(∇ψ)` is divergence-free by construction.
+The wall-bounded solver couples one nonperiodic axis. For a doubly periodic
+flow, set `u = skew(∇ψ)` to enforce incompressibility by construction.
 
 ### 2D Channel Flow (Poiseuille)
 
@@ -93,10 +81,8 @@ the profile matches `fx z (Lz - z) / 2ν` to a relative error of `6.3e-15`. The 
 `max|ux| = 0.123634` is the largest value *on the grid* — the Chebyshev nodes do not include the
 centreline where the exact peak `fx Lz²/8ν = 0.125` sits.
 
-Note that the boundary-condition strings are parsed by Tarang, not Julia: they cannot see Julia
-globals, so `Lz` is interpolated into the string by Julia before `add_bc!` sees it. Boundary
-conditions must go through `add_bc!` — declaring them with `add_equation!` silently fails to
-enforce anything but a constant.
+Interpolate the Julia value `Lz` into the boundary string or register it with
+`add_parameters!`. Use `add_bc!` so the solver can refresh wall data.
 
 ### Kelvin-Helmholtz Instability
 
@@ -153,9 +139,8 @@ ensure_layout!(ζ, :g)
         maximum(abs, get_grid_data(ζ)), total_kinetic_energy(u))
 ```
 
-`ψ` and `u` are algebraic (no `∂t`), so they are only filled once the solver takes a step — hence
-the one-step warm-up before reading the initial `max|uz|`. Over `t = 1` the perturbation grows
-from `7.96e-4` to `6.64e-3` (a factor of 8): the shear layer is unstable, as expected.
+The first step populates the algebraic streamfunction and velocity fields.
+Take that step before recording kinetic energy.
 
 ## Thermal Convection
 
@@ -323,9 +308,7 @@ ensure_layout!(v, :g); ensure_layout!(uz, :g)
 After 100 steps: `max|uz| = 9.8e-3` and `max|v| = 2.5e-3` — the spanwise velocity is generated
 entirely by rotation (it is zero at `Ta = 0`).
 
-There is no parseable cross-product in equation strings, so write the Coriolis force with unit
-vectors and components, as above. A vector times a scalar field (`fcor*v*ex`) is fine on either
-side of the equation.
+The component form above includes rotation of the out-of-plane velocity.
 
 ## Stratified Flows
 
@@ -458,16 +441,9 @@ kpeak = spec.k[argmax(spec.power)]
 @printf("energy spectrum peaks at k = %.1f\n", kpeak)
 ```
 
-Over `t = 1` at `ν = 1e-3`: `E` falls from `5.225` to `4.902` and `Z` from `4.26` to `3.95`, and
-the energy spectrum still peaks at `k = 5.5`, inside the band it was seeded in. Push `N`, lower
-`ν` and integrate for longer to see the inverse cascade move that peak to smaller `k`.
-
-Two things are deliberately not shown here. **3D homogeneous isotropic turbulence** has no supported
-formulation today: a triply periodic box has no pressure projection (see above), and the
-vorticity–streamfunction trick is 2D-only. **Stochastically forced turbulence** via
-`StochasticForcing` builds and steps, but the energy it actually injects is many orders of magnitude
-below its `energy_injection_rate` setting (at `N = 64`, `ε = 1`, `k_f = 8`, the kinetic energy after
-`t = 1` was `1.4e-6`, not `≈ 1`), so the knob does not currently mean what it says.
+For three-dimensional periodic flow, use the [vorticity–vector potential
+tutorial](../tutorials/ivp_3d_turbulence.md). For forced 2D turbulence,
+select the [vorticity kinetic-energy injection metric](../pages/stochastic_forcing.md).
 
 ## Tips
 
@@ -514,8 +490,7 @@ umax = global_max(dist, abs.(get_grid_data(ux)))   # MPI-reduced: same on every 
 
 ### Running in parallel
 
-The fully periodic examples (Kelvin-Helmholtz, internal waves, decaying turbulence) run under MPI
-unchanged — they use `local_grids` for initial conditions, which returns each rank's own slice:
+Run the periodic examples under MPI with the same local-grid initializers.
 
 ```
 mpiexecjl --project=. -n 2 julia kelvin_helmholtz.jl

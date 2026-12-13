@@ -95,8 +95,7 @@ function _gpu_singular_factorization(sp, solver_type, A, solver_kwargs, what::Ab
     end
     @warn "Singular $what for subproblem group=$(sp.group) on the GPU: " *
           "$(length(pinned.free_columns)) unknown(s) are not determined by the equations. " *
-          "Solving the rest with those fixed at zero, as the CPU sparse-QR fallback does. " *
-          "Right-hand-side consistency is not checked on the device." maxlog=1
+          "Solving the rest with those fixed at zero, as the CPU sparse-QR fallback does." maxlog=1
     return solver
 end
 

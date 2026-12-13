@@ -1,23 +1,21 @@
 # [Running with MPI](@id running-with-mpi)
 
-Tarang.jl is designed for efficient parallel computing using MPI (Message Passing Interface). This guide covers everything you need to know about running Tarang.jl simulations in parallel.
+Launch one Julia process per MPI rank and match the process count to the distributor's mesh.
 
 ## Basic MPI Execution
 
 ### Running a Script
 
-Execute a Tarang.jl script with MPI using MPI.jl's project-aware `mpiexecjl`
-wrapper on Unix, macOS, or WSL (installed as described in the
-[installation guide](installation.md)):
+On Unix, macOS, or WSL, run a script with MPI.jl's project-aware launcher.
+[Launcher installation](installation.md)
 
 ```bash
 mpiexecjl --project=. -n 4 julia your_script.jl
 ```
 
-The `-n 4` flag specifies 4 MPI processes. The process count must match your process mesh configuration in the script.
+Here `-n 4` starts four ranks.
 
-On native Windows, `mpiexecjl` is not directly executable because it is a Unix
-shell wrapper. Use a small Julia launcher instead:
+On native Windows, save this Julia launcher as `launch_mpi.jl`.
 
 ```julia
 using MPI
@@ -30,11 +28,10 @@ launch the script directly.
 
 ### Process Mesh Configuration
 
-The examples below use the default CPU MPI backend, PencilArrays/PencilFFTs.
-Its grid layout distributes the trailing `length(mesh)` axes. A parallel FFT
-needs at least one whole axis on each rank. Use a slab mesh in 2D. In 3D, use
-either a slab that splits the last axis or a pencil mesh that splits the last two.
-For the explicit transpose backend, see [Domain Decomposition](../pages/parallelism.md#Domain-Decomposition).
+The default CPU backend (PencilArrays/PencilFFTs) distributes the trailing
+`length(mesh)` axes and keeps at least one transform axis local. Use a slab
+in 2D. In 3D a slab splits the last axis and a pencil splits the last two.
+[Other transpose backends](../pages/parallelism.md#Domain-Decomposition)
 
 ```julia
 # 2D domain, 4 processes: slab decomposition (one axis split, one axis local)
@@ -47,9 +44,8 @@ dist = Distributor(coords; mesh=(2, 2))
 dist = Distributor(coords)     # 2D -> (nprocs,) ;  3D -> a 2D pencil mesh
 ```
 
-A mesh containing a unit factor — `(4, 1)` or `(1, 4)` on a 2-D domain — is silently normalized
-to the equivalent slab mesh `(4,)`, so those forms work too. A genuine 2-D mesh on a 2-D domain
-does **not**:
+On a 2D domain, `(4, 1)` and `(1, 4)` normalize to `(4,)`. Two non-unit mesh
+dimensions would split both spectral axes.
 
 ```julia
 dist = Distributor(coords; mesh=(2, 2))   # allowed for data distribution
@@ -69,18 +65,15 @@ dist = Distributor(coords; mesh=(2, 2))   # allowed for data distribution
 
 ### 2D Problems
 
-A 2-D domain is decomposed as a **slab**: the last axis is split across all ranks, the first
-axis stays local. There is only one shape available, so the only decision is the process count:
+A 2D slab distributes the last axis across all ranks.
 
 ```julia
 mesh=(8,)     # 8 processes, last axis split 8 ways
 mesh=(16,)    # 16 processes
 ```
 
-Each rank owns `N_last / nprocs` planes of the decomposed axis, so pick a process count that
-divides the decomposed axis size evenly. Uneven splits work — PencilArrays spreads the remainder
-so that some ranks get one extra plane (a 10-point axis over 4 ranks gives local sizes
-`2, 3, 2, 3`) — but they cost you load balance.
+For even work per rank, choose a rank count that divides the last axis length.
+An uneven split differs by at most one plane per rank (e.g. `2, 3, 2, 3` for 10 planes).
 
 ### 3D Problems
 
@@ -113,12 +106,10 @@ yb = RealFourier(coords["y"]; size=32, bounds=(0.0, 2π))
 dom = Domain(dist, (xb, yb))          # decomposed on y
 ```
 
-### Mixed Chebyshev–Fourier — supported, but Chebyshev must come FIRST
+### Mixed Chebyshev–Fourier domains
 
-PencilArrays decomposes the *trailing* axes, and a Chebyshev axis **cannot** be decomposed: its
-DCT is a local FFTW r2r that needs the entire axis on every rank. So under MPI the Chebyshev
-axis must be listed **before** the Fourier axes — the reverse of the conventional
-`(x Fourier, z Chebyshev)` channel layout used in serial.
+Put the Chebyshev axis first. Its local FFTW cosine transform needs the
+entire axis on each rank. PencilArrays distributes the trailing Fourier axes.
 
 ```julia
 coords = CartesianCoordinates("z", "x")            # note the coordinate order too
@@ -131,16 +122,11 @@ domain = Domain(dist, (zb, xb))                    # Chebyshev FIRST
 Domain construction reports the offending axis if a trailing mesh dimension
 would split the Chebyshev grid.
 
-Because the Chebyshev axis must stay local, a 2-D Chebyshev–Fourier domain has exactly one
-decomposable axis and therefore only ever supports a 1-D mesh.
+!!! note "Distributed channels"
+    `ChannelDomain` and `ChannelDomain3D` place Chebyshev last. Construct
+    `Domain` with Chebyshev first for MPI.
 
-!!! warning "`ChannelDomain` / `ChannelDomain3D` are serial-only"
-    The `ChannelDomain` helpers build `(x Fourier, z Chebyshev)` — Chebyshev last — and so hit
-    the error above under MPI. For a distributed channel, build the `Domain` yourself with the
-    Chebyshev axis first.
-
-A complete distributed Chebyshev–Fourier diffusion problem (this runs identically at `-n 1`,
-`-n 2` and `-n 4`):
+This diffusion problem runs on one, two, or four ranks.
 
 ```julia
 b    = ScalarField(domain, "b")
@@ -172,8 +158,6 @@ Fourier axis first, which MPI forbids — under MPI use bases-free `()` tau fiel
 boundary enforcement at ~1e-6 instead of machine precision.
 
 ## What Is Not Supported Under MPI
-
-These all raise clear errors; none of them silently produce wrong answers.
 
 | Not supported | Message / behaviour | Do this instead |
 |---|---|---|
@@ -210,17 +194,15 @@ ensure_layout!(u, :c)
 
 ### Thread Control
 
-Under MPI, one rank per core is the intended model: when `MPI.Comm_size > 1` Tarang forces FFTW
-to a **single thread**, regardless of `JULIA_NUM_THREADS`. Keep other libraries (BLAS, OpenMP)
-from oversubscribing the same cores:
+With multiple ranks Tarang defaults to one FFTW thread per rank. Limit BLAS
+and OpenMP threads to avoid oversubscribing cores.
 
 ```bash
 export OMP_NUM_THREADS=1
 mpiexecjl --project=. -n 8 julia script.jl
 ```
 
-To override Tarang's FFTW thread count deliberately — e.g. a few fat ranks on a many-core node —
-set `TARANG_FFTW_THREADS`:
+To allocate more FFTW threads per rank, set `TARANG_FFTW_THREADS`.
 
 ```bash
 export TARANG_FFTW_THREADS=4     # 4 FFTW threads per rank
@@ -238,8 +220,6 @@ export TARANG_LOG_FILE=tarang.log  # optional log file
 ## HPC Cluster Execution
 
 ### SLURM
-
-Example SLURM submission script:
 
 ```bash
 #!/bin/bash
@@ -271,8 +251,6 @@ sbatch submit_tarang.sh
 
 ### PBS/Torque
 
-Example PBS script:
-
 ```bash
 #!/bin/bash
 #PBS -N tarang_sim
@@ -297,10 +275,6 @@ qsub submit_tarang.pbs
 
 ## Load Balancing
 
-### Automatic Load Balancing
-
-Tarang.jl automatically distributes work across MPI processes using PencilArrays. For balanced performance:
-
 1. **Divide each distributed axis evenly** when possible. For a grid of size
    `(Nx, Ny, Nz)` on `mesh=(Py, Pz)`, check that `Py` divides `Ny` and `Pz` divides `Nz`.
 2. **Compare candidate meshes** on the same problem to measure transpose and load-balancing costs.
@@ -308,7 +282,7 @@ Tarang.jl automatically distributes work across MPI processes using PencilArrays
 
 ### Checking Load Distribution
 
-Add diagnostics to your script. `Tarang` does not re-export `MPI`, so import it yourself:
+Import MPI explicitly and inspect the local storage on each rank.
 
 ```julia
 using Tarang, MPI
@@ -322,14 +296,12 @@ local_size = size(parent(get_grid_data(T)))   # this rank's slab
 println("Rank $rank/$nproc: local grid size = $local_size")
 ```
 
-Note `parent(...)`: `get_grid_data` returns a `PencilArray` under MPI, and `parent` gets the raw
-local storage. `PencilArrays.range_local(get_grid_data(T))` gives this rank's global index range.
+`parent(get_grid_data(T))` accesses local storage.
+`PencilArrays.range_local(get_grid_data(T))` gives its global index ranges.
 
 ## Communication Patterns
 
 ### PencilArrays Transposes
-
-Tarang.jl uses PencilArrays for efficient data distribution. Key operations:
 
 - **FFTs**: May require transposes between different pencil orientations
 - **Derivatives**: Computed in spectral space (minimal communication)
@@ -337,12 +309,10 @@ Tarang.jl uses PencilArrays for efficient data distribution. Key operations:
 
 ### Reductions Are Already Collective
 
-A reduction over a whole `PencilArray` (`sum`, `maximum`, `mapreduce`, ...) performs its own
-`Allreduce`: it is a **collective**, so every rank must reach it, and its result is already
-global. Wrapping it in another `MPI.Allreduce` double-reduces — an `nprocs`× error that is
-silent on x86 (on Apple Silicon the PencilArray reduction throws instead: *"User-defined
-reduction operators are currently not supported on non-Intel architectures"*). Reduce the
-**local** storage and do one explicit collective, or use Tarang's helpers:
+A reduction over an entire `PencilArray` performs an MPI collective. A second
+`Allreduce` double-counts a sum. Some non-Intel systems reject user-defined
+reductions. Use a Tarang helper or reduce `parent(array)` locally and perform
+one explicit collective.
 
 ```julia
 comm = u.dist.comm
@@ -361,22 +331,12 @@ integrate(u)      # Float64, quadrature-weighted
 MPI.Allreduce(sum(gd), MPI.SUM, comm)
 ```
 
-The same rule applies to `global_max` / `global_sum` / `integrate`: they are collective, so call
-them on **every** rank and only guard the `println` with `if rank == 0`, never the call itself.
-
-### Minimizing Communication
-
-To reduce communication overhead:
-
-1. **Group operations**: Batch multiple operations before synchronizing
-2. **Keep derivatives spectral**: they are local in coefficient space
-3. **Optimize process mesh**: align with the dominant communication direction
+Call `global_max`, `global_sum`, and `integrate` on every rank. Restrict only
+the print or file write to rank zero.
 
 ## Performance Monitoring
 
 ### MPI Profiling
-
-Use MPI profiling tools to identify bottlenecks:
 
 ```bash
 # With mpiP
@@ -388,8 +348,6 @@ mpiexecjl --project=. -n 8 julia script.jl
 ```
 
 ### Tarang.jl Built-in Profiling
-
-Enable performance logging:
 
 ```julia
 using Tarang
@@ -404,8 +362,6 @@ Tarang.setup_tarang_logging(
 ```
 
 ### Timing Critical Sections
-
-Add timing to your simulation:
 
 ```julia
 using Printf, MPI
@@ -426,8 +382,6 @@ end
 
 ### Running in Serial
 
-Test your code without MPI first:
-
 ```bash
 julia --project=. script.jl  # No MPI launcher
 ```
@@ -440,8 +394,6 @@ dist = Distributor(coords)   # mesh = (1,) on 1 process, (nprocs,) under MPI
 ```
 
 ### MPI Debugging Tools
-
-Use parallel debuggers:
 
 ```bash
 # With TotalView
@@ -456,8 +408,7 @@ mpiexecjl --project=. -n 4 xterm -e gdb julia script.jl
 
 ### Rank-Specific Output
 
-Debug specific MPI ranks. Reduce the rank's **local** slab (`parent(...)`) — a reduction over
-the whole `PencilArray` is collective and must be called by every rank:
+For a diagnostic on one rank, reduce its local slab via `parent`.
 
 ```julia
 using Tarang, MPI
@@ -478,14 +429,7 @@ println("Rank $rank: max|u| = $lmax")
 
 ### Deadlocks
 
-**Symptom**: Program hangs without error
-
-**Causes**:
-- Mismatched collective operations
-- Ranks waiting for different communications
-- Incorrect synchronization
-
-**Solution**: Ensure all ranks participate in collective operations:
+All ranks in a communicator must reach the same collectives in the same order.
 
 ```julia
 # All ranks must call collective operations
@@ -494,12 +438,8 @@ MPI.Barrier(MPI.COMM_WORLD)  # All ranks must call this
 
 ### Load Imbalance
 
-**Symptom**: Some ranks finish much faster than others
-
-**Cause**: the decomposed axis does not divide evenly by the process count, so some ranks carry
-an extra plane of the trailing axis.
-
-**Solution**: choose a process count that divides the decomposed axis size:
+Some ranks own an extra plane when the distributed axis does not divide evenly.
+For equal local sizes, choose a rank count that divides that axis.
 
 ```julia
 # 2D domain, trailing axis size 100
@@ -509,9 +449,7 @@ mesh=(4,)    # 100 = 25×4      -> balanced
 
 ### Memory Issues
 
-**Symptom**: Out of memory errors on some ranks
-
-**Solution**: Reduce resolution or increase process count:
+Reduce the resolution or add ranks to lower the memory required per rank.
 
 ```julia
 # Reduce resolution
@@ -523,13 +461,11 @@ mesh=(16,)   # was (4,)
 
 ### Wrong Number of Processes
 
-**Symptom**:
-
 ```
 ERROR: ArgumentError: Mesh size 9 does not match number of processes 4
 ```
 
-**Solution**: Match `mpiexecjl -n` to `prod(mesh)`:
+Match `mpiexecjl -n` to `prod(mesh)`.
 
 ```julia
 mesh=(4, 2)  # 3D domain, requires 8 MPI ranks
@@ -541,18 +477,9 @@ For example, constructing a 2D spectral domain on `mesh=(2, 2)` raises
 `ArgumentError: Process-mesh dimensionality (2) must be less than spectral domain dimensionality (2)`.
 PencilFFTs needs a whole local axis for each transform stage.
 
-**Solution**: drop a mesh dimension — `(2, 2)` → `(4,)` on a 2-D domain — or omit `mesh=`.
+Use `mesh=(4,)` for four ranks in 2D, or omit `mesh` for automatic selection.
 
 ## Performance Tips
-
-### Optimal Process Count
-
-1. Choose mesh factors that divide their respective distributed grid axes evenly.
-2. **Profile with different counts**: Try 4, 8, 16, 32 processes
-3. **Check scaling**: Plot speedup vs. process count
-4. **Consider communication**: More processes = more transpose traffic per FFT
-
-### Node-Level Optimization
 
 On multi-socket nodes:
 
@@ -585,11 +512,9 @@ periodic advection–diffusion problem at one, two, and four MPI ranks:
 julia --project=. scripts/benchmark_cpu_parallel.jl results/mpi
 ```
 
-The driver launches MPI workers, warms up each solver and writes
-`results/mpi/summary.toml`. Step times use the slowest rank in each sample.
-With its default settings the driver also compares the final field against
-the first rank count. Set `TARANG_BENCH_SHAPE` and `TARANG_BENCH_RANKS`
-to compare sizes and rank counts appropriate for your machine.
+The driver warms up each solver, times the slowest rank, and writes
+`results/mpi/summary.toml`. By default it compares final fields across runs.
+Set `TARANG_BENCH_SHAPE` and `TARANG_BENCH_RANKS` to change the grid and rank counts.
 
 ### Weak Scaling
 
@@ -620,11 +545,7 @@ mesh=(8,)    # 8 processes,  local 1024×64
 mesh=(16,)   # 16 processes, local 1024×32
 ```
 
-Ideal strong scaling: time decreases linearly with processes.
+Ideal strong scaling halves runtime when the rank count doubles.
 
-## Next Steps
-
-- [First Steps](first_steps.md): Basic Tarang.jl workflow
-- [Tutorials](../tutorials/overview.md): Example simulations with MPI
-- [Configuration](../pages/configuration.md): Advanced MPI configuration options
-- [Parallelism Guide](../pages/parallelism.md): Deep dive into parallel algorithms
+See [Configuration](../pages/configuration.md) for runtime settings and
+[Parallelism](../pages/parallelism.md) for the transpose implementations.

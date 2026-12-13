@@ -1,21 +1,16 @@
 # Nonlinear Boundary Value Problems
 
-Use `NonlinearBoundaryValueProblem` for a steady nonlinear equation. The same
-`BoundaryValueSolver` used for linear BVPs performs Newton iteration, starting
-from the values stored in the solution fields.
+`BoundaryValueSolver` solves a `NonlinearBoundaryValueProblem` by Newton
+iteration, starting from the values in the solution fields.
 
 ## Formulation and initial guess
 
-Write the supported linear part on the left and nonlinear terms on the right.
-For ``Lu=F(u)``, the residual is ``R(u)=Lu-F(u)``. Newton iteration linearizes
-this residual about the current state, solves for a correction, and updates the
-fields. Tarang forms the symbolic Fréchet derivative and rebuilds the Jacobian
-in its subproblem solve path.
+For ``Lu=F(u)``, put the linear part on the left and nonlinear terms on the
+right. The per-subproblem Newton solve rebuilds the symbolic Fréchet Jacobian
+of ``R(u)=Lu-F(u)`` at each iterate and applies the correction.
 
-Boundary constraints and tau unknowns follow the
-[linear BVP formulation](linear_boundary_value.md). An initial guess is a
-starting point for iteration, not a physical initial condition. Convergence can
-depend on that guess and does not establish that the solution is unique.
+Use the same [tau fields and boundary constraints](linear_boundary_value.md)
+as for a linear BVP. The initial guess can determine which solution branch Newton finds.
 
 ## Example: a manufactured nonlinear equation
 
@@ -59,15 +54,11 @@ ensure_layout!(u, :g)
 
 ## Convergence and support
 
-`tolerance` and `max_iterations` control Newton iteration. `solve!` updates the
-fields and returns the solver, not a convergence flag. The subproblem Newton
-path warns if it reaches its iteration limit without meeting tolerance; the
-global fallback raises an error. Inspect convergence messages and validate the
-residual and boundary values before using the result.
+`tolerance` and `max_iterations` control Newton iteration. `solve!` returns
+the solver. At the iteration limit, the per-subproblem path warns and the
+global fallback raises an error. Check the residual and boundary values.
 
-GPU nonlinear boundary-value solves are currently rejected. A working linear
-GPU BVP does not imply nonlinear GPU support. See
-[GPU computing](../pages/gpu_computing.md) for execution limits.
+Nonlinear BVPs require a CPU solve. [GPU computing](../pages/gpu_computing.md)
 
 ## Further reading
 

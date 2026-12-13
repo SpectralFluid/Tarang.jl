@@ -4,6 +4,16 @@
 # Wavenumber computation
 # ============================================================================
 
+@inline _fourier_grid_mode(j, n, half) = half || j < cld(n, 2) ? j : j - n
+
+"""Fourier frequencies in stored order at the working grid resolution."""
+function _fourier_grid_wavenumbers(basis::FourierBasis, n::Int, half::Bool)
+    k0 = 2π / (basis.meta.bounds[2] - basis.meta.bounds[1])
+    count = half ? rfft_len(n) : n
+    return [k0 * _fourier_grid_mode(j, n, half) for j in 0:count-1]
+end
+
+
 """
     wavenumbers(basis::RealFourier)
 

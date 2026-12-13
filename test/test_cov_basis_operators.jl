@@ -1,4 +1,5 @@
 using Test, Tarang, LinearAlgebra
+using SparseArrays: issparse
 
 # Coverage-focused tests for src/core/basis/operators.jl
 #
@@ -385,6 +386,13 @@ jeval(coeffs, a, b, x) = sum(coeffs[n+1] * T.jacobi_polynomial(x, n, a, b)
         # cache
         @test T.differentiation_matrix(tb, 1) === D
 
+        # The Jacobi polynomials with Chebyshev weight have P₁ = x/2 and
+        # P₂ = 3(2x²-1)/8 on the reference interval.
+        jac = Jacobi(xc; size=N, a=-0.5, b=-0.5)
+        @test issparse(T.differentiation_matrix(jac))
+        @test T.differentiation_matrix(jac)[1, 2] ≈ 0.5
+        @test T.differentiation_matrix(jac, 2)[1, 3] ≈ 1.5
+
         # Legendre sparse recurrence path (reference interval).
         leb = Legendre(xc; size=N, bounds=(-1.0, 1.0))
         DL = T.differentiation_matrix(leb, 1)
@@ -481,6 +489,21 @@ jeval(coeffs, a, b, x) = sum(coeffs[n+1] * T.jacobi_polynomial(x, n, a, b)
     # Ultraspherical / Jacobi through the public conversion + differentiation
     # (collocation paths) for extra coverage of the JacobiBasis dispatch.
     # ------------------------------------------------------------------
+    @testset "Convert respects target size and interval" begin
+        dist = Distributor(coords)
+        basis = ChebyshevT(xc; size=8, bounds=(-1.0, 1.0))
+        u = ScalarField(dist, "u", (basis,), Float64)
+        polynomial(x) = 1 - x + x^3
+        set!(u, polynomial)
+        for make_basis in (ChebyshevU, ChebyshevT, Legendre),
+            (n, bounds) in ((12, (-1., 1.)), (5, (0., 1.)), (8, (-1.1, 1.2)))
+            dest = make_basis(xc; size=n, bounds)
+            @test size(T.conversion_matrix(basis, dest)) == (n, 8)
+            v = evaluate(T.Convert(u, dest), :g)
+            @test v["g"] ≈ polynomial.(T.local_grid(dest, dist, 1)) atol=1e-11
+        end
+    end
+
     @testset "Ultraspherical & generic Jacobi (public)" begin
         N = 8
         us = Ultraspherical(xc; alpha=2.0, size=N, bounds=(-1.0, 1.0))

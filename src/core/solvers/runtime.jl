@@ -16,6 +16,86 @@
     return h
 end
 
+"""Reassemble grid-dependent operators and seed new history after a live resize."""
+function _sync_ivp_geometry!(solver::InitialValueSolver)
+    for (i, (public_field, scales)) in enumerate(solver.state_geometry)
+        (public_field.scales == scales && solver.state[i].scales == scales) && continue
+        return _rebuild_resized_ivp!(solver)
+    end
+    return nothing
+end
+
+function _rebuild_resized_ivp!(solver::InitialValueSolver)
+    problem = solver.problem
+    public_state = collect_state_fields(problem.variables)
+    for (i, (field, scales)) in enumerate(solver.state_geometry)
+        live = solver.state[i]
+        field.scales == scales && live.scales == scales && continue
+        if (!isempty(field.bases) && _get_spectral_linear_operator(solver) !== nothing) ||
+           haskey(problem.stochastic_forcings, i) ||
+           any(reg -> field in scalar_components(reg.source_field), values(problem.temporal_filters))
+            throw(ArgumentError("Field $(field.name) has a grid-dependent operator, forcing, or " *
+                                "filter. Construct the solver and its attachment at the new resolution."))
+        end
+        if field.scales == scales
+            field.scales = live.scales
+        elseif live.scales != scales && live.scales != field.scales
+            throw(ArgumentError("Conflicting grid scales for field $(field.name)"))
+        end
+    end
+
+    old_state, old_plan, old_rhs = solver.state, solver.execution_plan, solver.rhs_plan
+    try
+        _reassemble_problem!(problem) do
+            solver.state = public_state
+            _assemble_ivp_geometry!(solver)
+        end
+    catch
+        solver.state, solver.execution_plan, solver.rhs_plan = old_state, old_plan, old_rhs
+        rethrow()
+    end
+    solver.timestepper_state = nothing
+    for (i, field) in enumerate(public_state)
+        solver.state_geometry[i] = (field, field.scales)
+    end
+    solver.geometry_version += UInt(1)
+    return nothing
+end
+
+"""Keep the previous compiled equations and matrix mirrors if reassembly fails."""
+function _reassemble_problem!(assemble, problem)
+    old_compiled, old_equations = problem.compiled, problem.equation_data
+    mirror_keys = ("L_matrix", "M_matrix", "F_vector", "subproblems")
+    old_mirrors = Dict(k => problem.parameters[k] for k in mirror_keys if haskey(problem.parameters, k))
+    try
+        problem.compiled, problem.equation_data = CompiledProblem(), EquationIR[]
+        reset_compiled_problem!(problem)
+        return assemble()
+    catch
+        problem.compiled, problem.equation_data = old_compiled, old_equations
+        foreach(k -> pop!(problem.parameters, k, nothing), mirror_keys)
+        merge!(problem.parameters, old_mirrors)
+        rethrow()
+    end
+end
+
+"""Rebuild even when a real Fourier resize preserves the half-spectrum length."""
+function _sync_bvp_geometry!(solver::BoundaryValueSolver)
+    all(i -> solver.state[i].scales == solver.state_scales[i], eachindex(solver.state)) && return
+    L, M, F, global_solver = _reassemble_problem!(solver.problem) do
+        matrices = _bvp_matrices(solver.problem, solver.base)
+        _build_bvp_subproblems!(solver)
+        return matrices
+    end
+    solver.L_matrix, solver.M_matrix, solver.F_vector = L, M, F
+    solver.global_solver = global_solver
+    solver.factorization = nothing
+    for (i, field) in enumerate(solver.state)
+        solver.state_scales[i] = field.scales
+    end
+    return nothing
+end
+
 """
     _refresh_step_boundary_conditions!(solver, dt)
 

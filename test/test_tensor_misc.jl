@@ -89,6 +89,25 @@ end
 
 @testset "evaluate_outer" begin
 
+    @testset "Rescaled components retain the operand grid in either layout" begin
+        domain = PeriodicDomain(8, 8)
+        v = VectorField(domain, "v")
+        set!(v, ((x,y) -> cos(x), (x,y) -> 2 + sin(y)))
+        set_scales!(v, (1.5, 1.25))
+        for layout in (:g, :c)
+            tensor = evaluate(outer(v, v), layout)
+            for i in 1:2, j in 1:2
+                component = tensor.components[i,j]
+                @test component.current_layout == layout
+                @test component.scales == (1.5, 1.25)
+                @test size(component["g"]) == (12, 10)
+                @test component["g"] ≈ v[i]["g"] .* v[j]["g"] atol=1e-12
+            end
+        end
+        other = VectorField(domain, "other")
+        @test_throws ArgumentError evaluate(outer(v, other))
+    end
+
     @testset "T_ij = u_i .* v_j on 2D grid" begin
         N = 8
         coords = CartesianCoordinates("x", "y")

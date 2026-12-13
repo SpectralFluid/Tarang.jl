@@ -275,6 +275,9 @@ mutable struct InitialValueSolver <: Solver
 
     # Solution state
     state::Vector{<:ScalarField}
+    # Public handles and the scales used to assemble the current operators.
+    state_geometry::Vector{Tuple{ScalarField,Union{Nothing,Tuple{Vararg{Float64}}}}}
+    geometry_version::UInt
     dt::Float64
 
     # Timestepper state for existing timesteppers.jl infrastructure
@@ -544,7 +547,7 @@ function _build_initial_value_solver(problem::InitialValueProblem, timestepper;
                                                assembled_global_matrices=false)
 
     solver = InitialValueSolver(base, problem, timestepper, 0.0, 0, Inf, Inf, typemax(Int),
-                                state, h, nothing, nothing, time(),
+                                state, [(f, f.scales) for f in state], UInt(0), h, nothing, nothing, time(),
                                 perf_stats, rhs_fallback_policy, nothing,
                                 provisional_plan, Checkpointer[], CheckpointWorkspace())
     attach_evaluator!(solver)
@@ -554,6 +557,18 @@ function _build_initial_value_solver(problem::InitialValueProblem, timestepper;
         set_time_variable!(problem.bc_manager, "t")
     end
 
+    return _assemble_ivp_geometry!(solver)
+end
+
+function _assemble_ivp_geometry!(solver::InitialValueSolver)
+    problem, state, timestepper = solver.problem, solver.state, solver.timestepper
+    for (i, field) in enumerate(state)
+        # A resized grid can still hold coefficients normalized for its old FFT.
+        if _has_nonunit_arithmetic_scale(field) || field.scales != solver.state_geometry[i][2]
+            ensure_layout!(field, :g)
+            ensure_layout!(field, :c)
+        end
+    end
     assembled_global_matrices = false
     if _gpu_pure_fourier_state(state)
         # Validate the equation IR even when no host matrices are assembled.
@@ -592,7 +607,7 @@ function _build_initial_value_solver(problem::InitialValueProblem, timestepper;
         solver.rhs_plan = nothing
     end
 
-    _prepare_boundary_values!(problem, 0.0)
+    _prepare_boundary_values!(problem, solver.sim_time)
 
     # With neither global matrices nor subproblems, nothing but the spectral
     # constraint refresh imposes the algebraic equations. Refuse one it cannot
@@ -662,7 +677,11 @@ function _auto_register_coordinate_fields!(problem::Problem)
                 basis === nothing && continue
                 label = String(basis.meta.element_label)
                 (label in seen) && continue
-                haskey(bc_manager.coordinate_fields, label) && (push!(seen, label); continue)
+                if haskey(bc_manager.coordinate_fields, label) &&
+                   bc_manager.coordinate_fields[label] !== get(bc_manager.generated_coordinates, label, nothing)
+                    push!(seen, label)
+                    continue
+                end
                 try
                     scale = axis_idx <= length(scales) ? scales[axis_idx] : 1.0
                     grid = _global_bc_grid(basis, scale)
@@ -673,6 +692,7 @@ function _auto_register_coordinate_fields!(problem::Problem)
                         grid = reshape(grid, shape)
                     end
                     bc_manager.coordinate_fields[label] = grid
+                    bc_manager.generated_coordinates[label] = grid
                     push!(seen, label)
                 catch err
                     @debug "auto-register coordinate field for $label failed" err
@@ -1013,6 +1033,24 @@ function _build_boundary_value_solver(problem::Union{LinearBoundaryValueProblem,
     base = SolverBaseData(problem; matsolver=selected_matsolver,
                           batched_modes, batched_modes_max_bytes)
 
+    L, M, F, global_solver = _bvp_matrices(problem, base)
+    solver = BoundaryValueSolver(base, problem, state, [f.scales for f in state],
+                                 L, M, F, Float64(tolerance), max_iterations,
+                                 nothing, SolverPerformanceStats(), global_solver, (), (), nothing)
+
+    # Fourier axes are separable. A full-domain field supplies the coupled
+    # axes, which remain the same across changes in resolution.
+    for f in state
+        if any(b -> !is_fourier_axis(b), f.bases)
+            base.matrix_coupling = Bool[!is_fourier_axis(b) for b in f.bases]
+            break
+        end
+    end
+    _build_bvp_subproblems!(solver)
+    return solver
+end
+
+function _bvp_matrices(problem, base)
     L, M, F = build_matrices(problem)
     apply_entry_cutoff!(L, base.entry_cutoff)
     apply_entry_cutoff!(M, base.entry_cutoff)
@@ -1021,8 +1059,6 @@ function _build_boundary_value_solver(problem::Union{LinearBoundaryValueProblem,
     L_sparse = sparse(L)
     M_sparse = sparse(M)
     F_vec = F
-
-    perf_stats = SolverPerformanceStats()
 
     set_compiled_matrices!(problem, L_sparse, M_sparse, F_vec)
 
@@ -1037,37 +1073,19 @@ function _build_boundary_value_solver(problem::Union{LinearBoundaryValueProblem,
         nothing
     end
 
-    solver = BoundaryValueSolver(base, problem, state, L_sparse, M_sparse, F_vec, Float64(tolerance), max_iterations,
-                                 nothing, perf_stats, global_solver, (), (), nothing)
+    return L_sparse, M_sparse, F_vec, global_solver
+end
 
-    # Configure matrix coupling so build_subsystems creates PER-FOURIER-MODE
-    # subproblems (Fourier separable, Chebyshev/Jacobi coupled), exactly like the
-    # InitialValueProblem path (_try_build_subproblems!). Without this the BVP builds one global
-    # multi-mode subsystem, incompatible with the single-mode per-mode operator
-    # matrices (lift/derivative) → DimensionMismatch. Pick a full-domain field
-    # (one carrying a coupled, i.e. non-Fourier, basis) to define the coupling.
-    let coupling_field = nothing
-        for f in state
-            if any(b -> !is_fourier_axis(b), f.bases)
-                coupling_field = f
-                break
-            end
-        end
-        if coupling_field !== nothing
-            solver.base.matrix_coupling =
-                Bool[!is_fourier_axis(b) for b in coupling_field.bases]
-        end
-    end
-
+function _build_bvp_subproblems!(solver)
+    problem = solver.problem
     subsystems = build_subsystems(solver)
     subproblems = build_subproblems(solver, subsystems; build_matrices=["L", "M"])
-    coeff_system = CoeffSystem(subproblems, eltype(L_sparse))
+    coeff_system = CoeffSystem(subproblems, eltype(solver.L_matrix))
+    set_compiled_subproblems!(problem, subproblems; subsystems, coeff_system)
+    _prepare_boundary_values!(problem, 0.0)
     setfield!(solver, :subsystems, subsystems)
     setfield!(solver, :subproblems, subproblems)
     setfield!(solver, :coeff_system, coeff_system)
-    set_compiled_subproblems!(problem, subproblems; subsystems, coeff_system)
-
-    _prepare_boundary_values!(problem, 0.0)
 
     return solver
 end
@@ -1086,6 +1104,7 @@ mutable struct BoundaryValueSolver <: Solver
 
     # Solution state
     state::Vector{<:ScalarField}
+    state_scales::Vector{Union{Nothing,Tuple{Vararg{Float64}}}}
 
     # Linear algebra objects
     L_matrix::SparseMatrixCSC{ComplexF64, Int}

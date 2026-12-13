@@ -77,7 +77,7 @@ mutable struct TimestepperState{TS<:TimeStepper, V<:Vector{<:ScalarField}, W<:Ve
 
         for _ in 1:workspace_sets
             for field in initial_state
-                ws_field = ScalarField(field.dist, field.name, field.bases, field.dtype)
+                ws_field = _new_workspace_field(field, field.name)
                 push!(workspace_fields, ws_field)
             end
         end
@@ -542,6 +542,7 @@ function _generate_one_forcing!(forcing::DeterministicForcing,
     if forcing.staged_time == sim_time && scratch_current !== nothing &&
        scratch_current.dist === target_field.dist &&
        scratch_current.bases === target_field.bases &&
+       scratch_current.scales == target_field.scales &&
        scratch_current.dtype === target_field.dtype
         return nothing
     end
@@ -557,6 +558,7 @@ function _generate_one_forcing!(forcing::DeterministicForcing,
     # Float64; on a device without it (Metal) evaluate on the host —
     # `generate_forcing!` converts the values and uploads them.
     raw_grids = local_grids(target_field.dist, target_field.bases...;
+                            scales=target_field.scales,
                             move_to_arch=_device_supports_float64(target_field.dist.architecture))
     local_shape = ntuple(axis -> length(raw_grids[axis]), n_dims)
     local_shape == forcing.field_size || throw(ArgumentError(
@@ -580,9 +582,9 @@ function _generate_one_forcing!(forcing::DeterministicForcing,
     # with the wrong shape, without any error.
     scratch = forcing.spectral_scratch
     if scratch === nothing || scratch.dist !== target_field.dist ||
-       scratch.bases !== target_field.bases || scratch.dtype !== target_field.dtype
-        scratch = ScalarField(target_field.dist, "_deterministic_forcing_scratch",
-                              target_field.bases, target_field.dtype)
+       scratch.bases !== target_field.bases || scratch.dtype !== target_field.dtype ||
+       scratch.scales != target_field.scales
+        scratch = _new_workspace_field(target_field, "_deterministic_forcing_scratch")
         forcing.spectral_scratch = scratch
     end
     scratch.current_layout = :g
@@ -700,7 +702,7 @@ function get_workspace_field!(state::TimestepperState, template::ScalarField, id
             # requested slot keeps its caller's template, including its name.
             source = slot == idx || isempty(current) ? template : current[mod1(slot, length(current))]
             push!(state.workspace_fields,
-                  ScalarField(source.dist, source.name, source.bases, source.dtype))
+                  _new_workspace_field(source, source.name))
         end
         state.workspace_allocated = true
     end
@@ -875,7 +877,8 @@ function copy_field_data!(dest::ScalarField, src::ScalarField; preserve_layout::
         return
     end
 
-    # copyto! works on both CPU and GPU arrays
+    size(dest_data) == size(src_data) || throw(DimensionMismatch(
+        "Cannot copy grid of size $(size(src_data)) into $(size(dest_data)) for $(dest.name)"))
     copyto!(dest_data, src_data)
     dest.current_layout = src.current_layout
 end

@@ -76,12 +76,15 @@ function product_matrix(basis::JacobiBasis, arg_basis, out_basis, ncc_mode::Int)
         return basis._product_matrix_cache[cache_key]
     end
 
-    N = basis.meta.size
-    a, b = basis.a, basis.b
-
-    # Build Jacobi product matrix using linearization coefficients
-    # P_m * P_n = sum_k c_{m,n,k} P_k
-    matrix = _jacobi_product_matrix(N, a, b, ncc_mode, arg_basis, out_basis)
+    arg = something(arg_basis, basis)
+    out = something(out_basis, basis)
+    n_arg = arg_basis === nothing ? 1 : arg.meta.size
+    matrix = if arg.a == out.a == basis.a && arg.b == out.b == basis.b &&
+                arg.meta.bounds == out.meta.bounds == basis.meta.bounds
+        _jacobi_product_matrix(basis.meta.size, basis.a, basis.b, ncc_mode, arg_basis, out_basis)
+    else
+        _mixed_jacobi_product_matrix(basis, arg, out, ncc_mode, n_arg)
+    end
 
     basis._product_matrix_cache[cache_key] = matrix
     return matrix
@@ -325,6 +328,32 @@ function _build_real_fourier_product_matrix(N_arg::Int, N_out::Int, m::Int, is_s
     return sparse(I_list, J_list, V_list, N_out, N_arg)
 end
 
+"""Project classical Jacobi products against the output polynomials and weight."""
+function _mixed_jacobi_product_matrix(ncc, arg, out, m, n_arg)
+    n_out = out.meta.size
+    # Largest integrand degree is m + (n_arg - 1) + (n_out - 1).
+    nodes, weights = gauss_jacobi_quadrature(cld(m + n_arg + n_out - 1, 2), out.a, out.b)
+    lo, hi = out.meta.bounds
+    physical = @. lo + (nodes + 1) * (hi - lo) / 2
+    function native(basis)
+        basis.meta.bounds == out.meta.bounds && return nodes
+        a, b = basis.meta.bounds
+        return @. 2 * (physical - a) / (b - a) - 1
+    end
+    weighted = weights .* _jacobi_polynomial_values(m, ncc.a, ncc.b, native(ncc))
+    arg_nodes = native(arg)
+    arg_values = [_jacobi_polynomial_values(j, arg.a, arg.b, arg_nodes) for j in 0:n_arg-1]
+    result = Matrix{Float64}(undef, n_out, n_arg)
+    for k in 0:n_out-1
+        projection = weighted .* _jacobi_polynomial_values(k, out.a, out.b, nodes)
+        norm = _jacobi_norm_squared(k, out.a, out.b)
+        for j in eachindex(arg_values)
+            result[k+1, j] = dot(projection, arg_values[j]) / norm
+        end
+    end
+    return droptol!(sparse(result), 1e-12)
+end
+
 """Build Jacobi product matrix using linearization coefficients."""
 function _jacobi_product_matrix(N::Int, a::Float64, b::Float64,
                                  ncc_mode::Int, arg_basis, out_basis)
@@ -456,67 +485,8 @@ function _jacobi_linearization_clenshaw(m::Int, n::Int, a::Float64, b::Float64, 
     return coeffs
 end
 
-"""
-Compute Gauss-Jacobi quadrature nodes and weights.
-Uses the Golub-Welsch algorithm via eigenvalue decomposition of the Jacobi matrix.
-Special handling for Chebyshev T (a=b=-0.5) and Chebyshev U (a=b=0.5) cases.
-"""
-function _gauss_jacobi_quadrature(N::Int, a::Float64, b::Float64)
-    if N < 1
-        return Float64[], Float64[]
-    end
-
-    # Special case: Chebyshev T (a=b=-0.5)
-    # The standard Golub-Welsch algorithm fails for a+b=-1 because beta[1]=0.
-    # Use the known Chebyshev-Gauss quadrature formula instead.
-    if abs(a + 0.5) < 1e-10 && abs(b + 0.5) < 1e-10
-        nodes = zeros(Float64, N)
-        weights = zeros(Float64, N)
-        for k in 1:N
-            nodes[k] = cos((2*k - 1) * π / (2*N))
-            weights[k] = π / N
-        end
-        perm = sortperm(nodes)
-        return nodes[perm], weights[perm]
-    end
-
-    # Build the symmetric tridiagonal Jacobi matrix
-    alpha = zeros(Float64, N)   # Main diagonal
-    beta = zeros(Float64, N-1)  # Sub/super diagonal
-
-    for k in 0:(N-1)
-        # Diagonal element
-        denom = (2*k + a + b) * (2*k + a + b + 2)
-        if abs(denom) > 1e-14
-            alpha[k+1] = (b^2 - a^2) / denom
-        else
-            alpha[k+1] = 0.0
-        end
-
-        # Off-diagonal element
-        if k < N - 1
-            num = 4 * (k + 1) * (k + 1 + a) * (k + 1 + b) * (k + 1 + a + b)
-            denom = (2*k + a + b + 1) * (2*k + a + b + 2)^2 * (2*k + a + b + 3)
-            if abs(denom) > 1e-14 && num >= 0
-                beta[k+1] = sqrt(num / denom)
-            else
-                beta[k+1] = 0.0
-            end
-        end
-    end
-
-    # Build symmetric tridiagonal matrix and compute eigendecomposition
-    J = SymTridiagonal(alpha, beta)
-    eigen_decomp = eigen(J)
-    nodes = eigen_decomp.values
-    V = eigen_decomp.vectors
-
-    # Weights: w_i = μ_0 * v_{1,i}^2
-    mu_0 = 2^(a + b + 1) * exp(lgamma(a + 1) + lgamma(b + 1) - lgamma(a + b + 2))
-    weights = mu_0 * (V[1, :].^2)
-
-    return nodes, weights
-end
+# Kept for callers of the product-matrix quadrature helper.
+_gauss_jacobi_quadrature(N::Int, a::Float64, b::Float64) = gauss_jacobi_quadrature(N, a, b)
 
 """
 Evaluate Jacobi polynomial P_n^{(a,b)}(x) at given points using stable recurrence.
@@ -554,7 +524,7 @@ Compute the squared norm (h_n) of Jacobi polynomial P_n^{(a,b)}.
 """
 function _jacobi_norm_squared(n::Int, a::Float64, b::Float64)
     if n == 0
-        return 2^(a + b + 1) * exp(lgamma(a + 1) + lgamma(b + 1) - lgamma(a + b + 2))
+        return exp((a + b + 1) * log(2) + lgamma(a + 1) + lgamma(b + 1) - lgamma(a + b + 2))
     end
 
     log_h = (a + b + 1) * log(2) - log(2*n + a + b + 1)

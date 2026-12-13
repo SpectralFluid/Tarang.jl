@@ -93,4 +93,25 @@ end
     end
 end
 
+@testset "Boundary RK retry after one rank's source fails" begin
+    model = boundary_advection_diffusion_setup(; Lx=2π, Ly=2π, Nx=N, Ny=N, mesh=(nprocs, 1),
+        boundaries=[BoundarySpec("a", :z, 0.0)], velocity_source=PrescribedVelocity())
+    try
+        f = model.fields["a"]
+        set!(f, 0)
+        fail = Ref(true)
+        bad_add_source!(model, "a", (state, name) ->
+            fail[] && rank == 0 && state.time > 0 ? error("source failed on rank zero") : 1)
+        @test_throws ErrorException bad_step!(model, 0.1)
+        @test (model.time, model.iteration) == (0.0, 0)
+        @test all(iszero, get_local_data(grid_data!(f)))
+        fail[] = false
+        bad_step!(model, 0.1)
+        @test (model.time, model.iteration) == (0.1, 1)
+        @test all(x -> isapprox(x, 0.1), get_local_data(grid_data!(f)))
+    finally
+        close(model.dist)
+    end
+end
+
 MPI.Finalize()

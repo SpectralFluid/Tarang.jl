@@ -32,7 +32,7 @@ end
     @eval Tarang.array_type(::Tarang.GPU{<:JLArrays.JLBackend}, ::Type{T}) where T = JLArrays.JLArray{T}
 
     coords = CartesianCoordinates("x")
-    dist = Distributor(coords; device=GPU(JLArrays.JLBackend()))
+    dist = Distributor(coords; device=Tarang.GPU(JLArrays.JLBackend()))
     try
         xb = RealFourier(coords["x"]; size=9)
         for bases in ((), (xb,)), layout in (:g, :c), clone in (copy, deepcopy)

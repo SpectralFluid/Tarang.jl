@@ -592,24 +592,18 @@ Advance the boundary advection-diffusion system by one timestep.
 - `timestepper`: Integration method (:Euler, :RK2, :RK4, :SSPRK3)
 """
 function bad_step!(bad::BoundaryAdvectionDiffusion, dt::Real; timestepper::Symbol=:RK4)
-    start_time = bad.time
-    try
-        if timestepper == :Euler
-            bad_step_euler!(bad, dt)
-        elseif timestepper == :RK2
-            bad_step_rk2!(bad, dt)
-        elseif timestepper == :RK4
-            bad_step_rk4!(bad, dt)
-        elseif timestepper == :SSPRK3
-            bad_step_ssprk3!(bad, dt)
-        else
-            throw(ArgumentError("Unknown timestepper: $timestepper"))
-        end
-    finally
-        bad.time = start_time
+    if timestepper == :Euler
+        bad_step_euler!(bad, dt)
+    elseif timestepper == :RK2
+        bad_step_rk2!(bad, dt)
+    elseif timestepper == :RK4
+        bad_step_rk4!(bad, dt)
+    elseif timestepper == :SSPRK3
+        bad_step_ssprk3!(bad, dt)
+    else
+        throw(ArgumentError("Unknown timestepper: $timestepper"))
     end
-    bad.time = start_time + dt
-    bad.iteration += 1
+    return bad.iteration
 end
 
 """
@@ -635,7 +629,13 @@ function _boundary_stage_rhs!(bad, stage_time)
     bad.time = stage_time
     bad_solve_interior!(bad)
     bad_compute_velocity!(bad)
-    return [grid_data!(bad_compute_rhs!(bad, spec.name)) for spec in bad.boundary_specs]
+    return map(bad.boundary_specs) do spec
+        # A local source can fail after the transforms. Settle that boundary
+        # before peers enter another transform or commit their stage.
+        _collectively(bad.dist, "boundary advection RHS") do
+            grid_data!(bad_compute_rhs!(bad, spec.name))
+        end
+    end
 end
 
 _boundary_grids(bad) = [grid_data!(bad.fields[spec.name]) for spec in bad.boundary_specs]
@@ -658,23 +658,42 @@ function _set_boundary_stage!(bad, initial, rhs, increment)
     end
 end
 
-function bad_step_euler!(bad::BoundaryAdvectionDiffusion, dt::Real)
-    rhs = _boundary_stage_rhs!(bad, bad.time)
-    _set_boundary_stage!(bad, _boundary_grids(bad), rhs, dt)
-end
-
-function bad_step_rk2!(bad::BoundaryAdvectionDiffusion, dt::Real)
+function _boundary_step!(advance!, bad, dt)
     t = bad.time
     initial = _save_boundary_stage!(bad, :initial, _boundary_grids(bad))
+    try
+        result = advance!(bad, dt, initial)
+        bad.time = t + dt
+        bad.iteration += 1
+        return result
+    catch err
+        bad.time = t
+        foreach(copyto!, _boundary_grids(bad), initial)
+        rethrow()
+    end
+end
+
+bad_step_euler!(bad::BoundaryAdvectionDiffusion, dt::Real) = _boundary_step!(_boundary_euler!, bad, dt)
+bad_step_rk2!(bad::BoundaryAdvectionDiffusion, dt::Real) = _boundary_step!(_boundary_rk2!, bad, dt)
+bad_step_rk4!(bad::BoundaryAdvectionDiffusion, dt::Real) = _boundary_step!(_boundary_rk4!, bad, dt)
+"""Strong Stability Preserving RK3 (Shu-Osher form)"""
+bad_step_ssprk3!(bad::BoundaryAdvectionDiffusion, dt::Real) = _boundary_step!(_boundary_ssprk3!, bad, dt)
+
+function _boundary_euler!(bad, dt, initial)
+    rhs = _boundary_stage_rhs!(bad, bad.time)
+    _set_boundary_stage!(bad, initial, rhs, dt)
+end
+
+function _boundary_rk2!(bad, dt, initial)
+    t = bad.time
     k1 = _boundary_stage_rhs!(bad, t)
     _set_boundary_stage!(bad, initial, k1, dt/2)
     k2 = _boundary_stage_rhs!(bad, t + dt/2)
     _set_boundary_stage!(bad, initial, k2, dt)
 end
 
-function bad_step_rk4!(bad::BoundaryAdvectionDiffusion, dt::Real)
+function _boundary_rk4!(bad, dt, initial)
     t = bad.time
-    initial = _save_boundary_stage!(bad, :initial, _boundary_grids(bad))
     k1 = _save_boundary_stage!(bad, :k1, _boundary_stage_rhs!(bad, t))
     _set_boundary_stage!(bad, initial, k1, dt/2)
     k2 = _save_boundary_stage!(bad, :k2, _boundary_stage_rhs!(bad, t + dt/2))
@@ -688,11 +707,9 @@ function bad_step_rk4!(bad::BoundaryAdvectionDiffusion, dt::Real)
     end
 end
 
-"""Strong Stability Preserving RK3 (Shu-Osher form)"""
-function bad_step_ssprk3!(bad::BoundaryAdvectionDiffusion, dt::Real)
+function _boundary_ssprk3!(bad, dt, initial)
     t = bad.time
-    initial = _save_boundary_stage!(bad, :initial, _boundary_grids(bad))
-    bad_step_euler!(bad, dt)
+    _boundary_euler!(bad, dt, initial)
     for (stage_time, weight) in ((t + dt, 1/4), (t + dt/2, 2/3))
         rhs = _boundary_stage_rhs!(bad, stage_time)
         for (grid, base, derivative) in zip(_boundary_grids(bad), initial, rhs)

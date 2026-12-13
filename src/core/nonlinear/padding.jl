@@ -15,12 +15,15 @@
     return 2cld(m, 2)
 end
 
+# Keep unit-scale workspace keys and the common lookup path unchanged.
+_product_grid_shape(f) = _has_nonunit_arithmetic_scale(f) ? get_scaled_shape(f) : nothing
+
 # A Lobatto grid with n samples is the first half (including both endpoints)
 # of an even periodic grid with 2(n-1) samples. Fourier padding on this grid
 # is cosine-series interpolation. Folding the two endpoint modes on return
 # gives the truncated Chebyshev series, including its highest retained degree.
-function _product_fft_layout(bases, factor)
-    nodes = map(b -> b.meta.size, bases)
+function _product_fft_layout(bases, factor, grid_shape=nothing)
+    nodes = grid_shape === nothing ? map(b -> b.meta.size, bases) : grid_shape
     cosine_dims = findall(eachindex(bases)) do d
         bases[d] isa ChebyshevT && nodes[d] > 1 && _axis_dealias_factor(bases[d], factor) > 1
     end
@@ -94,7 +97,7 @@ mutable struct PaddedDealiasingWorkspace{T<:AbstractFloat, A<:AbstractArray{Comp
 end
 
 """
-    _get_padded_workspace!(evaluator, bases, dtype; local_shape=nothing,
+    _get_padded_workspace!(evaluator, bases, dtype; grid_shape=nothing, local_shape=nothing,
                            local_fourier_dims=nothing, arch=nothing)
 
 Get or create a cached padded dealiasing workspace.
@@ -106,15 +109,16 @@ For MPI-distributed fields, pass `local_shape` (the per-rank array shape) and
 """
 function _get_padded_workspace!(evaluator::NonlinearEvaluator, bases::Tuple, dtype::Type{T};
                                 real_input::Bool=false,
+                                grid_shape::Union{Nothing, Tuple}=nothing,
                                 local_shape::Union{Nothing, Tuple}=nothing,
                                 local_fourier_dims::Union{Nothing, Vector{Int}}=nothing,
                                 arch::Union{Nothing, AbstractArchitecture}=nothing) where T
     if real_input && local_shape === nothing && arch === nothing
-        return _get_real_padded_workspace!(evaluator, bases, T)
+        return _get_real_padded_workspace!(evaluator, bases, T, grid_shape)
     end
     _arch = arch !== nothing ? arch : evaluator.dist.architecture
     # Use tuple key to avoid string allocation on every call
-    key = (hash(bases), dtype, hash(local_shape), is_gpu(_arch))
+    key = (hash(bases), dtype, grid_shape === nothing ? hash(local_shape) : hash((:grid, grid_shape)), is_gpu(_arch))
     if haskey(evaluator.pencil_transforms, key)
         return evaluator.pencil_transforms[key]::PaddedDealiasingWorkspace{T}
     end
@@ -122,7 +126,7 @@ function _get_padded_workspace!(evaluator::NonlinearEvaluator, bases::Tuple, dty
     factor = evaluator.dealiasing_factor
 
     if local_shape === nothing
-        orig_t, pad_t, fourier_dims, cosine_dims = _product_fft_layout(bases, factor)
+        orig_t, pad_t, fourier_dims, cosine_dims = _product_fft_layout(bases, factor, grid_shape)
     else
         orig_t = local_shape
         fourier_dims = something(local_fourier_dims, Int[])
@@ -623,26 +627,9 @@ function _truncate_coeff_only!(dst::ScalarField, src::ScalarField, dealiasing_fa
     return dst
 end
 
-"""
-    evaluate_truncated_multiply_distributed(field1, field2, evaluator)
-
-Multiply two MPI-distributed fields with 2/3-rule dealiasing.
-
-Exact 3/2 zero-padding is not used under MPI because embedding the N-mode
-spectrum into the 3N/2 padded spectrum requires cross-rank redistribution
-(the original and padded PencilArrays decompose differently). The 2/3 rule is
-purely local per rank: truncate both inputs to |k| ≤ N/3, multiply on the grid,
-then truncate the product to |k| ≤ N/3. The product of two N/3-band fields has
-support up to 2N/3; on the N grid those modes alias only into |k| ≥ N/3, so the
-retained |k| ≤ N/3 band is alias-free — i.e. quadratic terms are dealiased
-exactly within the retained band.
-"""
-# Rotating pool of product-result buffers: avoids a fresh ScalarField per product
-# while still handing distinct buffers to callers that hold several products at
-# once (e.g. cross product). 8 buffers ⇒ safe for realistic nested product depth;
-# each buffer is fully overwritten before reuse.
+# Serial products can borrow scratch before copying out an owned result.
+# Distributed products with an owned or compiler-provided output skip this pool.
 const _NL_RESULT_POOL_SIZE = 8
-const _NL_RESULT_IDX = Ref(0)
 
 @inline function _nonlinear_temp_field_key(name::AbstractString, template::ScalarField)
     # Scratch PencilArrays and their transform plan must come from the exact
@@ -656,24 +643,30 @@ const _NL_RESULT_IDX = Ref(0)
 end
 
 function _checkout_nl_result!(evaluator::NonlinearEvaluator, field1::ScalarField)
-    i = _NL_RESULT_IDX[] % _NL_RESULT_POOL_SIZE
-    _NL_RESULT_IDX[] += 1
+    # The only distributed caller holding two borrowed products at once is
+    # the cross product. Checkouts on other evaluators cannot rotate its slots.
+    slots = evaluator.dist.size > 1 ? 2 : _NL_RESULT_POOL_SIZE
+    i = evaluator.nl_result_index
+    evaluator.nl_result_index = (i + 1) % slots
     # Tuple key (no per-call string allocation; matches the tuple-key convention
     # used by `_get_padded_workspace!`).
     key = (i, objectid(_field_transform_bundle(field1)), field1.dtype, is_transposable_storage(field1))
     pool = evaluator.nl_result_pool
     cached = get(pool, key, nothing)
-    cached === nothing || return cached
+    cached !== nothing && cached.scales == field1.scales && return cached
     field = is_transposable_storage(field1) ? copy(field1) :
-            ScalarField(field1.dist, "_nl_product", field1.bases, field1.dtype)
+            _allocate_field_arithmetic_result(field1, field1.dtype, "_nl_product")
     field.name = "_nl_product"
     pool[key] = field
     return field
 end
 
+"""Fallback for pencil layouts that cannot use the distributed padding sweep.
+Truncate both inputs and the product to the retained 2/3 band.
+"""
 function evaluate_truncated_multiply_distributed(field1::ScalarField, field2::ScalarField,
                                                   evaluator::NonlinearEvaluator;
-                                                  result_layout::Symbol=:g)
+                                                  result_layout::Symbol=:g, destination=nothing)
     factor = evaluator.dealiasing_factor
 
     # Truncate the inputs into reusable scratch fields (consumed within this call,
@@ -690,10 +683,8 @@ function evaluate_truncated_multiply_distributed(field1::ScalarField, field2::Sc
     _truncate_coeff_only!(f2, field2, factor)
     _pencil_batched_backward!([f1, f2])
 
-    # Multiply on the grid. `result` comes from a rotating buffer pool — distinct
-    # buffers for consecutively-held products (e.g. cross product), no per-call alloc.
-    result = _checkout_nl_result!(evaluator, _product_template(field1, field2))
-    result_data = grid_data!(result)
+    result = destination === nothing ? _checkout_nl_result!(evaluator, _product_template(field1, field2)) : destination
+    result_data = get_grid_data(result)
     d1 = get_grid_data(f1)
     d2 = get_grid_data(f2)
     if isa(result_data, PencilArrays.PencilArray)
@@ -702,6 +693,7 @@ function evaluate_truncated_multiply_distributed(field1::ScalarField, field2::Sc
         result_data .= d1 .* d2
     end
 
+    result.current_layout = :g
     # Truncate the product to remove the aliased high modes. When the caller will
     # sum products in coeff (dot-product terms), keep the result in coeff and skip
     # the backward — the sum's single backward replaces the per-product ones.

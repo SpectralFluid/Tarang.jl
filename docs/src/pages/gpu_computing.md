@@ -46,23 +46,16 @@ Metal uses MPSGraph FFTs and the shared Chebyshev kernels. To check the Metal de
 julia --project=. test/run_metal_ci.jl --require-device
 ```
 
-Use `CPU()` instead of `GPU()` to construct a CPU simulation.
-
 ## Strict GPU execution
 
-A GPU field is never downloaded to run an unavailable CPU implementation.
-Supported operations remain on the selected device; unsupported operations
-raise an error. This applies to transforms, resampling, derivatives, solver
-vectors, MPI communication, and stochastic phase generation.
+GPU fields compute on their selected device. Unsupported operations raise an
+error. A host transfer is explicit.
 
-Host transfers still occur when explicitly requested, for example:
+Examples that transfer data to host memory include
 
 ```julia
 host_data = on_architecture(CPU(), u["g"])
 ```
-
-Output, checkpoints, gathers, and explicit architecture conversions are data
-movement APIs, not computational fallbacks.
 
 ## Transforms
 
@@ -73,11 +66,8 @@ set_gpu_fft_mode!(u, :auto)  # default; device-resident
 set_gpu_fft_mode!(u, :gpu)   # explicitly require the GPU backend
 ```
 
-`set_gpu_fft_mode!(u, :cpu)` is rejected for GPU fields. The legacy global FFT
-size threshold applies only to CPU-field preferences and cannot move a GPU field
-to FFTW.
-
-Current single-GPU transform support is:
+GPU fields reject `:cpu`. The legacy size threshold applies only to CPU fields.
+See the [GPU transform dispatch example](../examples/gpu_fft_heuristics.md).
 
 | Bases | Support |
 |-------|---------|
@@ -93,10 +83,8 @@ AMD uses rocFFT for Fourier transforms and the shared device kernels for Chebysh
 julia --project=. test/run_amdgpu_ci.jl --require-device
 ```
 
-The flag requires an actual ROCm device. Without it, the runner also works on a CPU machine and checks extension loading and the FFT axis layouts against FFTW. Launch the same runner with two or more MPI ranks to check the distributed pencil transforms.
-
-Unsupported basis and layout combinations fail before entering the CPU
-transform chain.
+With the hardware flag, the test requires a ROCm device. A CPU-only run still
+checks extension loading and layout validation.
 
 On CUDA, AMDGPU and Metal, field transforms reuse plans and scratch buffers
 within each distributor, Julia task and GPU queue. Closing the distributor drops
@@ -138,31 +126,26 @@ fields because a transform mutates its field's data and layout.
 
 ## 2D time stepping and solves
 
-Pure-Fourier GPU IVPs use field-native stepping: explicit Runge-Kutta and the
-matrix-free multistep field path run entirely on device arrays. When the
-left-hand side has an implicit diagonal Fourier operator, `RK222()`, `RK443()`,
-`SBDF2()` and the other IMEX Runge-Kutta tableaux (`RK111()`, `RKSMR()`,
-`RKGFY()`) select their diagonal implementations automatically. The operator
-is applied per mode in spectral space
-on the device; the operator is read from the equation (Laplacian, hyper- or
-fractional Laplacian, constant damping, derivatives of the stepped field) or
-from an attached `SpectralLinearOperator`. Every other scheme refuses a
-left-hand-side operator on a single GPU with an error that names these six,
-because a pure-Fourier GPU solver assembles no global matrix to treat it with,
-and refuses an attached operator with an `ArgumentError`.
-The full per-architecture table is in
-[Time Steppers](timesteppers.md#Where-each-scheme-runs).
+Pure-Fourier GPU IVPs keep explicit Runge–Kutta and multistep updates on the
+device. `RK111`, `RK222`, `RK443`, `RKSMR`, `RKGFY`, and `SBDF2` also solve
+implicit terms one Fourier mode at a time.
+
+Put the linear term on the left of the equation or attach a
+`SpectralLinearOperator`. Supported terms include Laplacians, hyper- and
+fractional Laplacians, constant damping, and derivatives of the stepped field.
+Other schemes reject implicit operators on a single GPU.
+[Time stepper support](timesteppers.md#Where-each-scheme-runs)
 
 Fourier–Chebyshev IVPs use per-mode coupled subproblems, batched across Fourier
 modes by default on CUDA and ROCm (`batched_modes=false` opts out). Metal solves one Fourier mode at a time. With GPU fields,
 `matsolver=:auto`, `:gpu`, and `:hybrid` select a backend-specific solver. Individual mode solves use `:cuda_sparse` on NVIDIA and `:rocm_dense` on AMD. On Metal, `:metal_dense` factors the equivalent real single-precision system with pivoted LU in Metal Performance Shaders. It retains the factors in native row-major layout and reuses the solve buffers for subsequent right-hand sides of the same shape. The AMD solver uses rocSOLVER for dense LU and rocSPARSE for sparse matrix products.
 
-Some stage matrices are rank deficient by construction. An incompressible problem with an even-sized `RealFourier` axis has one: at the Nyquist mode ∂x vanishes, so no equation fixes the constant part of the pressure. The CPU solves such a mode with sparse QR and keeps the undetermined unknowns at zero. On a GPU the free unknowns are found once on the host and pinned, and the mode is factored on the device, giving the same solution for a consistent right-hand side. The device does not check consistency. A matrix that is singular for any other reason still raises a factorization error.
-
-Most of this is covered without hardware: `test/test_gpu_timesteppers_jlarray.jl`
-drives all twenty schemes on the single-GPU dispatch path using `JLArray` device
-fields and a CPU stand-in for cuFFT (see
-[Testing](testing.md#Testing-GPU-paths-without-a-GPU)).
+At the Nyquist mode of an even-sized `RealFourier` axis, the first derivative
+vanishes and the constant part of the pressure is undetermined. The CPU uses
+sparse QR and sets free unknowns to zero. The GPU solver identifies those
+unknowns once on the host, pins them, and factors the mode on the device. This
+matches the CPU solution for a consistent right-hand side. The GPU skips the
+consistency check. Other singularities raise a factorization error.
 
 Linear GPU boundary-value solves select the field's device solver automatically.
 Their right-hand side and solution buffers stay on the field's device backend.
@@ -173,8 +156,7 @@ solver = BoundaryValueSolver(problem; matsolver=:rocm_dense)  # AMD
 solver = BoundaryValueSolver(problem; matsolver=:metal_dense) # Apple
 ```
 
-GPU NonlinearBoundaryValueProblem and EigenvalueProblem solves are not device-native yet and raise an unsupported
-operation error.
+Nonlinear BVP and eigenvalue solves require a CPU solver.
 
 ## Multi-GPU execution
 
@@ -225,8 +207,7 @@ cached on the `Distributor` and shared by every field of the same shape and
 element type, so allocating many fields does not allocate many communicators.
 `close(dist)` frees them collectively.
 
-Driving the wrapper by hand still works and is what to use if you need the
-lower-level control:
+Use the wrapper directly for lower-level control.
 
 ```julia
 tf = TransposableField(field)
@@ -237,26 +218,21 @@ distributed_backward_transform!(tf)
 These require the field to be in the matching layout first (`:g` for forward,
 `:c` for backward); they raise rather than silently reading the stale buffer.
 
-The distributed DCT-I path supports selected three-dimensional
-Fourier–Chebyshev layouts. It requires at least one Fourier and one Chebyshev
-axis. `RealFourier` is allowed only on the first axis and cannot be combined
-with another Fourier axis. Other layouts, including pure Chebyshev, are rejected.
-`forward_transform!` and `backward_transform!` select this path automatically
-for such fields. AMD transposes exchange ROCArray buffers through MPI. NVIDIA uses NCCL for this path. Load NCCL.jl (`using NCCL`) on
-every rank before the first transform (calling `init_nccl!` is not required).
-Without it every rank raises the same error before any communication starts.
-The NCCL communicators belong to the cached transform plans; `close(dist)` destroys
-them explicitly — `ncclCommDestroy` is collective, so call it on every rank rather
-than leaving it to garbage collection, which runs at a different moment on each
-rank. A mesh may have more ranks than points along an axis: ranks whose block is
-empty skip their local transforms but still take part in every exchange.
-A hand-built multi-rank `TransposableField` refuses a real field with a
-`RealFourier` axis, because its fixed-size buffers cannot hold the half spectrum.
+In 3D, `forward_transform!` and `backward_transform!` select distributed DCT-I
+for supported mixed Fourier–Chebyshev layouts. If you use `RealFourier`, it
+must be first and the only Fourier axis. A manually constructed multi-rank
+`TransposableField` cannot hold a real field's half spectrum in its fixed-size
+buffers.
+
+AMD exchanges `ROCArray` buffers through MPI. On NVIDIA, load NCCL.jl with
+`using NCCL` on every rank before the first transform. Tarang initializes
+NCCL, or raises an error on every rank before communication if NCCL is missing.
+Call `close(dist)` on every rank to release the cached communicators collectively.
+Ranks with empty local blocks skip the transform and participate in every exchange.
 
 ## Custom kernels
 
-Use the public architecture layer instead of importing implementation details
-from `TarangCUDAExt`:
+Use the public architecture interface for custom kernels.
 
 ```julia
 using KernelAbstractions: @kernel, @index

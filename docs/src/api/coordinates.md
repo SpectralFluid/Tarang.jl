@@ -1,7 +1,6 @@
 # Coordinates API
 
-Coordinates define the dimensional structure of your problem domain. Tarang.jl currently
-implements Cartesian coordinates only.
+Tarang uses named Cartesian coordinates for spectral axes.
 
 ## Docstrings
 
@@ -44,9 +43,8 @@ coords.dim          # Int: number of dimensions
 coords.coords       # Vector{Coordinate}: the Coordinate objects, in order
 ```
 
-The exported `coords(coordsys)` function returns the same `Coordinate` objects as a `Tuple`.
-(Naming the coordinate system `coords`, as the examples below do, shadows that function; call
-it as `Tarang.coords(coords)` if you need both.)
+`Tarang.coords(coordsys)` returns the coordinates as a tuple. Qualify the
+function if your coordinate system is also named `coords`.
 
 **Methods**:
 
@@ -82,9 +80,7 @@ typeof(ez)                                            # VectorField{Float64, …
 [get_grid_data(comp)[1] for comp in ez.components]    # [0.0, 1.0]
 ```
 
-To use a unit vector inside an equation string, register it with `add_parameters!` first.
-It is used for directional forces (buoyancy) and for the tau lift in a first-order
-reduction — both on the **implicit (left-hand) side** of the equation:
+Register a unit vector with `add_parameters!` for directional forces or tau lifts.
 
 ```julia
 τ_lift(A) = lift(A, derivative_basis(zbasis, 1), -1)
@@ -100,9 +96,7 @@ See the [Rayleigh–Bénard tutorial](../tutorials/ivp_2d_rbc.md) for the surrou
 
 ### Spherical and polar coordinates
 
-Not implemented. `CartesianCoordinates` is the only coordinate system Tarang.jl provides;
-`SphericalCoordinates` and `PolarCoordinates` do not exist. Curvilinear geometries are
-planned for a future release.
+Tarang currently supports Cartesian geometry only.
 
 ---
 
@@ -127,8 +121,7 @@ println(x.name)                 # "x"
 println(x.coordsys === coords)  # true
 ```
 
-A `Coordinate` does not know its own position in the parent system; use the system's order
-(`coords.names`) if you need the axis index.
+Use `coords.names` to find a coordinate's index in its parent system.
 
 ---
 
@@ -166,8 +159,7 @@ dist = Distributor(coords; dtype=Float64, device=CPU())
 dist = Distributor(coords; mesh=(MPI.Comm_size(MPI.COMM_WORLD),), device=CPU())
 ```
 
-`MPI` is not re-exported by Tarang — `using MPI` yourself whenever a snippet touches
-`MPI.Comm_size`, `MPI.Barrier`, or a communicator.
+Import `MPI` when accessing communicators, barriers, or process counts.
 
 **Properties**:
 ```julia
@@ -183,8 +175,6 @@ dist.dtype          # Type: default element type
 
 #### Process Information
 
-There are no `get_rank`/`get_size` accessors — read the fields directly.
-
 ```julia
 rank = dist.rank        # process rank
 nprocs = dist.size      # total number of processes
@@ -193,7 +183,7 @@ is_root = dist.rank == 0
 
 #### Domain Decomposition
 
-Sizes come from the domain, not from the distributor:
+Read global and local sizes from the domain.
 
 ```julia
 global_shape(domain, :g)          # global grid shape, e.g. (32, 32)
@@ -201,8 +191,7 @@ local_shape(domain, :g)           # this rank's slab, e.g. (32, 16) at np=2
 get_global_size(dist, basis)      # global size of one basis, e.g. 32
 ```
 
-The grid coordinates this rank owns come from `local_grids`, which is the same call in
-serial and under MPI:
+Get this rank's coordinate vectors with `local_grids`.
 
 ```julia
 xg, zg = local_grids(dist, xbasis, zbasis)
@@ -244,10 +233,7 @@ is normalized to the slab mesh `(4,)`.
 3. For 3D, match the mesh aspect ratio to the domain aspect ratio
 4. Use powers of 2 when possible for optimal FFT performance
 
-The mesh entries decompose the **trailing** axes, in order: for a 3D domain, `mesh=(Px, Py)`
-splits axis 2 into `Px` pieces and axis 3 into `Py` pieces; axis 1 stays local on every rank
-(which is why a Chebyshev axis must come **first** in a distributed mixed Fourier–Chebyshev
-domain — see [Parallelism](../pages/parallelism.md)).
+A 3D pencil mesh `(Py, Pz)` splits axes 2 and 3. Axis 1 stays local in grid space.
 
 ### Process Mesh Strategies
 
@@ -279,11 +265,8 @@ dist = Distributor(coords; mesh=(4, 2), device=CPU())   # 8 processes
 
 ## Pencil Decomposition
 
-Tarang.jl uses pencil decomposition for 3D problems, where data is distributed in two dimensions while remaining contiguous in one dimension.
-
-### Pencil Orientations
-
-For 3D domains, data can be organized in different pencil configurations:
+Pencils hold one complete axis on each rank. Distributed transforms exchange
+pencil orientations as each axis is transformed.
 
 - **X-pencils**: Contiguous in x, distributed in y and z
 - **Y-pencils**: Contiguous in y, distributed in x and z
@@ -333,8 +316,7 @@ end
 
 ### Multi-Resolution Studies
 
-Resolution is set by the basis sizes, not by the process mesh — the same distributor
-serves every resolution.
+Basis sizes set the resolution. The mesh sets how ranks share the grid.
 
 ```julia
 coords = CartesianCoordinates("x", "z")
@@ -368,8 +350,8 @@ z = coords["wall_normal"]
 
 ### Custom MPI Communicators
 
-Pass `comm=` to run independent simulations on disjoint groups of ranks. The mesh is
-derived from the size of the communicator you pass, not from `COMM_WORLD`.
+Pass `comm=` to run simulations on disjoint rank groups. Tarang sizes the mesh
+from the supplied communicator.
 
 ```julia
 using Tarang, MPI
@@ -411,11 +393,8 @@ At np=2 on a 32×32 grid this prints `rank 0: local shape (32, 16), owns (1:32, 
 
 ## Performance Tips
 
-1. **Let the mesh default** unless profiling says otherwise — it is always dimensionally valid
-2. **Use power-of-2 mesh dimensions** for optimal FFT performance
-3. **Match mesh to domain aspect ratio** (3D) for balanced load
-4. **Monitor communication overhead** with profiling tools
-5. **Consider memory constraints** when choosing mesh
+Use the automatic mesh as a baseline. Compare meshes that divide the trailing
+grid axes evenly, and time the same workload on each.
 
 ---
 

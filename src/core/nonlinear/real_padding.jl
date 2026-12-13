@@ -52,10 +52,80 @@ function _real_padded_fft_plans(arch::GPU, a, original, padhalf, half, dims)
     return pf, pb, sf, sb, ps, s
 end
 
-function _get_real_padded_workspace!(ev, bases, ::Type{T}) where T
-    key = (hash(bases), T, hash(:real_padded), _padded_architecture_key(ev.dist.architecture))
+# A packed pencil contains two independent real fields. Process whole local
+# lines in batches, so the last padded dimension only needs two small real
+# grids and a pair of reusable half spectra. No MPI operation occurs here.
+function _real_pencil_product!(ws, packed::AbstractArray{Complex{T}}, axis, m) where T
+    isempty(packed) && return
+    n = size(packed, axis)
+    lines = length(packed) ÷ n
+    if ws.real_batch === nothing
+        batch = max(1, min(cld(lines, 8), 32768 ÷ m))
+        grid = zeros(T, n, batch)
+        a, b = zeros(T, m, batch), zeros(T, m, batch)
+        # Avoid launching Julia tasks for every small batch. FFTW restores
+        # the configured thread count for the larger transforms on return.
+        pf, pb, sf, sb, ps, s = FFTW.set_num_threads(1) do
+            _real_padded_fft_plans(CPU(), a, grid, (m ÷ 2 + 1, batch), (n ÷ 2 + 1, batch), (1,))
+        end
+        ws.real_batch = (; grid, a, b, ps, s, pf, pb, sf, sb)
+    end
+    _multiply_real_lines!(packed, stride(packed, axis), lines, ws.real_batch)
+end
+
+# Line indices are zero-based over the dimensions other than the local axis.
+@inline _line_start(line, step, n) = (line ÷ step) * (n * step) + line % step + 1
+
+function _interpolate_real_lines!(dst, packed, part, step, offset, count, w)
+    n, h = size(w.grid, 1), size(w.s, 1)
+    @inbounds for j in 1:count
+        start = _line_start(offset + j - 1, step, n)
+        for i in 1:n
+            w.grid[i, j] = part(packed[start + (i - 1) * step])
+        end
+    end
+    mul!(w.s, w.sf, w.grid)
+    fill!(w.ps, zero(eltype(w.ps)))
+    @views w.ps[1:h, :] .= w.s
+    # Split the even Nyquist cosine across the positive and negative modes.
+    if iseven(n)
+        @views w.ps[h, :] .*= eltype(dst)(0.5)
+    end
+    mul!(dst, w.pb, w.ps)
+end
+
+function _multiply_real_lines!(packed, step, lines, w)
+    n, batch = size(w.grid)
+    h = size(w.s, 1)
+    for offset in 0:batch:lines-1
+        # Transforms are independent along dimension 1. Ignore unused columns
+        # in the final batch and retain the same FFT plans for every iteration.
+        count = min(batch, lines - offset)
+        _interpolate_real_lines!(w.a, packed, real, step, offset, count, w)
+        _interpolate_real_lines!(w.b, packed, imag, step, offset, count, w)
+        w.a .*= w.b
+        mul!(w.ps, w.pf, w.a)
+        @views w.s .= w.ps[1:h, :]
+        if iseven(n)
+            @views w.s[h, :] .= 2 .* real.(w.s[h, :])
+        end
+        mul!(w.grid, w.sb, w.s)
+        # The outer pencil sweep applies the combined FFT normalization once.
+        @inbounds for j in 1:count
+            start = _line_start(offset + j - 1, step, n)
+            for i in 1:n
+                packed[start + (i - 1) * step] = w.grid[i, j]
+            end
+        end
+    end
+    return nothing
+end
+
+function _get_real_padded_workspace!(ev, bases, ::Type{T}, grid_shape=nothing) where T
+    signature = grid_shape === nothing ? hash(:real_padded) : hash((:real_padded, grid_shape))
+    key = (hash(bases), T, signature, _padded_architecture_key(ev.dist.architecture))
     haskey(ev.pencil_transforms, key) && return ev.pencil_transforms[key]
-    shape, padded, dims, cosine_dims = _product_fft_layout(bases, ev.dealiasing_factor)
+    shape, padded, dims, cosine_dims = _product_fft_layout(bases, ev.dealiasing_factor, grid_shape)
     isempty(dims) && return nothing
     length(shape) > 3 && return nothing
     rdim = first(dims)

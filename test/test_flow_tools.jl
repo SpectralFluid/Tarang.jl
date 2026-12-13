@@ -627,6 +627,30 @@ using LinearAlgebra
     end
 
     @testset "bad_step!" begin
+        @testset "A failed stage restores all boundaries before retry" begin
+            for method in (:RK2, :RK4, :SSPRK3)
+                bad = boundary_advection_diffusion_setup(; Lx=2π, Ly=2π, Nx=8, Ny=8,
+                    boundaries=[BoundarySpec("bottom", :z, 0.0), BoundarySpec("top", :z, 1.0)],
+                    velocity_source=PrescribedVelocity())
+                set!(bad.fields["bottom"], 1)
+                set!(bad.fields["top"], 2)
+                bad_add_source!(bad, "bottom", (state, name) -> 1)
+                fail = Ref(true)
+                bad_add_source!(bad, "top", (state, name) ->
+                    fail[] && state.time > 0 ? error("stage failed") : 2)
+
+                @test_throws ErrorException bad_step!(bad, 0.1; timestepper=method)
+                @test (bad.time, bad.iteration) == (0.0, 0)
+                @test all(==(1), bad.fields["bottom"]["g"])
+                @test all(==(2), bad.fields["top"]["g"])
+                fail[] = false
+                bad_step!(bad, 0.1; timestepper=method)
+                @test (bad.time, bad.iteration) == (0.1, 1)
+                @test bad.fields["bottom"]["g"] ≈ fill(1.1, 8, 8)
+                @test bad.fields["top"]["g"] ≈ fill(2.2, 8, 8)
+            end
+        end
+
         @testset "Euler step" begin
             bad = Tarang.boundary_advection_diffusion_setup(
                 Lx=2π, Ly=2π,
@@ -856,4 +880,18 @@ println("All flow tools tests passed!")
     set_scales!(v[1], (1.5, 1.0))
     set!(v[1], (x, y) -> cos(x+y))
     @test Array(grid_data!(v[1])) ≈ [cospi(2i/12 + 2j/8) for i in 0:11, j in 0:7]
+end
+
+@testset "Direct boundary steppers commit each accepted time and iteration" begin
+    for advance! in (bad_step_euler!, bad_step_rk2!, bad_step_rk4!, bad_step_ssprk3!)
+        m = boundary_advection_diffusion_setup(; Lx=2π, Ly=2π, Nx=4, Ny=4,
+            boundaries=[BoundarySpec("a", :z, 0.)], velocity_source=PrescribedVelocity())
+        set!(m.fields["a"], 0)
+        bad_add_source!(m, "a", (model, name) -> model.time)
+        advance!(m, 1.)
+        advance!(m, 1.)
+        @test (m.time, m.iteration) == (2., 2)
+        expected = advance! === bad_step_euler! ? 1.0 : 2.0
+        @test m.fields["a"]["g"] ≈ fill(expected, 4, 4)
+    end
 end

@@ -1,14 +1,8 @@
 # Configuration
 
-Configure a simulation through its Julia constructors. Set the device, data
-type, and MPI mesh on the distributor, the resolution and dealiasing factor
-on each basis, and the timestep on the solver. Pass output schedules to the
-file handler or checkpoint callback. These arguments determine how the
-simulation runs.
-
-Tarang also provides a process-wide configuration dictionary for scripts.
-The sections below distinguish values stored in that dictionary from settings
-that Tarang applies at startup.
+Set the device, precision, and MPI mesh on the distributor, resolution and
+dealiasing on the basis, timestep on the solver, and output cadence on its
+handler. Scripts can also read defaults from `Tarang.config`.
 
 ## Startup settings
 

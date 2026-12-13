@@ -65,6 +65,9 @@ const rank = MPI.Comm_rank(comm)
     if nprocs > 1 && rank != nprocs - 1
         @test !isapprox(dt, 2 * safety / (nu_lo * spectral_radius); rtol=1e-6)
     end
+    rank == nprocs - 1 && (get_local_data(grid_data!(u[1]))[1] = NaN)
+    @test_throws DomainError compute_timestep(cfl)
+    @test cfl.current_dt == dt
 end
 
 MPI.Barrier(comm)

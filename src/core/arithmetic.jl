@@ -359,7 +359,7 @@ function operate(::Power, evaluated_args::Vector{Any})
 end
 
 function power_operands(a::ScalarField, p::Real)
-    # Work in grid space for nonlinear operation
+    p == 2 && return a * a
     ensure_layout!(a, :g)
     result = _checkout_field_arithmetic_result(a)
     grid_data!(result) .= get_grid_data(a) .^ p

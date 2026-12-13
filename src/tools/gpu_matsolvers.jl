@@ -745,9 +745,10 @@ which is highly efficient for sparse matrices.
 
 # Arguments
 - `matrix`: Sparse matrix (must be SPD for convergence)
-- `tol`: RELATIVE residual tolerance (default: 1e-10). The solve has converged when
-  the CG residual satisfies `‖r‖ ≤ tol·‖b‖` (`r` is the recursively updated
-  residual, equal to `b - A*x` in exact arithmetic). `b = 0` returns `x = 0`.
+- `tol`: Relative residual tolerance (default 1e-10). CG verifies
+  `‖b - A*x‖ ≤ tol·‖b‖` before returning. If the recurrence underestimates
+  the residual, CG restarts from the measured residual within the remaining
+  iteration budget. `b = 0` returns `x = 0`.
 - `maxiter`: Maximum iterations (default: 1000)
 - `preconditioner`: Preconditioner definition:
   - `:jacobi` (default): Diagonal preconditioner, good for diagonally dominant matrices.
@@ -784,12 +785,12 @@ mutable struct CuIterativeCG{T,P<:AbstractPreconditioner} <: AbstractMatSolver
     # Workspace vectors (pre-allocated for efficiency)
     r::Any                  # Residual
     p::Any                  # Search direction
-    Ap::Any                 # Matrix-vector product
-    z::Any                  # Preconditioned residual
+    work::Any               # Preconditioned residual or matrix-vector product
+    b::Any                  # Original RHS, including for in-place solves
 
     function CuIterativeCG{T,P}(A_csr, preconditioner::P, tol::Float64, maxiter::Int,
-                                 n::Int, r, p, Ap, z) where {T, P<:AbstractPreconditioner}
-        new{T,P}(A_csr, preconditioner, tol, maxiter, n, r, p, Ap, z)
+                                 n::Int, r, p, work, b) where {T, P<:AbstractPreconditioner}
+        new{T,P}(A_csr, preconditioner, tol, maxiter, n, r, p, work, b)
     end
 end
 
@@ -815,10 +816,10 @@ function CuIterativeCG(matrix::AbstractMatrix;
     # Pre-allocate workspace on GPU using helper
     r = _gpu_zeros(T, n)
     p = _gpu_zeros(T, n)
-    Ap = _gpu_zeros(T, n)
-    z = _gpu_zeros(T, n)
+    work = _gpu_zeros(T, n)
+    b = _gpu_zeros(T, n)
 
-    return CuIterativeCG{T, typeof(M_inv)}(A_csr, M_inv, Float64(tol), maxiter, n, r, p, Ap, z)
+    return CuIterativeCG{T, typeof(M_inv)}(A_csr, M_inv, Float64(tol), maxiter, n, r, p, work, b)
 end
 
 # Solver instances retain mutable workspaces; as with CuSparseLU, use one
@@ -832,10 +833,10 @@ function MatSolvers.solve!(x::AbstractVector, s::CuIterativeCG, rhs::AbstractVec
     if (is_gpu_array(s.r) && !is_gpu_array(x)) || eltype(x) != eltype(s.r)
         return copyto!(x, MatSolvers.solve(s, rhs))
     end
-    copyto!(s.r, rhs)  # must precede clearing x when rhs aliases the destination
+    copyto!(s.b, rhs)  # must precede clearing x when rhs aliases the destination
     fill!(x, zero(eltype(x)))
     return _cg_solve_workspace!(x, s.A_csr, s.preconditioner, s.tol, s.maxiter,
-                                s.r, s.p, s.Ap, s.z)
+                                s.r, s.p, s.work, s.b)
 end
 
 # ‖b‖ for the relative stopping tests of the iterative solvers. A non-finite norm
@@ -851,9 +852,8 @@ const _CG_OPERATOR_HINT =
     "CG requires a Hermitian positive-definite operator; coupled Chebyshev–Fourier " *
     "(tau) systems are non-Hermitian. Use a direct solver (CuSparseLU/CuDenseLU) or GMRES."
 
-function _cg_solve_workspace!(x, A, preconditioner, tol, maxiter, r, p, Ap, z)
-    # x = 0 on entry, so r = b.
-    bnorm = _checked_rhs_norm(r, "CuIterativeCG")
+function _cg_solve_workspace!(x, A, preconditioner, tol, maxiter, r, p, work, b)
+    bnorm = _checked_rhs_norm(b, "CuIterativeCG")
     # b = 0 (a quiescent mode): x = 0 is exact, and iterating would divide 0 by 0.
     iszero(bnorm) && return x
     # Iterate on the unit right-hand side b/‖b‖ and rescale x on return, so the
@@ -861,7 +861,11 @@ function _cg_solve_workspace!(x, A, preconditioner, tol, maxiter, r, p, Ap, z)
     # are quadratic in the RHS amplitude, cannot underflow for a tiny ‖b‖. The
     # previous absolute test (`norm(r) < tol`) returned x = 0 untouched whenever
     # ‖b‖ < tol, and the error of every other solve scaled with ‖b‖.
-    r ./= bnorm
+    r .= b ./ bnorm
+
+    # Once z has been incorporated into p, its storage is free for A*p.
+    # Sharing it leaves room for b without adding a device vector.
+    z = Ap = work
 
     # Apply preconditioner: z = M^{-1} * r
     _apply_preconditioner!(z, preconditioner, r)
@@ -899,12 +903,21 @@ function _cg_solve_workspace!(x, A, preconditioner, tol, maxiter, r, p, Ap, z)
         # r = r - alpha * Ap (using helper for GPU AXPY)
         axpy!(-alpha, Ap, r)
 
-        # Check convergence
         r_norm = norm(r)
-        if r_norm <= tol
-            @debug "CG converged in $iter iterations, relative residual = $r_norm"
-            x .*= bnorm
-            return x
+        restart = r_norm <= tol || iter == maxiter
+        if restart
+            # Rounding can make the recurrence much smaller than b - A*x.
+            # Check the actual rescaled candidate, reusing the old direction.
+            p .= x .* bnorm
+            mul!(Ap, A, p)
+            r .= b .- Ap
+            r_norm = norm(r) / bnorm
+            if r_norm <= tol
+                @debug "CG converged in $iter iterations, relative residual = $r_norm"
+                return copyto!(x, p)
+            end
+            iter == maxiter && break
+            r ./= bnorm
         end
 
         # z = M^{-1} * r
@@ -913,13 +926,14 @@ function _cg_solve_workspace!(x, A, preconditioner, tol, maxiter, r, p, Ap, z)
         # rz_new = r' * z
         rz_new = dot(r, z)
 
-        # beta = rz_new / rz_old
-        beta = rz_new / rz_old
-
-        # p = z + beta * p
-        p .= z .+ beta .* p
-
-        pnorm2_M = abs(rz_new) + abs2(beta) * pnorm2_M
+        if restart
+            copyto!(p, z)
+            pnorm2_M = abs(rz_new)
+        else
+            beta = rz_new / rz_old
+            p .= z .+ beta .* p
+            pnorm2_M = abs(rz_new) + abs2(beta) * pnorm2_M
+        end
         rz_old = rz_new
     end
 

@@ -1,11 +1,8 @@
 """
 A field handed back by `u * v` must not be a buffer the nonlinear pool can reissue.
 
-THE BUG THIS PINS. `evaluate_transform_multiply` writes its dealiased result into
-`_NL_RESULT_POOL`, a rotating pool of `_NL_RESULT_POOL_SIZE` (8) buffers. The
-index `_NL_RESULT_IDX` is global and the pool hangs off the `Distributor`'s
-`NonlinearEvaluator`, so every caller on a domain shares one rotation — including
-the solver RHS.
+The original `evaluate_transform_multiply` wrote dealiased products into a pool
+of eight buffers. A global index advanced on every call, including the solver RHS.
 
 `Base.:*(::ScalarField, ::ScalarField)` returned that buffer straight to user
 code. Holding nine products silently rewrote the first: measured max error 99 on
@@ -16,9 +13,9 @@ so this reached ordinary `u*v; step!(solver)` code, not just contrived loops.
 This is the same failure family as `test_deriv_pool_ownership.jl`: a rotating
 pool plus a caller that RETAINS the result. Growing the pool is not a fix, since
 nothing bounds how many products a caller may hold. `own=true` (the default on
-`evaluate_transform_multiply`) copies out via `_own_borrowed_field`; `own=false`
-is the explicit opt-in for callers that consume the result immediately, which is
-what keeps the hot RHS path allocation-free.
+`evaluate_transform_multiply`) provides independent storage. Serial products can
+copy out via `_own_borrowed_field`, and MPI products can write directly to a new
+field. `own=false` is reserved for callers that consume the result immediately.
 
 The tests check identity AND value: aliasing is only visible in values.
 """

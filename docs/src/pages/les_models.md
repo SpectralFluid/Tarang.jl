@@ -1,639 +1,445 @@
 # Large Eddy Simulation (LES) Models
 
-Tarang.jl provides Smagorinsky and Anisotropic Minimum Dissipation (AMD)
-subgrid-scale closures.
+Tarang provides two subgrid-scale (SGS) closures for large eddy simulation.
+Both compute an eddy viscosity from the resolved velocity gradient.
+`AMDModel` also computes an eddy diffusivity for a transported scalar such
+as temperature.
 
-!!! note "Array-level utilities"
-    Models consume grid-space gradients and return eddy-viscosity or diffusivity
-    arrays. Callers compute the gradients and apply the resulting stress to their
-    equations; solvers do not attach these models automatically. The examples
-    below demonstrate SGS updates, not complete momentum or scalar solvers.
+| Model | Filter width | When to use it |
+|:--|:--|:--|
+| `SmagorinskyModel` | Geometric mean of the directional widths | A simple strain-based closure on a nearly isotropic grid |
+| `AMDModel` | A separate width for each derivative direction | Grids with different spacings along each axis, or a separate scalar closure |
+
+The models work on **grid-space arrays**. You evaluate the gradients, update
+the model, and include the stress or scalar flux in your equations. Creating
+a model leaves an `InitialValueProblem` unchanged. The examples below
+evaluate a single snapshot. Run each in one Julia process, or see the
+[MPI example](../api/les_models.md#Usage-under-MPI) for distributed data.
+
+## Compare the closures on a known flow
+
+For the planar strain field ``(u,v)=(-x,y)``, the velocity gradient is diagonal
+with entries ``-1`` and ``1``. Pass the derivatives of `u` first, then those
+of `v`. Each array holds one derivative at every grid point.
+
+```julia
+using Tarang
+
+dims = (8, 16)
+widths = (0.2, 0.1)
+u_x, u_y = fill(-1.0, dims), zeros(dims)
+v_x, v_y = zeros(dims), ones(dims)
+G = (u_x, u_y, v_x, v_y)
+
+smag = SmagorinskyModel(filter_width=widths, field_size=dims)
+amd = AMDModel(filter_width=widths, field_size=dims)
+compute_eddy_viscosity!(smag, G...)
+compute_eddy_viscosity!(amd, G...)
+
+@assert mean_eddy_viscosity(smag) ≈ 0.001156
+@assert mean_eddy_viscosity(amd) ≈ 0.00125
+
+# Change only the filter widths. The velocity gradient stays the same.
+set_filter_width!(amd, (0.1, 0.1))
+compute_eddy_viscosity!(amd, G...)
+@assert all(iszero, get_eddy_viscosity(amd))
+```
+
+The strain magnitude stays at ``2``. The AMD viscosity falls to zero
+because the two directional contributions cancel with equal widths.
+This cancellation holds for [incompressible 2D flows](#2D-Flows).
 
 ## What is Large Eddy Simulation?
 
-LES resolves large eddies and models the effect of unresolved motions. The
-filter width $\Delta$, typically set from grid spacing, separates these scales.
+A spatial filter separates the velocity ``u_i`` into a resolved part
+``\bar u_i`` and a residual ``u'_i=u_i-\bar u_i``. The filter width
+sets the scale of this separation. LES models the influence of the residual
+on the resolved flow.
 
 ### Filtering the Navier-Stokes Equations
 
-We apply a spatial filter to decompose velocity into resolved ($\bar{u}$) and subgrid ($u'$) parts:
+Assume constant density ``\rho`` and kinematic viscosity ``\nu``, and a
+filter that commutes with differentiation. The filtered incompressible
+momentum equation is
 
 ```math
-u = \bar{u} + u'
+\partial_t \bar u_i + \bar u_j \partial_j \bar u_i =
+-\frac{1}{\rho}\partial_i \bar p
++ \nu \nabla^2 \bar u_i - \partial_j \tau_{ij},
+\qquad \partial_i \bar u_i = 0 .
 ```
 
-Filtering the incompressible Navier-Stokes equations gives:
+Repeated indices are summed and ``\partial_j=\partial/\partial x_j``.
+Filtering the product of velocities introduces the SGS stress per unit mass,
 
 ```math
-\frac{\partial \bar{u}_i}{\partial t} + \bar{u}_j \frac{\partial \bar{u}_i}{\partial x_j} = -\frac{1}{\rho}\frac{\partial \bar{p}}{\partial x_i} + \nu \nabla^2 \bar{u}_i - \frac{\partial \tau_{ij}}{\partial x_j}
+\tau_{ij} = \overline{u_i u_j} - \bar u_i \bar u_j .
 ```
-
-where the **subgrid-scale (SGS) stress tensor** appears:
-
-```math
-\tau_{ij} = \overline{u_i u_j} - \bar{u}_i \bar{u}_j
-```
-
-This tensor represents the effect of unresolved turbulent motions on the resolved flow. Since we cannot compute $\tau_{ij}$ directly (it involves unresolved velocities), we must **model** it.
-
----
 
 ## The Closure Problem
 
-### The Eddy Viscosity Hypothesis
-
-Most SGS models use the **Boussinesq hypothesis**, which assumes the SGS stress is proportional to the resolved strain rate:
+Both closures use the symmetric part of the resolved velocity gradient,
 
 ```math
-\tau_{ij} - \frac{1}{3}\tau_{kk}\delta_{ij} = -2 \nu_e \bar{S}_{ij}
+G_{ij} = \partial_j \bar u_i, \qquad
+\bar S_{ij} = \tfrac12 (G_{ij}+G_{ji}), \qquad
+|\bar S| = \sqrt{2\bar S_{ij}\bar S_{ij}} .
 ```
 
-where:
-- $\nu_e$ is the **eddy viscosity** (to be modeled)
-- $\bar{S}_{ij}$ is the resolved strain rate tensor:
+In ``d`` dimensions, the eddy viscosity hypothesis models the deviatoric
+part of the stress as
 
 ```math
-\bar{S}_{ij} = \frac{1}{2}\left(\frac{\partial \bar{u}_i}{\partial x_j} + \frac{\partial \bar{u}_j}{\partial x_i}\right)
+\tau_{ij}^{\mathrm{dev}} = \tau_{ij} - \frac{\tau_{kk}}{d}\delta_{ij}
+\approx -2\nu_e \bar S_{ij}.
 ```
 
-This transforms the filtered momentum equation into:
+Absorb the isotropic part into the pressure
+``\bar p^*=\bar p+\rho\tau_{kk}/d``. The closed momentum equation becomes
 
 ```math
-\frac{\partial \bar{u}_i}{\partial t} + \bar{u}_j \frac{\partial \bar{u}_i}{\partial x_j} = -\frac{1}{\rho}\frac{\partial \bar{p}^*}{\partial x_i} + \frac{\partial}{\partial x_j}\left[2(\nu + \nu_e)\bar{S}_{ij}\right]
+\partial_t \bar u_i + \bar u_j \partial_j \bar u_i =
+-\frac{1}{\rho}\partial_i \bar p^*
++ \partial_j \left[2(\nu + \nu_e)\bar S_{ij}\right].
 ```
 
-where we've absorbed the isotropic part into a modified pressure $\bar{p}^*$.
+`compute_sgs_stress` returns only the modeled deviatoric stress.
+Its contribution to the momentum right-hand side is **minus** its
+divergence, ``-\partial_j\tau_{ij}^{\mathrm{dev}}``. If molecular viscosity is already
+in the equation, add only this SGS contribution.
 
-For constant molecular viscosity and incompressible velocity, the viscous term
-expands to $(\nu + \nu_e)\nabla^2\bar{u}_i +
-2(\partial_j\nu_e)\bar{S}_{ij}$. Keep the full symmetric stress inside the
-divergence when $\nu_e$ varies in space; multiplying the Laplacian by the local
-viscosity, or taking the divergence of an unsymmetrized velocity gradient,
-omits part of the SGS force. `compute_sgs_stress` returns
-$\tau_{ij}=-2\nu_e\bar{S}_{ij}$; its contribution to momentum is
-$-\partial_j\tau_{ij}$.
+!!! note "Spatially varying viscosity"
+    Keep the full symmetric stress inside the divergence. For an
+    incompressible velocity and constant molecular viscosity, the expansion is
 
----
+    ```math
+    \partial_j[2(\nu+\nu_e)\bar S_{ij}]
+      = (\nu+\nu_e)\nabla^2\bar u_i + 2(\partial_j\nu_e)\bar S_{ij}.
+    ```
+
+    Multiplying the Laplacian by the local viscosity drops the second
+    term. Taking the divergence of ``(\nu+\nu_e)\nabla\bar u_i`` also
+    misses the contribution from the transposed gradient.
 
 ## Energy Cascade and Dissipation
 
 ### SGS Dissipation
 
-The rate at which energy is transferred from resolved to unresolved scales is:
+The modeled kinetic energy transfer per unit mass from resolved to
+unresolved scales is
 
 ```math
-\varepsilon_{sgs} = -\tau_{ij} \bar{S}_{ij} = 2\nu_e \bar{S}_{ij}\bar{S}_{ij} = \nu_e |\bar{S}|^2
+\varepsilon_{\mathrm{sgs}} = -\tau_{ij}^{\mathrm{dev}}\bar S_{ij}
+= 2\nu_e \bar S_{ij}\bar S_{ij} = \nu_e |\bar S|^2 .
 ```
 
-where $|\bar{S}| = \sqrt{2\bar{S}_{ij}\bar{S}_{ij}}$ is the strain rate magnitude.
-
-There is **no** extra factor of 2 in the final expression: the $\sqrt{2}$ in the
-definition of $|\bar{S}|$ already carries it. This is what
-[`sgs_dissipation`](../api/les_models.md) returns — writing $2\nu_e|\bar{S}|^2$ would
-double-count the dissipation.
-
----
-
-## Available Models in Tarang.jl
-
-Tarang.jl provides two eddy viscosity models:
-
-| Model | Year | Key Feature | Best For |
-|-------|------|-------------|----------|
-| **Smagorinsky** | 1963 | Simple, robust | Isotropic grids, fully turbulent flows |
-| **AMD** | 2015 | Minimum dissipation, anisotropic | Transitional flows, stretched grids |
-
----
+`sgs_dissipation(model, S_mag)` uses this last expression. The definition
+of `S_mag` already includes the factor of two. A positive value removes
+resolved kinetic energy. A negative value represents backscatter, which
+both closures exclude with their default settings.
 
 ## Smagorinsky Model
 
-### Physical Basis
-
-Joseph Smagorinsky (1963) proposed the first and most widely-used SGS model. It's based on dimensional analysis and mixing length theory.
-
-**Key assumptions:**
-1. The subgrid scales are in equilibrium (production = dissipation)
-2. The characteristic length scale is proportional to the filter width $\Delta$
-3. The characteristic velocity scale is $\Delta |\bar{S}|$
-
-### Mathematical Formulation
-
-The eddy viscosity is computed as:
+The Smagorinsky closure takes the mixing length to be ``C_s\Delta``.
+For ``d=2`` or ``3``, its eddy viscosity is
 
 ```math
-\nu_e = (C_s \Delta)^2 |\bar{S}|
+\nu_e = (C_s \Delta)^2 |\bar S|, \qquad
+\Delta = \left(\prod_{k=1}^{d}\Delta_k\right)^{1/d}.
 ```
 
-where:
-- $C_s \approx 0.17$ is the **Smagorinsky constant**
-- $\Delta = (\Delta_x \Delta_y \Delta_z)^{1/3}$ is the effective filter width
-- $|\bar{S}| = \sqrt{2 \bar{S}_{ij} \bar{S}_{ij}}$ is the strain rate magnitude
-
-**Expanded form for 3D:**
+For example, in 3D the strain magnitude satisfies
 
 ```math
-|\bar{S}| = \sqrt{2\left[\left(\frac{\partial \bar{u}}{\partial x}\right)^2 + \left(\frac{\partial \bar{v}}{\partial y}\right)^2 + \left(\frac{\partial \bar{w}}{\partial z}\right)^2\right] + \left(\frac{\partial \bar{u}}{\partial y} + \frac{\partial \bar{v}}{\partial x}\right)^2 + \left(\frac{\partial \bar{u}}{\partial z} + \frac{\partial \bar{w}}{\partial x}\right)^2 + \left(\frac{\partial \bar{v}}{\partial z} + \frac{\partial \bar{w}}{\partial y}\right)^2}
-```
-
-### Usage in Tarang.jl
-
-```julia
-using Tarang
-
-# Small runnable grid (use your simulation's actual grid size in production)
-N = 16                      # Grid points per direction
-L = 2π                      # Domain size
-Δ = L / N                   # Grid spacing
-
-sgs_model = SmagorinskyModel(
-    C_s = 0.17,                    # Smagorinsky constant
-    filter_width = (Δ, Δ, Δ),      # Grid spacing in each direction
-    field_size = (N, N, N)         # Number of grid points
-)
-
-# Compute eddy viscosity from all 9 velocity-gradient components. These
-# synthetic arrays make the snippet runnable; replace them with your gradients.
-gradients = ntuple(i -> fill(i == 1 ? 1.0 : 0.0, N, N, N), 9)
-compute_eddy_viscosity!(sgs_model, gradients...)
-
-νₑ = get_eddy_viscosity(sgs_model)
+|\bar S|^2 = 2(G_{11}^2+G_{22}^2+G_{33}^2)
++ (G_{12}+G_{21})^2 + (G_{13}+G_{31})^2 + (G_{23}+G_{32})^2 .
 ```
 
 ### Choosing the Smagorinsky Constant
 
-The constant $C_s$ is not universal and depends on the flow:
+Tarang defaults to `C_s=0.17`. Doubling `C_s` at fixed widths and strain
+quadruples the viscosity. Check the resolved energy and dissipation against
+a reference or a finer run when choosing the coefficient. Even a laminar
+shear produces viscosity in this model, and the implementation includes
+no wall damping. Near solid walls, assess the wall resolution and the
+need for a separate wall treatment.
 
-| Flow Type | Recommended $C_s$ | Notes |
-|-----------|-------------------|-------|
-| Isotropic turbulence | 0.17 - 0.20 | Theoretical value from Lilly (1967) |
-| Channel flow | 0.10 - 0.12 | Reduced due to wall effects |
-| Mixing layers | 0.10 - 0.14 | Transitional regions need lower values |
-| Free shear flows | 0.10 - 0.12 | Similar to channel flow |
-| Atmospheric boundary layer | 0.10 - 0.15 | Depends on stability |
-
-**Rule of thumb**: Start with $C_s = 0.17$ and reduce if you observe over-dissipation.
-
-### Limitations
-
-1. **Over-dissipation**: The model is always "on", even in laminar regions
-2. **No backscatter**: Cannot represent energy transfer from small to large scales
-3. **Wall behavior**: Needs damping functions near solid walls
-4. **Isotropic assumption**: Assumes same behavior in all directions
-
----
+For scalar transport with a prescribed turbulent Prandtl number
+``\mathrm{Pr}_t``, you can form ``\kappa_e=\nu_e/\mathrm{Pr}_t`` yourself.
+Only AMD provides `compute_eddy_diffusivity!`.
 
 ## Anisotropic Minimum Dissipation (AMD) Model
 
-### Motivation
-
-The AMD model (Rozema et al., 2015) addresses key limitations of Smagorinsky:
-
-1. **Automatic switch-off**: $\nu_e = 0$ in laminar/transitional regions
-2. **Anisotropic grids**: Properly handles $\Delta_x \neq \Delta_y \neq \Delta_z$
-3. **Minimum dissipation**: Adds only the dissipation needed for stability
-
-### Mathematical Formulation
-
-The AMD model computes eddy viscosity as:
+AMD uses each directional filter width separately. For the velocity
+gradient ``G_{ik}=\partial_k\bar u_i``, the viscosity predictor is
 
 ```math
-\nu_e = \max\left(0, -C \frac{\Delta_k^2 \frac{\partial \bar{u}_i}{\partial x_k} \frac{\partial \bar{u}_j}{\partial x_k} \bar{S}_{ij}}{\frac{\partial \bar{u}_m}{\partial x_n} \frac{\partial \bar{u}_m}{\partial x_n}}\right)
+\nu_e^* = -C\,
+\frac{\displaystyle\sum_{k=1}^d \Delta_k^2
+      \sum_{i,j=1}^d G_{ik}G_{jk}\bar S_{ij}}
+     {\displaystyle\sum_{m,n=1}^d G_{mn}^2}.
 ```
 
-with summation over $i$, $j$ and $k$. The filter width $\Delta_k$ is indexed by the
-**derivative direction** $k$, *not* by the velocity-component index — that is what makes
-the model anisotropy-aware, and it is the term most easily got wrong. Tying $\Delta$ to
-the component index instead (e.g. $\hat{\delta}_{ij} = \Delta_i \delta_{ij}$) leaves only
-the diagonal strain contributing, and gives a different sign as well as a different
-magnitude.
+The width ``\Delta_k`` weights derivatives along direction ``k``. For
+example, ``\Delta_x^2`` multiplies products of the ``x`` derivatives of
+**all** velocity components. The denominator includes the full velocity
+gradient, including its antisymmetric part.
 
-**Simplified form:**
+### [Scalar Transport (Buoyancy)](@id les-scalar-transport)
+
+For a scalar ``\bar\theta`` with gradient ``b_i=\partial_i\bar\theta``,
+the diffusivity predictor is
 
 ```math
-\nu_e = \max\left(0, -C \frac{\text{numerator}}{\text{denominator}}\right)
+\kappa_e^* = -C\,
+\frac{\displaystyle\sum_{k=1}^d \Delta_k^2 b_k
+      \sum_{i=1}^d G_{ik} b_i}
+     {\displaystyle\sum_{n=1}^d b_n^2}.
 ```
 
-- **Numerator**: Measures alignment between velocity gradients and strain rate
-- **Denominator**: Total velocity gradient magnitude squared
-- **max(0, ...)**: Ensures non-negative eddy viscosity
-
-### Physical Interpretation
-
-The numerator can be negative (giving $\nu_e > 0$) when:
-- Velocity gradients are aligned with the strain rate
-- Energy is being transferred to smaller scales
-
-The numerator is positive (giving $\nu_e = 0$) when:
-- Flow is laminar or transitional
-- No SGS dissipation is needed
-
-### Usage in Tarang.jl
-
-```julia
-sgs_model = AMDModel(
-    C = 1/12,                      # Poincaré constant (for spectral methods)
-    filter_width = (Δx, Δy, Δz),   # Can be different in each direction
-    field_size = (Nx, Ny, Nz),
-    clip_negative = true           # Ensure νₑ ≥ 0 (recommended)
-)
-
-compute_eddy_viscosity!(sgs_model,
-    ∂u∂x, ∂u∂y, ∂u∂z,
-    ∂v∂x, ∂v∂y, ∂v∂z,
-    ∂w∂x, ∂w∂y, ∂w∂z
-)
-
-νₑ = get_eddy_viscosity(sgs_model)
-```
+Pass the full velocity gradient to `compute_eddy_diffusivity!`, followed
+by the scalar derivatives in coordinate order. The modeled scalar flux is
+``q_i=-\kappa_e b_i``. Its contribution to the scalar equation is
+``-\partial_i q_i=\nabla\cdot(\kappa_e\nabla\bar\theta)``. The viscosity
+calculation uses velocity gradients alone, even when the scalar is buoyancy.
 
 ### Numerical Evaluation
 
-The CPU and GPU implementations use the same scalar kernels. Before evaluating
-the contractions, AMD normalizes velocity gradients and, for diffusivity,
-scalar gradients independently. It restores the velocity scale afterward;
-the scalar-gradient scale cancels. This preserves the expected scaling across
-very small and large gradient magnitudes without an absolute epsilon cutoff.
-Zero gradients give zero closure coefficients, while nonfinite gradients remain
-visible as NaN. Clipping negative predictions still follows `clip_negative`.
+By default, `clip_negative=true` gives ``\nu_e=\max(0,\nu_e^*)`` and
+``\kappa_e=\max(0,\kappa_e^*)``. With `clip_negative=false` the model
+returns the signed predictors. Negative coefficients can amplify
+small-scale fluctuations.
+
+The CPU and GPU kernels normalize the velocity and scalar gradients
+independently before forming the contractions. They restore the velocity
+scale afterward, while the scalar scale cancels. For finite inputs, a zero
+velocity gradient gives zero for both coefficients and a zero scalar
+gradient gives zero diffusivity. Nonfinite inputs propagate as `NaN` in
+the affected calculation.
 
 ### Choosing the AMD Constant
 
-The constant $C$ depends on the numerical discretization:
+Tarang uses `C=1/12` by default for spectral calculations. The coefficient
+depends on the discretization and the convention for filter width.
+[Rozema et al. (2015), Eq. 23](https://pure.rug.nl/ws/files/49402985/1.4928700.pdf)
+report ``0.300`` and ``0.212`` for their second- and fourth-order central
+differences, respectively.
 
-| Discretization | Recommended $C$ | Notes |
-|----------------|-----------------|-------|
-| Spectral methods | 1/12 ≈ 0.0833 | Theoretical value |
-| 4th-order finite difference | 0.212 | From Verstappen (2011) |
-| 2nd-order finite difference | 0.3 | Higher due to numerical diffusion |
+## 2D Flows
 
-### Scalar Transport (Buoyancy)
-
-For buoyancy-driven flows, AMD also provides eddy diffusivity for scalar transport:
+For a divergence-free 2D velocity field, write ``G_{11}=-G_{22}=a``,
+``G_{12}=b`` and ``G_{21}=c``. Substitution into the AMD viscosity
+numerator gives
 
 ```math
-\kappa_e = \max\left(0, -C \frac{\Delta_k^2 \frac{\partial \bar{u}_i}{\partial x_k} \frac{\partial \bar{\theta}}{\partial x_k} \frac{\partial \bar{\theta}}{\partial x_i}}{\frac{\partial \bar{\theta}}{\partial x_n} \frac{\partial \bar{\theta}}{\partial x_n}}\right)
+\sum_{k=1}^2 \Delta_k^2 \sum_{i,j=1}^2 G_{ik}G_{jk}\bar S_{ij}
+= (\Delta_x^2-\Delta_y^2)\,a(a^2+bc).
 ```
 
-The inner sum runs over **every** velocity component $u_i$, so the method needs the
-complete velocity-gradient tensor (9 components in 3D, 4 in 2D) before the scalar
-gradients — not the gradient of a single velocity component:
+**Equal filter widths give zero AMD viscosity** up to roundoff, even for
+a strongly strained flow. The scalar contraction is different, so the
+diffusivity can remain nonzero. Both closures accept 2D inputs, but a
+purely dissipative closure cannot represent an inverse energy transfer
+from unresolved to resolved scales.
 
-```julia
-# Compute eddy diffusivity for buoyancy/temperature
-compute_eddy_diffusivity!(sgs_model,
-    ∂u∂x, ∂u∂y, ∂u∂z,    # Gradients of u
-    ∂v∂x, ∂v∂y, ∂v∂z,    # Gradients of v
-    ∂w∂x, ∂w∂y, ∂w∂z,    # Gradients of w
-    ∂b∂x, ∂b∂y, ∂b∂z     # Buoyancy/scalar gradients
-)
+## Smagorinsky on a Taylor–Green vortex
 
-κₑ = get_eddy_diffusivity(sgs_model)
-```
-
----
-
-## Choosing Between Models
-
-### Summary Comparison
-
-| Aspect | Smagorinsky | AMD |
-|--------|-------------|-----|
-| **Complexity** | Simple | Moderate |
-| **Cost per timestep** | Low | Slightly higher |
-| **Clipping** | Nonnegative viscosity | Negative predictions clipped by default |
-| **Anisotropic grids** | Needs modification | Native support |
-| **Near walls** | Needs damping | Better behavior |
-| **Scalar transport** | Use Pr_t | Built-in κₑ |
-
----
-
-## Complete Example: LES of Decaying Turbulence
-
-This example builds a model, evaluates gradients, and refreshes νₑ for a
-Taylor–Green velocity field. Insert the momentum update in the indicated location.
-
-```julia
-using Tarang
-using Statistics
-
-# 1. Physical and Numerical Parameters
-
-N = 16                      # Smoke-test resolution; use 128+ for production
-L = 2π                      # Domain size [m]
-Δ = L / N                   # Grid spacing [m]
-ν = 1e-4                    # Molecular (kinematic) viscosity [m²/s]
-dt = 0.001                  # Time step [s]
-nsteps = 3                  # Smoke run; increase for a production simulation
-
-# 2. Create the SGS Model
-
-sgs = SmagorinskyModel(
-    C_s = 0.17,
-    filter_width = (Δ, Δ, Δ),
-    field_size = (N, N, N),
-    architecture = CPU()       # GPU() keeps νₑ on the device
-)
-
-# 3. Setup Computational Domain
-
-coords = CartesianCoordinates("x", "y", "z")
-dist = Distributor(coords; mesh=(1, 1, 1))  # Single processor
-
-xbasis = RealFourier(coords["x"]; size=N, bounds=(0.0, L))
-ybasis = RealFourier(coords["y"]; size=N, bounds=(0.0, L))
-zbasis = RealFourier(coords["z"]; size=N, bounds=(0.0, L))
-
-domain = Domain(dist, (xbasis, ybasis, zbasis))
-
-u = VectorField(dist, coords, "u", (xbasis, ybasis, zbasis))
-
-# 4. Initialize with a Turbulent Velocity Field
-
-# Taylor–Green initial condition
-x, y, z = local_grids(dist, xbasis, ybasis, zbasis)
-ensure_layout!(u, :g)
-get_grid_data(u.components[1]) .=  sin.(x) .* cos.(y') .* cos.(reshape(z, 1, 1, :))
-get_grid_data(u.components[2]) .= .-cos.(x) .* sin.(y') .* cos.(reshape(z, 1, 1, :))
-get_grid_data(u.components[3]) .= 0.0
-ensure_layout!(u, :c)
-
-# 5. Helper Function: Compute All Velocity Gradients
-
-function compute_velocity_gradients(u)
-    # evaluate(grad(u)) returns a TensorField in component-major order:
-    # (∂u∂x, ∂u∂y, ∂u∂z, ∂v∂x, ∂v∂y, ∂v∂z, ∂w∂x, ∂w∂y, ∂w∂z).
-    G = evaluate(grad(u))
-    return Tuple(get_grid_data(g) for g in G.components)
-end
-
-# 6. Per-Step SGS Update
-
-for step in 1:nsteps
-    grads = compute_velocity_gradients(u)
-
-    compute_eddy_viscosity!(sgs, grads...)
-
-    νₑ = get_eddy_viscosity(sgs)
-    ν_eff = ν .+ νₑ  # Total viscosity = molecular + SGS, one value per grid point
-
-    # Apply your momentum update here using the full symmetric stress:
-    #   ∂ū/∂t + (ū·∇)ū = -∇p*/ρ + ∇·[2(ν + νₑ)S̄]
-    #   S̄ = (∇ū + transpose(∇ū))/2
-    #
-    # Assemble the variable-viscosity term explicitly from ν_eff and S̄.
-
-    if step == nsteps
-        mean_νₑ = mean_eddy_viscosity(sgs)
-        max_νₑ = max_eddy_viscosity(sgs)
-
-        println("Step $step:")
-        println("  Mean eddy viscosity: $(mean_νₑ)")
-        println("  Max eddy viscosity:  $(max_νₑ)")
-        println("  Ratio νₑ/ν (mean):   $(mean_νₑ/ν)")
-    end
-end
-```
-
----
-
-## Complete Example: LES of Rayleigh-Bénard Convection
-
-For buoyancy-driven turbulence we need both momentum and scalar closures. As above, only
-the SGS update is shown — the momentum and temperature updates are yours to write.
+This 3D periodic velocity field has a maximum strain magnitude of ``2``.
+Use that value to check the viscosity, then compute the SGS dissipation
+from the cached strain magnitude.
 
 ```julia
 using Tarang
 
-# Physical Parameters
+N = 16
+domain = PeriodicDomain(N, N, N)
+u = VectorField(domain, "u")
+set!(u, ((x, y, z) ->  sin(x) * cos(y) * cos(z),
+         (x, y, z) -> -cos(x) * sin(y) * cos(z),
+         (x, y, z) -> 0.0))
 
-Nx, Nz = 256, 128           # Grid resolution
-Lx, Lz = 4.0, 1.0           # Domain size
+# Iterating over the tensor gives the three derivatives of u, then v, then w.
+G = evaluate(grad(u))
+grads = Tuple(get_grid_data(g) for g in G.components)
+sgs = SmagorinskyModel(filter_width=Tuple(grid_spacing(domain)),
+                       field_size=size(first(grads)))
 
-Ra = 1e8                    # Rayleigh number
-Pr = 1.0                    # Prandtl number
-ν = sqrt(Pr / Ra)           # Kinematic viscosity
-κ = ν / Pr                  # Thermal diffusivity
-nsteps = 1000               # Number of time steps
-
-# Domain and Fields
-
-coords = CartesianCoordinates("x", "z")
-dist   = Distributor(coords; dtype=Float64, device=CPU())
-xbasis = RealFourier(coords["x"]; size=Nx, bounds=(0.0, Lx))  # periodic
-zbasis = ChebyshevT(coords["z"];  size=Nz, bounds=(0.0, Lz))  # wall-bounded
-domain = Domain(dist, (xbasis, zbasis))
-
-u = Field(dist; name="u", bases=(xbasis, zbasis))   # horizontal velocity
-w = Field(dist; name="w", bases=(xbasis, zbasis))   # vertical velocity
-T = Field(dist; name="T", bases=(xbasis, zbasis))   # temperature
-
-# (Initialise u, w and T with your own IC and boundary conditions.)
-
-# Create AMD Model (recommended for RBC)
-
-# One filter width per axis. `grid_spacing` reports the *smallest* spacing on
-# each axis, which is the conservative choice on the Chebyshev-clustered z axis.
-Δx, Δz = grid_spacing(domain)
-
-sgs = AMDModel(
-    C = 1/12,
-    filter_width = (Δx, Δz),
-    field_size = (Nx, Nz)
-)
-
-# Per-Step SGS Update
-
-for step in 1:nsteps
-    # Velocity gradients. grad() is lazy and not iterable; evaluate() realises
-    # it, and for a scalar field the result has one component per axis.
-    ∂u∂x, ∂u∂z = (get_grid_data(g) for g in evaluate(grad(u)).components)
-    ∂w∂x, ∂w∂z = (get_grid_data(g) for g in evaluate(grad(w)).components)
-
-    # Temperature gradients
-    ∂T∂x, ∂T∂z = (get_grid_data(g) for g in evaluate(grad(T)).components)
-
-    # --- Momentum closure ---
-    # 2D needs the complete 2×2 velocity-gradient tensor, component-major.
-    compute_eddy_viscosity!(sgs, ∂u∂x, ∂u∂z, ∂w∂x, ∂w∂z)
-    νₑ = get_eddy_viscosity(sgs)
-    ν_eff = ν .+ νₑ
-
-    # --- Scalar (temperature) closure ---
-    # The same velocity-gradient tensor first, then the scalar gradients.
-    compute_eddy_diffusivity!(sgs, ∂u∂x, ∂u∂z, ∂w∂x, ∂w∂z, ∂T∂x, ∂T∂z)
-    κₑ = get_eddy_diffusivity(sgs)
-    κ_eff = κ .+ κₑ
-
-    # ν_eff and κ_eff are plain arrays. Applying them to the momentum and
-    # temperature equations is your code — see the scope note at the top.
-end
+νₑ = compute_eddy_viscosity!(sgs, grads...)
+ε = sgs_dissipation(sgs, sgs.strain_magnitude)
+@assert maximum(νₑ) ≈ 2 * (0.17 * 2π / N)^2
+@assert mean_sgs_dissipation(sgs, sgs.strain_magnitude) ≈ sum(ε) / length(ε)
+@show mean_eddy_viscosity(sgs) maximum(νₑ)
 ```
 
----
+The mean viscosity is approximately `0.003457` and the maximum is
+`0.008913`. These are values at the initial time. See the
+[3D turbulence tutorial](../tutorials/ivp_3d_turbulence.md) for time
+integration of the underlying flow.
+
+## AMD on a Rayleigh–Bénard convection roll
+
+Use a periodic horizontal coordinate and walls at ``z=0,1``. The
+streamfunction ``\psi=\sin(kx)z^2(1-z)^2`` gives a divergence-free
+velocity ``(u,w)=(\partial_z\psi,-\partial_x\psi)`` that vanishes at
+both walls. A perturbation of the conductive temperature profile preserves
+the two wall temperatures.
+
+This example uses constant, nominal filter widths ``L_x/N_x`` and
+``L_z/N_z``. The Chebyshev grid is nonuniform. `grid_spacing(domain)`
+reports the minimum vertical spacing, which is useful for a timestep
+estimate. Using it as the filter width would apply the smallest spacing
+throughout the channel. Tarang accepts one width per axis, so check how
+this choice affects the result.
+
+```julia
+using Tarang
+
+Nx, Nz = 32, 16
+Lx, Lz = 4.0, 1.0
+k = 2π / Lx
+domain = ChannelDomain(Nx, Nz; Lx, Lz)
+u = ScalarField(domain, "u")
+w = ScalarField(domain, "w")
+T = ScalarField(domain, "T")
+
+set!(u, (x, z) -> 2 * sin(k*x) * z * (1-z) * (1-2z))
+set!(w, (x, z) -> -k * cos(k*x) * z^2 * (1-z)^2)
+set!(T, (x, z) -> 1 - z - 0.1 * cos(k*x) * z * (1-z))
+
+derivatives(f) = Tuple(get_grid_data(g) for g in evaluate(grad(f)).components)
+u_x, u_z = derivatives(u)
+w_x, w_z = derivatives(w)
+T_x, T_z = derivatives(T)
+@assert maximum(abs, u_x .+ w_z) < 1e-10
+
+sgs = AMDModel(filter_width=(Lx / Nx, Lz / Nz), field_size=size(u_x))
+G = (u_x, u_z, w_x, w_z)
+νₑ = compute_eddy_viscosity!(sgs, G...)
+κₑ = compute_eddy_diffusivity!(sgs, G..., T_x, T_z)
+@assert minimum(νₑ) >= 0 && maximum(νₑ) > 0
+@assert minimum(κₑ) >= 0 && maximum(κₑ) > 0
+
+# AMD requires the strain magnitude from this same velocity snapshot.
+S11, S12, S22 = u_x, (u_z .+ w_x) ./ 2, w_z
+S_mag = @. sqrt(2 * (S11^2 + 2 * S12^2 + S22^2))
+ε = sgs_dissipation(sgs, S_mag)
+τ11, τ12, τ22 = compute_sgs_stress(sgs, S11, S12, S22)
+@assert ε ≈ .-(τ11 .* S11 .+ 2 .* τ12 .* S12 .+ τ22 .* S22)
+@show maximum(νₑ) maximum(κₑ) mean_sgs_dissipation(sgs, S_mag)
+```
+
+The final check counts both off-diagonal entries of the symmetric stress.
+See the [Rayleigh–Bénard tutorial](../tutorials/ivp_2d_rbc.md) for the
+equations, boundary conditions and time integration.
 
 ## Diagnostics and Analysis
 
 ### SGS Energy Dissipation
 
-The SGS dissipation rate tells you how much energy is being drained by the model:
+Use the strain magnitude from the same snapshot as the viscosity.
+Smagorinsky stores it in `model.strain_magnitude`. For AMD, form it from
+the symmetric gradient as in the convection example. The stress contraction
+``-\tau_{ij}^{\mathrm{dev}}\bar S_{ij}`` provides an independent check on the sign and
+normalization of `sgs_dissipation`.
 
-```julia
-# Get strain magnitude (computed during eddy viscosity calculation)
-S_mag = sgs.strain_magnitude  # Only for Smagorinsky
-
-# Or compute it yourself — note the broadcasting dots (sqrt is not vectorised)
-S_mag = sqrt.(2 .* (S11.^2 .+ S22.^2 .+ S33.^2 .+ 2 .* S12.^2 .+ 2 .* S13.^2 .+ 2 .* S23.^2))
-
-# SGS dissipation field: ε_sgs = νₑ |S̄|²  (no extra factor of 2 — |S̄| carries it)
-ε_sgs = sgs_dissipation(sgs, S_mag)
-
-# Domain-averaged SGS dissipation
-ε_sgs_mean = mean_sgs_dissipation(sgs, S_mag)
-```
+`mean_eddy_viscosity` and `mean_sgs_dissipation` give each grid point
+equal weight. On a Chebyshev grid, points cluster near the walls.
+For a physical volume average, integrate the diagnostic field with
+quadrature weights and divide by the volume.
 
 ### Monitoring Model Behavior
 
-```julia
-# Check ratio of SGS to molecular viscosity
-νₑ_mean = mean_eddy_viscosity(sgs)
-println("νₑ/ν = $(νₑ_mean/ν)")
+The ratio ``\langle\nu_e\rangle/\nu`` compares modeled and molecular
+viscosities. It cannot establish that the grid resolves a given flow.
+Similarly, the fraction of zero AMD values can reflect clipping or
+geometric cancellation. It cannot identify laminar regions by itself.
 
-# If νₑ/ν >> 1: SGS model is dominant (typical for high Re)
-# If νₑ/ν << 1: Flow is nearly DNS-resolved
-# If νₑ/ν ~ 1: Well-resolved LES
+Check quantities relevant to the problem across grid and timestep
+refinements. For decaying turbulence, compare energy decay, the spectrum
+near the cutoff, and SGS dissipation. For convection, compare the heat
+flux and mean temperature profile.
 
-# For AMD: check how often νₑ = 0
-νₑ = get_eddy_viscosity(sgs)
-fraction_zero = sum(νₑ .== 0) / length(νₑ)
-println("Fraction with νₑ = 0: $(fraction_zero)")
-# High fraction → flow is largely laminar/transitional
-```
+## Using the closures in a solver
 
----
+1. Allocate a model for the local grid. Pass the physical filter widths
+   in coordinate order and match `dtype` to the gradient arrays.
+2. Whenever the right-hand side needs a new closure, evaluate the
+   gradients at that state and update the coefficients. For multiple
+   scalars, use or copy each diffusivity before computing the next one.
+3. Include the negative divergence of the modeled stress in momentum and
+   the negative divergence of each modeled flux in its scalar equation.
+4. Account for [explicit diffusion](solvers.md#Diffusive-Limit-for-Explicit-Diffusion)
+   in the timestep. For example, `add_diffusivity!(cfl, get_eddy_viscosity(model))`
+   registers the eddy viscosity array by reference. If the same equation
+   also treats molecular diffusion explicitly, account for the total
+   explicit coefficient. The CFL controller sees updates made in place.
+   Registration only affects timestep selection.
 
-## Tips for Successful LES
+## [Choosing an Architecture (CPU / GPU)](@id les-architecture)
 
-Check grid and timestep convergence, monitor SGS dissipation, and use the actual
-axis spacings for filter widths. See [Troubleshooting](#Troubleshooting) for
-common symptoms; viscosity alone does not establish whether a run is resolved.
+Both models default to `architecture=CPU()`. Load the package for your
+device before constructing a GPU model. `GPU()` tries available backends
+in the order CUDA, AMDGPU, Metal. To select one explicitly, use the
+corresponding `architecture` argument below.
 
-### When LES May Not Be Appropriate
+| Device | Package | Architecture | Buffer type | Default `dtype` |
+|:--|:--|:--|:--|:--|
+| CPU | `Tarang` | `CPU()` | `Array` | `Float64` |
+| NVIDIA | `CUDA` | `GPU(backend=:cuda)` | `CuArray` | `Float64` |
+| AMD ROCm | `AMDGPU` | `GPU(backend=:amdgpu)` | `ROCArray` | `Float64` |
+| Apple silicon | `Metal` | `GPU(backend=:metal)` | `MtlArray` | `Float32` |
 
-- **Very low Reynolds numbers**: DNS may be feasible
-- **Strongly anisotropic turbulence**: May need special treatment
-- **Flows with strong backscatter**: Standard models don't capture this
-- **Near-wall regions**: May need wall models or finer grids
-
----
-
-## 2D Flows
-
-Both models support 2D simulations:
-
-```julia
-sgs_2d = SmagorinskyModel(
-    C_s = 0.17,
-    filter_width = (Δx, Δy),
-    field_size = (Nx, Ny)
-)
-
-# 2D velocity gradients (4 components)
-compute_eddy_viscosity!(sgs_2d, ∂u∂x, ∂u∂y, ∂v∂x, ∂v∂y)
-```
-
-**Note on 2D turbulence**: 2D turbulence has an *inverse* energy cascade (energy flows to large scales), which is fundamentally different from 3D. Standard SGS models may not be appropriate for 2D flows.
-
----
-
-## Choosing an Architecture (CPU / GPU)
-
-Both models take an `architecture` keyword, defaulting to `CPU()`. It decides where the
-model's internal buffers (`eddy_viscosity`, `strain_magnitude`, and for AMD
-`eddy_diffusivity`) are allocated: plain `Array`s on `CPU()`, `CuArray`s on `GPU()`.
+This example runs on Apple silicon with Metal.jl installed. For NVIDIA
+or AMD, replace the backend package and selector using the table above.
 
 ```julia
-# CPU (the default)
-sgs_cpu = SmagorinskyModel(
-    C_s = 0.17,
-    filter_width = (Δ, Δ, Δ),
-    field_size = (N, N, N),
-    architecture = CPU()
-)
-
-# AMD takes the same keyword
-amd_cpu = AMDModel(
-    C = 1/12,
-    filter_width = (Δx, Δy, Δz),
-    field_size = (Nx, Ny, Nz),
-    architecture = CPU()
-)
+using Tarang, Metal
+arch = GPU(backend=:metal)
+dims = (16, 16)
+model = SmagorinskyModel(filter_width=(0.1, 0.1), field_size=dims,
+                         architecture=arch, dtype=Float32)
+a = ones(arch, Float32, dims...)
+z = zeros(arch, Float32, dims...)
+νₑ = compute_eddy_viscosity!(model, z, a, z, z)
+@assert maximum(νₑ) ≈ (0.17f0 * 0.1f0)^2
 ```
 
-`GPU()` requires CUDA.jl to be loaded first, and a CUDA device to be present — it throws
-otherwise:
-
-```julia
-using CUDA        # must be loaded before GPU() can be constructed
-using Tarang
-
-sgs_gpu = SmagorinskyModel(
-    C_s = 0.17,
-    filter_width = (Δ, Δ, Δ),
-    field_size = (N, N, N),
-    architecture = GPU()
-)
-```
-
-`compute_eddy_viscosity!` and `compute_eddy_diffusivity!` broadcast the same scalar
-kernels on CPU and GPU arrays. GPU models upload CPU gradients on each call;
-keep gradients on the device to avoid repeated transfers. CPU models reject GPU
-gradients. `get_eddy_viscosity` returns the model's array type (`Array` on CPU,
-`CuArray` on CUDA).
-
----
-
-## API Reference
-
-See [LES Models API](../api/les_models.md) for constructor keywords, gradient
-ordering, MPI array requirements, diagnostics, and utility functions.
+GPU models upload CPU gradients on each call. Keep gradients and
+diagnostic inputs on the same device as the model to avoid transfers.
+CPU models reject GPU gradients. See the [GPU API](../api/gpu.md)
+for device selection and precision restrictions.
 
 ## Troubleshooting
 
-| Problem | Possible Cause | Solution |
-|---------|----------------|----------|
-| Simulation becomes unstable | νₑ too small | Increase $C_s$ or $C$; check CFL condition |
-| Flow appears over-damped | νₑ too large | Reduce $C_s$; consider AMD model |
-| Spurious oscillations | Aliasing | Enable 2/3 dealiasing rule |
-| AMD gives νₑ = 0 everywhere | Zero gradients or a nonpositive predictor | Inspect gradients and clipping before interpreting the result |
-| Unphysical behavior near walls | Poor wall resolution | Refine near-wall grid; use wall functions |
+| Symptom | What to check |
+|:--|:--|
+| AMD viscosity is zero everywhere | Inspect the gradients, the 2D equal-width cancellation and the sign of the predictor before clipping. |
+| Dissipation differs by a factor of two | Check the definition of strain magnitude and count each off-diagonal stress component twice in the contraction. |
+| A gradient call fails under MPI | Pass the underlying local arrays and match `field_size` to their shape. |
+| A call fails with `MethodError` | Check the number and element type of the gradient arrays against the model dimension and `dtype`. |
+| The flow becomes unstable | Check the stress sign, advection and explicit diffusion limits, dealiasing and any negative coefficients. |
 
----
+## API Reference
+
+See [LES Models API](../api/les_models.md) for model parameters, gradient
+ordering, MPI reductions, and how to reuse model storage.
 
 ## References
 
-### Original Papers
-
-1. **Smagorinsky, J.** (1963). "General circulation experiments with the primitive equations: I. The basic experiment." *Monthly Weather Review*, 91(3), 99-164.
-
-2. **Rozema, W., Bae, H. J., Moin, P., & Verstappen, R.** (2015). "Minimum-dissipation models for large-eddy simulation." *Physics of Fluids*, 27(8), 085107. [PDF](http://www.its.caltech.edu/~jbae/publications/Rozema_2015.pdf)
-
-3. **Abkar, M., Bae, H. J., & Moin, P.** (2016). "Minimum-dissipation scalar transport model for large-eddy simulation of turbulent flows." *Physical Review Fluids*, 1(4), 041701. [Link](https://link.aps.org/doi/10.1103/PhysRevFluids.1.041701)
-
-### Textbooks and Reviews
-
-4. **Pope, S. B.** (2000). *Turbulent Flows*. Cambridge University Press. (Chapter 13: Large-Eddy Simulation)
-
-5. **Sagaut, P.** (2006). *Large Eddy Simulation for Incompressible Flows*. Springer.
-
-### Related Documentation
-
-- [dedaLES AMD Documentation](https://dedales.readthedocs.io/en/latest/closures/anisotropic_minimum_dissipation.html)
-
----
+- Smagorinsky, J. (1963). General circulation experiments with the primitive
+  equations. I. The basic experiment. *Monthly Weather Review*, **91**, 99–164.
+- Rozema, W., Bae, H. J., Moin, P., & Verstappen, R. (2015).
+  [Minimum-dissipation models for large-eddy simulation](https://doi.org/10.1063/1.4928700).
+  *Physics of Fluids*, **27**, 085107. [Open PDF](https://pure.rug.nl/ws/files/49402985/1.4928700.pdf)
+- Abkar, M., Bae, H. J., & Moin, P. (2016).
+  [Minimum-dissipation scalar transport model for large-eddy simulation of turbulent flows](https://doi.org/10.1103/PhysRevFluids.1.041701).
+  *Physical Review Fluids*, **1**, 041701(R).
+- Pope, S. B. (2000). *Turbulent Flows*, Chapter 13. Cambridge University Press.
+- Sagaut, P. (2006). *Large Eddy Simulation for Incompressible Flows*. Springer.
 
 ## See Also
 
-- [Solvers](solvers.md) - Time integration methods
-- [Operators](operators.md) - Gradient and differential operators
-- [Stochastic Forcing](stochastic_forcing.md) - Forcing for turbulence
-- [API: LES Models](../api/les_models.md) - Complete API reference
+- [Solvers](solvers.md)
+- [Operators](operators.md)
+- [Stochastic Forcing](stochastic_forcing.md)
+- [AMD in dedaLES](https://dedales.readthedocs.io/en/latest/closures/anisotropic_minimum_dissipation.html)

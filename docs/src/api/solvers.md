@@ -42,7 +42,7 @@ solver = InitialValueSolver(problem, CNAB2(); dt=0.01)
 solver = InitialValueSolver(problem, RK443(); dt=0.001)
 ```
 
-The timestepper is passed as an **instance** — `RK222()`, not `RK222`.
+Pass a timestepper instance such as `RK222()`.
 
 **Properties**:
 ```julia
@@ -52,7 +52,8 @@ solver.dt                 # Current timestep
 solver.sim_time           # Current simulation time
 solver.iteration          # Current iteration number
 solver.state              # Vector{ScalarField} — the solution fields
-solver.rhs_plan           # Compiled RHS plan (see below)
+solver.execution_plan     # Backend, distribution, spectral structure, and assembly flags
+solver.rhs_plan           # Lazy RHS plan, or nothing when unavailable
 solver.performance_stats  # total_time, total_steps, total_solves, avg_step_time
 ```
 
@@ -60,13 +61,11 @@ solver.performance_stats  # total_time, total_steps, total_solves, avg_step_time
 
 #### run!
 
-The recommended way to run a simulation. Drives the timestep loop, CFL-adaptive
-dt, output handlers, progress, and callbacks — so a typical script needs no manual
-`step!`/`process!`/`close!`:
+`run!` advances the solver, applies CFL control, runs callbacks, and processes
+registered output and checkpoints.
 
 ```julia
-# Handlers created with the SOLVER auto-register; run! writes them every step
-# (at their own sim_dt/iter cadence) and closes them at the end.
+# run! checks registered handlers each step and writes when a snapshot is due.
 snap = add_file_handler("output/snap", solver; sim_dt=0.5)
 add_task!(snap, u; name="u")
 
@@ -120,10 +119,16 @@ step!(solver)           # Use solver.dt
 step!(solver, dt)       # Use specified dt
 ```
 
+After a successful step, `step!` updates temporal filters and checks scheduled
+checkpoints. In a manual loop, call `process!(handler)` for a NetCDF handler
+attached to the solver.
+`run!` processes the handlers automatically, runs callbacks, then checks
+scheduled checkpoints. See [solver setup and time stepping](../pages/solvers.md#Solver-setup-and-time-stepping).
+
 #### proceed
 
-Check if simulation should continue — tests `sim_time`, `iteration` and
-`wall_time` against the solver's stop conditions:
+`proceed` compares simulation time, iteration, and wall time with the
+solver's stopping criteria.
 
 ```julia
 solver.stop_sim_time = 10.0
@@ -147,54 +152,39 @@ subproblem decomposition, stop conditions, and performance stats.
 
 ### [Compiled RHS](@id rhs-compilation)
 
-During solver construction, Tarang.jl translates each supported explicit right-hand side into a type-specialized expression tree (the "lazy" RHS). Repeated evaluations reuse the plan and its work buffers.
-
-If **any** term fails to translate, the compiled plan is unavailable for the
-whole solver. Serial CPU solvers retain the interpreted compatibility path by
-default. MPI and GPU solvers fail during construction instead of selecting an
-unsafe fallback.
+The solver compiles the explicit RHS into a reusable expression tree if
+every term is supported. By default, serial CPU can interpret an uncompiled
+RHS. MPI and GPU solvers reject it during construction.
 
 ```julia
 solver = InitialValueSolver(problem, RK222(); dt=1e-3)
 
-solver.rhs_plan.is_compiled   # true  ⇒ fast path
-                              # false ⇒ interpreted fallback
-diagnose(solver)              # reports the same, with the rest of the setup
+plan = solver.rhs_plan
+compiled = plan !== nothing && plan.is_compiled
+diagnose(solver)              # reports compilation status and solver settings
 ```
 
-!!! warning "Interpreted execution is an explicit compatibility mode"
-    The interpreted path is roughly **100× slower** per RHS evaluation. Use
-    `rhs_fallback=:strict` to require compilation on a serial CPU solver. A
-    verified CPU/MPI compatibility case can opt in with
-    `rhs_fallback=:interpreted`. GPU execution rejects that option: it never
-    enters the interpreted path. Distributed all-Fourier fallback is known to
-    be incorrect and is also rejected even when compatibility mode is requested.
+!!! note "RHS fallback"
+    Use `rhs_fallback=:strict` to require compilation on serial CPU. Explicit
+    `:interpreted` mode is available for supported CPU/MPI cases and can be
+    substantially slower. GPU and distributed all-Fourier solvers reject it.
 
 **What compiles.** Arithmetic (`+ - * / ^`), scalar functions (`sin`, `exp`, `tanh`, …), field and parameter references, derivatives (`∂x(u)`, `d(u,x)`), and the vector/tensor operators that reduce to a scalar: `lap(u)`, `div(v)`, `div(grad(u))`.
 
-**What does not, and why.** `curl` (and anything built on it) has no scalar form
-and is not translated. Serial CPU solvers may use the compatibility evaluator;
-strict solvers reject it at construction.
+`curl` and terms built on it require the serial CPU compatibility evaluator.
 
-Two further cases deliberately decline compilation for every spelling,
-including bare derivatives (`∂z(u)`, `d(u,z)`, or advection):
+The compiler also declines the following derivatives, including inside advection.
 
 | Case | Behavior |
 |---|---|
 | Derivative along a **distributed non-Fourier (Chebyshev) axis** | Strict by default. The verified grid-space evaluator can be requested with `rhs_fallback=:interpreted`; moving the term to the implicit side is faster. |
 | **Legendre** / non-Chebyshev Jacobi bases | Declined because the compiled differentiation matrix uses a different normalization. Serial CPU compatibility evaluation remains correct. |
 
-!!! note "Behavior change"
-    `lap(u*v)` and `div(grad(u))` in an **explicit** RHS used to raise an error inside the interpreted evaluator, which was caught and swallowed — silently zeroing that equation's *entire* right-hand side. Scripts written that way were integrating `F ≡ 0`. They now compile and produce correct results, so their output will differ from earlier versions.
-
 ---
 
 ### BoundaryValueSolver
 
-Steady-state solver. It handles **both** linear (`LinearBoundaryValueProblem`) and nonlinear (`NonlinearBoundaryValueProblem`)
-boundary value problems — there is no separate nonlinear solver type; the problem
-type selects the algorithm (direct per-mode solve for an LinearBoundaryValueProblem, per-mode Newton
-iteration with a symbolic Frechet Jacobian for an NonlinearBoundaryValueProblem).
+`BoundaryValueSolver` solves a linear BVP directly and a nonlinear BVP by Newton iteration.
 
 **Constructor**:
 ```julia
@@ -259,10 +249,8 @@ bulk equation — see [Problems](problems.md) for the tau method.
 
 #### Nonlinear problems (NonlinearBoundaryValueProblem)
 
-An `NonlinearBoundaryValueProblem` is passed to the same `BoundaryValueSolver`. Put the nonlinear terms on
-the right-hand side; the solver linearizes them symbolically and runs a
-per-Fourier-mode Newton iteration, rebuilding the Jacobian at the current state
-each iteration. The current field values are the **initial guess**.
+For `NonlinearBoundaryValueProblem`, specify the nonlinear terms on the RHS
+and initialize the solution fields before calling `solve!`.
 
 ```julia
 # same domain/tau setup as above, plus a forcing field g
@@ -301,7 +289,7 @@ iterate in the fields; check the residual yourself if you need a hard failure.
 
 ### EigenvalueSolver
 
-Solver for Eigenvalue Problems (EigenvalueProblem).
+Compute eigenvalues and eigenvectors of a linearized problem.
 
 **Constructor**:
 ```julia
@@ -416,7 +404,7 @@ or by writing into `get_grid_data`), and read them back the same way afterwards.
 
 ## Time Integration
 
-`run!` is the recommended driver. The patterns below are for custom loops.
+Use a custom loop to control individual steps.
 
 ### Time Stepping Loop
 
@@ -436,8 +424,7 @@ end
 
 ### Adaptive Time Stepping
 
-The `CFL` controller is constructed from the **solver** (not the problem), and
-velocities are added as `VectorField`s:
+Construct `CFL` from the solver and register the advecting `VectorField`.
 
 ```julia
 cfl = CFL(solver; initial_dt=1e-3, cadence=1, safety=0.4,
@@ -451,7 +438,7 @@ while solver.sim_time < t_end
 end
 ```
 
-Or — the usual form — hand the controller to `run!` and let it do the same thing:
+Pass the controller to `run!` for automatic updates.
 
 ```julia
 run!(solver; stop_time=t_end, cfl=cfl)
@@ -461,8 +448,7 @@ See [Analysis](analysis.md) for the full `CFL` kwarg list.
 
 ### Output During Integration
 
-Create the handler **with the solver**: it then registers itself, and `run!`
-processes it at its own cadence and closes it at the end.
+Pass the solver to `add_file_handler` to schedule and close output with `run!`.
 
 ```julia
 output = add_file_handler("output/snap", solver; sim_dt=0.1, max_writes=10)

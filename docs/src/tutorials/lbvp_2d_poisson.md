@@ -1,9 +1,7 @@
 # 2D Poisson Equation
 
-This example solves Poisson's equation with mixed boundary conditions using
-filtered random forcing on a periodic strip and produces a
-solution heatmap. Start with the [linear BVP guide](../problems/linear_boundary_value.md)
-for the basic solver setup.
+Solve Poisson's equation on a periodic strip with filtered random forcing
+and mixed wall conditions. [Linear BVP setup](../problems/linear_boundary_value.md)
 
 ## Formulation
 
@@ -26,11 +24,6 @@ axes, so the script truncates the Chebyshev coefficients explicitly.
 
 ![Filtered random forcing and the computed Poisson solution on a periodic strip with mixed wall conditions.](../assets/figures/bvp/poisson.svg)
 
-The lower wall imposes the sinusoidal pattern; the interior solution is smoother
-than the forcing. This CPU `Float64` run has a maximum unaugmented PDE residual
-``\max|\Delta u-f|\approx1.1\times10^{-9}``. The Dirichlet and Neumann errors
-are below ``4\times10^{-13}``. The script checks both the PDE and the walls.
-
 [PNG](../assets/figures/bvp/poisson.png) ·
 [SVG](../assets/figures/bvp/poisson.svg) ·
 [Fields and residuals (CSV)](../assets/figures/bvp/poisson_fields.csv) ·
@@ -46,8 +39,7 @@ julia --project examples/bvp/poisson.jl
 
 ### Reproduce the figures
 
-The optional CairoMakie environment generates both BVP figures and their data
-downloads. The documentation build uses the saved assets.
+Use the CairoMakie environment to regenerate the figures and data for both BVPs.
 
 ```bash
 julia --project=docs/figures -e 'using Pkg; Pkg.develop(path="."); Pkg.instantiate()'

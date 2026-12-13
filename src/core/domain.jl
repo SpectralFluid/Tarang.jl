@@ -649,10 +649,11 @@ function _minimum_jacobi_spacing(basis::JacobiBasis, scale=1)
 end
 
 """Calculate grid spacing for each dimension"""
-function grid_spacing(domain::Domain)
+function grid_spacing(domain::Domain; scales=nothing)
     spacings = Float64[]
-    for basis in domain.bases
-        size = basis.meta.size
+    for (axis, basis) in enumerate(domain.bases)
+        scale = scales === nothing ? 1 : scales isa Real ? scales : scales[axis]
+        size = ceil(Int, basis.meta.size * scale)
         L = basis.meta.bounds[2] - basis.meta.bounds[1]
 
         if size < 1
@@ -674,7 +675,7 @@ function grid_spacing(domain::Domain)
             end
             push!(spacings, dx)
         elseif basis isa JacobiBasis
-            push!(spacings, _minimum_jacobi_spacing(basis))
+            push!(spacings, _minimum_jacobi_spacing(basis, scale))
         else
             # Uniform spacing: dx = L / N
             push!(spacings, L / size)

@@ -1,12 +1,10 @@
 # Solvers
 
-Solvers evolve fields, solve steady equations, or compute eigenvalues. Start with
-the [problem-type guides](problems.md#Problem-Types) for complete workflows; this
-page collects solver options and methods.
+[Choose a problem](problems.md#Problem-Types) first, then configure its solver.
 
 ## InitialValueSolver
 
-For time-dependent problems (InitialValueProblem).
+Advance an `InitialValueProblem` with a timestepper.
 
 ```julia
 using Tarang
@@ -36,13 +34,14 @@ end
 ### Properties
 
 ```julia
-solver.problem       # The InitialValueProblem problem
-solver.timestepper   # Time integration scheme
-solver.dt            # Current timestep
-solver.sim_time      # Current simulation time
-solver.iteration     # Iteration count
-solver.state         # Vector of the problem's ScalarFields
-solver.rhs_plan      # Compiled RHS plan; `solver.rhs_plan.is_compiled` is the fast-path flag
+solver.problem         # InitialValueProblem
+solver.timestepper     # Time integration scheme
+solver.dt              # Current timestep
+solver.sim_time        # Current simulation time
+solver.iteration       # Iteration count
+solver.state           # Current solution as scalar components
+solver.execution_plan  # Architecture, distribution, bases, and assembly decisions
+solver.rhs_plan        # Lazy RHS plan, or nothing when unavailable
 ```
 
 ### Methods
@@ -66,22 +65,21 @@ The initial and subsequent timesteps must be finite and positive. `step!` also
 requires `sim_time + dt` to be finite and strictly later than `sim_time` in
 Float64. It checks this before updating boundary conditions, forcing, or history.
 
-### Internal solver build path
+### Solver setup and time stepping
 
-At solver construction, `InitialValueSolver(problem, timestepper; dt=...)` runs several build stages in order:
+`InitialValueSolver` parses the equations, prepares the linear solves
+required by the backend, and initializes boundary data at `t = 0`.
+Inspect `solver.execution_plan` to see which matrices were assembled.
+See [Compiled RHS](@ref rhs-compilation) for explicit terms and fallback settings.
 
-1. **`build_solver_matrices!(solver)`** — parses the equation strings and assembles the **global** `L_matrix`, `M_matrix`, and `F_vector` for legacy fall-back paths. These are stored in `problem.parameters`.
-2. **`_try_build_subproblems!(solver)`** — this is the fast path. It decomposes the problem into per-Fourier-mode subproblems via `build_subproblems` in `src/core/subsystems/`, building small sparse `L_min` / `M_min` matrices per mode, applying left/right permutations, and running valid-mode filtering to drop trivially-satisfied constraint rows (like `integ(p) = 0` at non-DC modes). The resulting `Tuple{Vararg{Subproblem}}` is owned by `problem.compiled.subproblems` and drives the modern IMEX stepper.
-3. **`build_lazy_rhs_plan!(solver)`** — walks each equation's `F` expression and translates it into a type-parametric `LazyFuture` tree (in `src/core/solvers/lazy_rhs.jl`). Each node (`LazyAdd`, `LazySub`, `LazyMul`, `LazyDiv`, `LazyPow`, `LazyUnaryFunc`, `LazyDiff`, `LazyMultiDiff`, `LazyStateField`, `LazyParamField`, `LazyConst`, …) has a specialized `evaluate_lazy!` method. Julia's JIT then specializes the whole `evaluate_lazy!` call chain on first use. MPI and GPU construction is strict by default; serial CPU solvers can use the interpreted compatibility evaluator. See [the RHS compilation section](@ref rhs-compilation).
-4. **`_apply_bc_values_to_equations!(solver, 0.0)`** — only runs if there are time- or space-dependent BCs. Populates the initial `equation_data[eq_idx]["F"]` slots with the BC values evaluated at `t=0`, and auto-registers global coordinate arrays in `problem.bc_manager.coordinate_fields` so user BC expressions referencing `x`, `y`, `z`, `t` can be resolved at runtime.
-
-All four steps are transparent to the user. You only interact with the resulting `solver` object.
+Each step refreshes time-dependent boundary data. After a successful step,
+the solver updates the solution fields, clock, and temporal filters.
+`step!` then checks scheduled checkpoints. With `run!`, output handlers
+and callbacks run before that check.
 
 ## BoundaryValueSolver
 
-`BoundaryValueSolver` solves both steady problem types: it dispatches on the problem,
-solving an `LinearBoundaryValueProblem` with a single linear solve and an `NonlinearBoundaryValueProblem` with Newton iteration.
-There is no separate nonlinear solver type.
+`BoundaryValueSolver` solves linear systems directly and nonlinear systems by Newton iteration.
 
 ### Linear (LinearBoundaryValueProblem)
 
@@ -119,9 +117,8 @@ get_grid_data(u)          # matches z(1-z) to 1.4e-16
 
 ### Nonlinear (NonlinearBoundaryValueProblem)
 
-Declare the problem as an `NonlinearBoundaryValueProblem` and put the nonlinear terms on the right-hand side.
-The same `BoundaryValueSolver` then runs a per-Fourier-mode Newton iteration, rebuilding
-the Frechet Jacobian at the current state each iteration.
+Place nonlinear terms on the right. The per-mode Newton solve rebuilds the
+Fréchet Jacobian at the current state.
 
 ```julia
 # Δu + lift(τ) = u² + g   with   g = -2 - (z(1-z))²
@@ -144,10 +141,10 @@ solver = BoundaryValueSolver(problem; tolerance=1e-10, max_iterations=50)
 solve!(solver)            # Newton; returns the solver, warns if it does not converge
 ```
 
-Only `tolerance` and `max_iterations` are Newton knobs (defaults `1e-10` and `100`);
-they can also be set after construction (`solver.tolerance = 1e-8`). `solve!` always
-returns the solver and leaves the solution in the field variables — it does not return a
-convergence flag. Non-convergence is reported as a warning naming the final residual:
+Set `tolerance` (default `1e-10`) and `max_iterations` (default `100`) at
+construction or on the solver. `solve!` updates the fields and returns the
+solver. The per-mode Newton path warns with the final residual if it reaches
+the iteration limit.
 
 ```
 ┌ Warning: NonlinearBoundaryValueProblem per-mode Newton did not reach tolerance 1.0e-10 in 100 iters (final |F|=…)
@@ -155,9 +152,8 @@ convergence flag. Non-convergence is reported as a warning naming the final resi
 
 ## EigenvalueSolver
 
-For eigenvalue problems (EigenvalueProblem). The eigenvalue symbol declared with `eigenvalue=` replaces
-`dt(...)` in the equations, so `dt(u) - Δ(u) = 0` becomes the generalized problem
-`σ M u + L u = 0` and the returned values are the growth rates `σ`.
+Keep `dt(u)` in the linearized equation. It supplies the mass matrix for the
+growth rate `σ` in `σ M u + L u = 0`.
 
 ```julia
 using Tarang
@@ -267,9 +263,7 @@ refuses it with an `ArgumentError` rather than ignoring it.
 
 ### CFL Condition
 
-`CFL` is built from an **`InitialValueSolver`** (not from the problem), and velocities are
-registered as `VectorField`s. The simplest way to use it is to hand it to `run!`, which
-recomputes `solver.dt` before each step:
+Construct `CFL` from the solver and register an advecting `VectorField`.
 
 ```julia
 using Tarang
@@ -311,7 +305,7 @@ run!(solver; stop_iteration=10, cfl=cfl, progress=false)
 solver.dt          # 0.01 — updated by the controller
 ```
 
-If you write the loop yourself, ask the controller for the new step and assign it:
+In a custom loop, pass the computed step to `step!` or update `solver.dt`.
 
 ```julia
 solver.stop_iteration = 20
@@ -323,8 +317,7 @@ end
 
 ### CFL Parameters
 
-All are keyword arguments to `CFL(solver; …)` and are also live fields of the returned
-object (`cfl.max_dt = 0.02` after construction is fine).
+CFL keywords also become mutable controller fields.
 
 | Parameter | Default | Typical Value | Description |
 |-----------|---------|---------------|-------------|
@@ -336,8 +329,9 @@ object (`cfl.max_dt = 0.02` after construction is fine).
 | min_change | 0.5 | 0.5 | Prevent sudden drops |
 | max_dt | Inf | your output cadence | Hard ceiling on dt |
 
-There is no `min_dt`: the floor on the timestep is expressed as the *ratio* `min_change`,
-not as an absolute value. The current step is `cfl.current_dt`.
+`min_change` limits the ratio between successive steps. There is no absolute
+minimum `dt`. The [first CFL calculation after a grid change](../api/analysis.md#compute_timestep)
+uses the new grid spacing immediately and still respects `max_dt`.
 
 ### Diffusive Limit for Explicit Diffusion
 
@@ -383,8 +377,6 @@ estimate `ρᵢ = 4/Δxᵢ²`, using the minimum near-wall spacing on Chebyshev 
 The **sum** over axes handles anisotropic and mixed Fourier/Chebyshev domains.
 The advective and diffusive limits are combined by taking the smaller step
 (the larger frequency), and `safety` applies to both.
-
-Notes:
 
 * **Opt-in.** A `CFL` with no registered diffusivity behaves exactly as before.
 * **Register once.** Arrays and fields are held by reference, so a model that overwrites νₑ

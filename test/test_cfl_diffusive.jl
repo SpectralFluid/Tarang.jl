@@ -461,3 +461,25 @@ end
     add_diffusivity!(cfl, view(ν, 1:8))
     @test compute_timestep(cfl) ≈ 1 / 16
 end
+
+@testset "Diffusive CFL follows the active Fourier grid" begin
+    domain = PeriodicDomain(8)
+    u = ScalarField(domain, "u")
+    p = InitialValueProblem([u])
+    add_equation!(p, "dt(u) = 0")
+    solver = InitialValueSolver(p, RK111())
+    v = VectorField(domain, "v")
+    set!(v[1], 0)
+    nu = ScalarField(domain, "nu")
+    set!(nu, 1)
+    for spatial in (true, false)
+        cfl = CFL(solver; initial_dt=1., safety=1., threshold=0., min_change=0.)
+        add_velocity!(cfl, v)
+        add_diffusivity!(cfl, spatial ? nu : 1.)
+        for n in (8, 15, 16)
+            set_scales!(v, n/8)
+            set_scales!(nu, n/8)
+            @test compute_timestep(cfl) ≈ 2 / fld(n, 2)^2
+        end
+    end
+end

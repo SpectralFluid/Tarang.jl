@@ -37,6 +37,11 @@ struct LazyConst <: LazyFuture
     value::Float64
 end
 
+struct LazyGridSample{F<:LazyFuture,I<:Tuple} <: LazyFuture
+    source::F
+    indices::I
+end
+
 # ── Arithmetic combinators ───────────────────────────────────────────────────
 
 struct LazyAdd{L<:LazyFuture, R<:LazyFuture} <: LazyFuture
@@ -157,10 +162,7 @@ function _borrow_scratch!(ws::LazyWorkspace{F}) where {F<:ScalarField}
         if template === nothing
             throw(ArgumentError("LazyWorkspace has no template — cannot allocate scratch"))
         end
-        new_field = ScalarField(template.dist,
-                                "_lazy_scratch_$(ws.next_idx)",
-                                template.bases,
-                                template.dtype)
+        new_field = _new_workspace_field(template, "_lazy_scratch_$(ws.next_idx)")
         push!(ws.fields, new_field)
     end
     field = ws.fields[ws.next_idx]
@@ -191,6 +193,7 @@ _lazy_source(e::LazyStateField, state) = state[e.idx]
 _lazy_source(e::LazyParamField, state) = e.field
 
 _lazy_factor_is_real(e::Union{LazyConst,LazyRealFactor}, state) = true
+_lazy_factor_is_real(e::LazyGridSample, state) = _lazy_factor_is_real(e.source, state)
 function _lazy_factor_is_real(e::Union{LazyStateField,LazyParamField}, state)
     f = _lazy_source(e, state)
     return f isa ScalarField && f.dtype <: Real
@@ -218,7 +221,9 @@ function _lazy_product(left, right, state, target)
     if target === nothing || target.dtype <: Real
         return LazyMul(left, right)
     end
-    return LazyMul(_lazy_product_factor(left, state, target), _lazy_product_factor(right, state, target))
+    a = _lazy_product_factor(left, state, target)
+    b = left === right ? a : _lazy_product_factor(right, state, target)
+    return LazyMul(a, b)
 end
 
 # ── Translation from existing expression trees ──────────────────────────────
@@ -271,6 +276,11 @@ function translate_to_lazy(expr, state; target=nothing)
     if isa(expr, ZeroOperator)
         return LazyConst(0.0)
     end
+    if expr isa IndexOperator && expr.array isa ScalarField
+        indices = map(i -> i isa ConstantOperator ? i.value : i, expr.indices)
+        all(i -> i isa Real && isinteger(i), indices) || return nothing
+        return LazyGridSample(translate_to_lazy(expr.array, state; target), map(Int, indices))
+    end
 
     # Binary ops
     if isa(expr, AddOperator)
@@ -313,6 +323,7 @@ function translate_to_lazy(expr, state; target=nothing)
         (r === nothing || !isa(r, LazyConst)) && return nothing
         l = translate_to_lazy(expr.left, state; target=target)
         l === nothing && return nothing
+        r.value == 2 && return _lazy_product(l, l, state, target)
         return LazyPow(l, r.value)
     end
 
@@ -662,17 +673,7 @@ function _vector_component_for_target(vf::VectorField, target::ScalarField)
     return nothing
 end
 
-function _lazy_find_state_index(field::ScalarField, state)
-    for (i, s) in enumerate(state)
-        if s === field
-            return i
-        end
-        if s.name == field.name
-            return i
-        end
-    end
-    return nothing
-end
+_lazy_find_state_index(field::ScalarField, state) = findfirst(s -> s === field, state)
 
 function _translate_future_to_lazy(expr::Future, state; target=nothing)
     args = future_args(expr)
@@ -758,7 +759,9 @@ Type-specialized via multiple dispatch; the JIT inlines the whole chain.
     src = state[expr.idx]
     src_data = get_local_data(grid_data!(src))
     out_data = get_local_data(grid_data!(out))
-    if src_data !== nothing && out_data !== nothing && size(src_data) == size(out_data)
+    if src_data !== nothing && out_data !== nothing
+        size(src_data) == size(out_data) || throw(DimensionMismatch(
+            "State field $(src.name) has grid size $(size(src_data)), expected $(size(out_data))"))
         copyto!(out_data, src_data)
     elseif out_data !== nothing
         fill!(out_data, zero(eltype(out_data)))
@@ -813,6 +816,12 @@ end
     return out
 end
 
+function evaluate_lazy!(out::ScalarField, expr::LazyGridSample, state, ws::LazyWorkspace)
+    value = _field_grid_sample(_lazy_source(expr.source, state), expr.indices)
+    fill!(get_local_data(grid_data!(out)), value)
+    return out
+end
+
 @inline function evaluate_lazy!(out::ScalarField, expr::LazyAdd, state, ws::LazyWorkspace)
     _with_scratch_scope(ws) do
         a = _borrow_scratch!(ws)
@@ -846,7 +855,8 @@ end
 @inline function evaluate_lazy!(out::ScalarField, expr::LazyMul, state, ws::LazyWorkspace)
     _with_scratch_scope(ws) do
         a = _materialize_factor!(expr.left, state, ws)
-        b = _materialize_factor!(expr.right, state, ws)
+        # A square only needs to evaluate its operand once, including nested expressions.
+        b = expr.left === expr.right ? a : _materialize_factor!(expr.right, state, ws)
         # LazyMul represents a field product. Use the ordinary product projection
         # when a Fourier or ChebyshevT axis requests dealiasing.
         if _any_axis_dealias(out.bases, 1.5)
@@ -873,11 +883,14 @@ end
 function _dealiased_lazy_product!(out::ScalarField, a::ScalarField, b::ScalarField;
                                    operand_key=nothing)
     evaluator = _get_evaluator(out.dist)
-    # The compiled RHS owns its destination. On the serial padded path write
-    # there directly instead of filling an eight-field pool and copying again.
-    if a.dist.size == 1 && !_has_nonunit_arithmetic_scale(a) &&
+    # The compiled RHS owns its destination, including on distributed grids.
+    if a.dist === b.dist === out.dist && a.scales == b.scales == out.scales &&
        a.bases == b.bases == out.bases && a.dtype == b.dtype == out.dtype
-        ws = _get_padded_workspace!(evaluator, a.bases, real(a.dtype); real_input=a.dtype <: Real)
+        if a.dist.size > 1
+            return _distributed_product!(out, a, b, evaluator, :g)
+        end
+        ws = _get_padded_workspace!(evaluator, a.bases, real(a.dtype);
+                                    grid_shape=_product_grid_shape(a), real_input=a.dtype <: Real)
         if ws !== nothing
             evaluate_padded_multiply(a, b, evaluator, ws; destination=out, operand_key)
             evaluator.performance_stats.total_evaluations += 1
@@ -885,14 +898,14 @@ function _dealiased_lazy_product!(out::ScalarField, a::ScalarField, b::ScalarFie
             return out
         end
     end
-    # `own=false`: the product is copied into `out` below and never escapes this
-    # function, so borrowing the pooled buffer is safe here — and this is the hot
-    # RHS path the pool exists for.
+    # Other layouts and precision conversions may need a temporary field.
     product = evaluate_transform_multiply(a, b, evaluator; own=false)
     ensure_layout!(product, :g)
     out_data = get_local_data(grid_data!(out))
     prod_data = get_local_data(get_grid_data(product))
-    if out_data !== nothing && prod_data !== nothing && size(out_data) == size(prod_data)
+    if out_data !== nothing && prod_data !== nothing
+        size(prod_data) == size(out_data) || throw(DimensionMismatch(
+            "Product has grid size $(size(prod_data)), expected $(size(out_data))"))
         copyto!(out_data, prod_data)
     elseif out_data !== nothing
         fill!(out_data, zero(eltype(out_data)))
@@ -952,7 +965,7 @@ function _shared_state_coeffs!(ws::LazyWorkspace{F}, state, idx::Int,
 
     buf = get(ws.diff_cache, idx, nothing)
     if buf === nothing
-        buf = ScalarField(template.dist, "_lazy_dcache_$(idx)", template.bases, template.dtype)
+        buf = _new_workspace_field(template, "_lazy_dcache_$(idx)")
         ws.diff_cache[idx] = buf
     end
 
@@ -1072,8 +1085,7 @@ end
     return out
 end
 
-# Pointwise field power with constant exponent, mirroring
-# `power_operands(::ScalarField, ::Real)` (grid space, undealiased).
+# Squares are translated to the dealiased product. Other powers act pointwise.
 @inline function evaluate_lazy!(out::ScalarField, expr::LazyPow, state, ws::LazyWorkspace)
     evaluate_lazy!(out, expr.operand, state, ws)
     out_data = get_local_data(grid_data!(out))
@@ -1268,7 +1280,7 @@ function _apply_lazy_fourier_diff!(coeff_storage, field::ScalarField,
     data = get_local_data(coeff_storage)
     data === nothing && return coeff_storage
 
-    deriv_mult = _get_cached_lazy_deriv_mult(basis, axis, order, uses_rfft, field.dtype <: Real, data)
+    deriv_mult = _get_cached_lazy_deriv_mult(basis, axis, order, uses_rfft, field.dtype <: Real, data, get_scaled_shape(field)[axis])
     if length(deriv_mult) != size(data, axis)
         error("Lazy Fourier derivative coefficient size mismatch on axis $axis: " *
               "local coefficient size is $(size(data, axis)) but expected $(length(deriv_mult)) " *
@@ -1285,13 +1297,14 @@ end
 
 """Return the Fourier multiplier for a serial field on its coefficient backend."""
 function _get_cached_lazy_deriv_mult(basis::FourierBasis, axis::Int, order::Int,
-                                     uses_rfft::Bool, real_field::Bool, data::AbstractArray)
-    n = uses_rfft ? rfft_len(basis.meta.size) : basis.meta.size
-    host = _cached_fourier_derivative_factors!(basis, axis, order, uses_rfft, 1:n, n, real_field)
+                                     uses_rfft::Bool, real_field::Bool, data::AbstractArray,
+                                     grid_size::Int=basis.meta.size)
+    n = uses_rfft ? rfft_len(grid_size) : grid_size
+    host = _cached_fourier_derivative_factors!(basis, axis, order, uses_rfft, 1:n, n, real_field, grid_size)
     is_gpu_array(data) || return host
     T = eltype(data)
     return _get_device_basis_cache!(basis, :lazy_deriv_mult_device, data, axis,
-                                    order, uses_rfft, real_field, T) do
+                                    order, uses_rfft, real_field, grid_size, T) do
         convert(Vector{T}, host)
     end
 end
@@ -1447,6 +1460,8 @@ into a LazyFuture tree. Returns a plan with `is_compiled=true` if successful.
 function build_lazy_rhs_plan!(solver::InitialValueSolver)
     problem = solver.problem
     state = solver.state
+    # Expressions refer to registered variables. Their slots also index stage copies.
+    variables = collect_state_fields(problem.variables)
     F = _lazy_plan_field_type(state)
     plan = LazyRHSPlan{F}(length(state))
 
@@ -1509,7 +1524,7 @@ function build_lazy_rhs_plan!(solver::InitialValueSolver)
                 continue
             end
             template = state[state_idx]
-            lazy = translate_to_lazy(expr, state; target=template)
+            lazy = translate_to_lazy(expr, variables; target=variables[state_idx])
             if lazy === nothing
                 distributed = template.dist !== nothing && template.dist.size > 1
                 # A DELIBERATE decline, not a defect: the lazy derivative operates in
@@ -1594,10 +1609,7 @@ function _problem_has_evolution_equation(problem::Problem)
 end
 
 function _lazy_allocate_result(template::ScalarField)
-    return ScalarField(template.dist,
-                       "_lazy_result_" * template.name,
-                       template.bases,
-                       template.dtype)
+    return _new_workspace_field(template, "_lazy_result_" * template.name)
 end
 
 function execute_lazy_rhs_buffered!(plan::LazyRHSPlan, state, solver)
@@ -1664,10 +1676,7 @@ function execute_lazy_rhs!(plan::LazyRHSPlan, state, solver)
 end
 
 function _lazy_zero_field(template::ScalarField)
-    field = ScalarField(template.dist,
-                        "_lazy_zero_" * template.name,
-                        template.bases,
-                        template.dtype)
+    field = _new_workspace_field(template, "_lazy_zero_" * template.name)
     layout = template.current_layout === :c ? :c : :g
     ensure_layout!(field, layout)
     data = layout === :c ? get_coeff_data(field) : get_grid_data(field)

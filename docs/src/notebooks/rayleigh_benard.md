@@ -1,6 +1,6 @@
 # Notebook: Rayleigh-Bénard Convection
 
-This notebook demonstrates 2D Rayleigh-Bénard convection simulation.
+Compare the growth of kinetic energy with the temperature pattern in a 2D convection cell.
 
 ## Setup
 
@@ -35,14 +35,12 @@ Lz = 1.0    # Domain height
 Nx, Nz = 64, 16
 ```
 
-The resolution is deliberately small so the notebook runs in under a minute.
-Production runs use `Nx, Nz = 256, 64` and `Ra = 2e6` (see
-`examples/ivp/rayleigh_benard_2d.jl`).
+Increase `Nx, Nz` and `Ra` for a developed flow. The full example uses
+`256 × 64` at `Ra = 2 × 10⁶`.
 
 ### Domain
 
-The wall-bounded vertical direction is Chebyshev; the periodic horizontal
-direction is Fourier. In serial the Fourier axis comes first.
+Use Fourier in periodic `x` and Chebyshev between the `z` walls. This layout runs in serial.
 
 ```julia
 coords = CartesianCoordinates("x", "z")
@@ -54,13 +52,12 @@ z_basis = ChebyshevT(coords["z"];  size=Nz, bounds=(0.0, Lz), dealias=3/2)
 domain = Domain(dist, (x_basis, z_basis))
 ```
 
-`dealias=3/2` is a *padding factor*: it applies the 3/2 (a.k.a. 2/3) rule.
-Passing `dealias=2/3` would switch dealiasing off.
+`dealias=3/2` pads the nonlinear products. A factor at or below one disables padding.
 
 ### Fields
 
-Velocity is a single `VectorField`, not two scalars — the parser's `∇`, `div`
-and `u⋅∇(u)` all act on vectors, and `CFL` only accepts vector velocities.
+Use a `VectorField` for velocity so the equation operators and CFL controller
+can access both components.
 
 ```julia
 p = ScalarField(domain, "p")
@@ -92,8 +89,7 @@ grad_T = grad(T) + ez * τ_lift(tau_T1)
 
 ### Equations
 
-Parameters and substitutions are registered with `add_parameters!`; equation
-strings are parsed by Tarang and cannot see Julia globals otherwise.
+Register parameters and substitutions before referencing them in equation strings.
 
 ```julia
 problem = InitialValueProblem([p, T, u, tau_p, tau_T1, tau_T2, tau_u1, tau_u2])
@@ -108,10 +104,7 @@ add_equation!(problem, "∂t(u) - nu*div(grad_u) + ∇(p) - buoy*T*ez + τ_lift(
 
 ### Boundary Conditions
 
-Boundary conditions go through `add_bc!`, never `add_equation!`. A BC declared
-with `add_equation!` is not registered with the boundary-condition manager and
-is silently *not enforced* (a constant BC may still come out right by accident,
-which is what makes the mistake so easy to miss).
+Use `add_bc!` for the wall values and pressure gauge.
 
 ```julia
 # No-slip walls
@@ -126,10 +119,7 @@ add_bc!(problem, "T(z=$Lz) = 0")   # Cold
 add_bc!(problem, "integ(p) = 0")
 ```
 
-BC strings can only refer to literals and names registered with
-`add_parameters!` — a bare Julia global such as `Lz` inside the string would
-warn `Unknown variable: Lz` and be applied as `0`. Interpolating the value with
-`$Lz` sidesteps that.
+Interpolate `$Lz` or register `Lz` as a parameter to locate the upper wall.
 
 ## Initial Conditions
 
@@ -156,9 +146,8 @@ cfl = CFL(solver; initial_dt=1e-4, cadence=10, safety=0.5, max_dt=1e-3)
 add_velocity!(cfl, u)
 ```
 
-The full keyword list is `initial_dt`, `cadence`, `safety`, `threshold`,
-`max_change`, `min_change`, `max_dt`. The current step is `cfl.current_dt`;
-`min_change`/`max_change` are the per-update *ratio* limits.
+`cfl.current_dt` is the current step. `min_change` and `max_change` limit
+the ratio between updates.
 
 ## Simulation
 
@@ -182,12 +171,9 @@ while solver.sim_time < stop_time
 end
 ```
 
-`total_kinetic_energy(u)` returns the domain integral as a `Float64`.
-(`kinetic_energy(u)` returns the *field* ½ρ|u|², which is what you want for a
-snapshot, not for a time series.) Over the 29 steps above the kinetic energy
-grows from `1.5e-7` to `8.6e-5` as the buoyancy instability takes off.
+Use `kinetic_energy(u)` for the spatial energy density.
 
-Passing the controller to `run!` is equivalent and shorter:
+To advance without collecting the time series, pass the controller to `run!`.
 
 ```julia
 run!(solver; stop_time=stop_time, cfl=cfl, progress=false)
@@ -206,9 +192,7 @@ heatmap(x, z, Tg',
 )
 ```
 
-`get_grid_data` returns the coefficient array unless the field is in grid
-layout, so `ensure_layout!(T, :g)` first. The array is `(Nx, Nz)`, hence the
-transpose for `heatmap`.
+Switch to grid layout before reading `T`. Transpose the `(Nx, Nz)` array for `heatmap`.
 
 ## Analysis
 
@@ -220,8 +204,7 @@ plot(times, energies,
 )
 ```
 
-A quick check that the tau method did its job — the boundary values are exact
-to roundoff (`max|T(z=0) - 1| ≈ 2e-15`):
+Check both wall temperatures. The maximum hot-wall error is about `2e-15`.
 
 ```julia
 @printf("max|T(z=0) - 1| = %.2e\n", maximum(abs, Tg[:, 1]   .- 1.0))
@@ -246,5 +229,4 @@ example and explains the RHS evaluator options for a distributed domain.
 
 ## References
 
-- Chandrasekhar, S. (1961). Hydrodynamic and Hydromagnetic Stability
-- Spectral methods tutorials
+- Chandrasekhar, S. (1961). *Hydrodynamic and Hydromagnetic Stability*.

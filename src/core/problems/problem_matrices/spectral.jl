@@ -83,6 +83,14 @@ First RealFourier dimension is halved (rFFT); Chebyshev/Legendre keep N.
 """
 function _coeff_shape(field::ScalarField)
     field.domain === nothing && return ()
+    if _has_nonunit_arithmetic_scale(field)
+        # Fourier transforms retain every mode of the working grid. Polynomial
+        # transforms project back onto the fixed-degree basis.
+        grid = get_scaled_shape(field)
+        _, shape, _ = forward_layout(field.bases, grid, field.dtype)
+        return ntuple(i -> is_fourier_axis(field.bases[i]) ? shape[i] : field.bases[i].meta.size,
+                      length(shape))
+    end
     return coefficient_shape(field.domain, field.dtype)
 end
 
@@ -109,7 +117,7 @@ function _spectral_laplacian(field::ScalarField, eqn_size::Int, var_size::Int)
             # Fourier: diagonal with -k²
             is_rfft = isa(basis, RealFourier) &&
                       _axis_uses_rfft(_field_transform_bundle(field), dim)
-            kvals = is_rfft ? wavenumbers_rfft(basis) : wavenumbers_fft(basis)
+            kvals = _fourier_grid_wavenumbers(basis, get_scaled_shape(field)[dim], is_rfft)
             length(kvals) == Nk || return nothing
             vals = ComplexF64.(-(kvals .^ 2))
             push!(ops_1d, spdiagm(0 => vals))
@@ -259,10 +267,11 @@ function _spectral_differentiate(field::ScalarField, coord::Coordinate, order::I
     if isa(basis, FourierBasis)
         is_rfft = isa(basis, RealFourier) &&
                   _axis_uses_rfft(_field_transform_bundle(field), dim_idx)
-        expected = is_rfft ? rfft_len(basis.meta.size) : basis.meta.size
+        grid_size = get_scaled_shape(field)[dim_idx]
+        expected = is_rfft ? rfft_len(grid_size) : grid_size
         Nk == expected || return nothing
         vals = _cached_fourier_derivative_factors!(basis, dim_idx, order, is_rfft, 1:Nk, Nk,
-                                            field.dtype <: Real)
+                                            field.dtype <: Real, grid_size)
         D1d = spdiagm(0 => vals)
     else
         # As above: a basis without a matrix for this order declines with MethodError
@@ -576,9 +585,9 @@ function build_expression_matrix_block(expr, var, eqn_size::Int, var_size::Int)
         end
     end
     if isa(expr, IndexOperator)
-        return hasfield(typeof(expr), :array) ?
-               build_expression_matrix_block(expr.array, var, eqn_size, var_size) :
-               _zero_block(eqn_size, var_size)
+        _references_variable(expr.array, var) && throw(ArgumentError(
+            "A physical grid sample of an unknown cannot be assembled on the implicit side."))
+        return _zero_block(eqn_size, var_size)
     end
 
     # ── 6. Fallback ─────────────────────────────────────────────

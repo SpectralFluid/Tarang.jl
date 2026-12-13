@@ -289,6 +289,31 @@ try
                      (restored.sim_time, restored.iteration, restored.dt) == clock)
     end
 
+    @testset "A changed forcing slab reseeds multistep history on every rank" begin
+        function forced_model(change)
+            dom = PeriodicDomain(8, 8)
+            u, f = ScalarField(dom, "u"), ScalarField(dom, "f")
+            set!(f, 1.)
+            if change && RANK == NP-1
+                get_local_data(grid_data!(f))[1] = 2.
+            end
+            p = InitialValueProblem([u])
+            add_parameters!(p; f)
+            add_equation!(p, "dt(u) = f")
+            return InitialValueSolver(p, CNAB2(); dt=0.1)
+        end
+        writer = forced_model(false)
+        step!(writer)
+        path = joinpath(CHK_ROOT, "forcing_history")
+        save_state(writer, path)
+        same = forced_model(false)
+        load_state!(same, path)
+        @test _agree(same.timestepper_state !== nothing)
+        changed = forced_model(true)
+        @test_logs (:warn, r"re-seeds") load_state!(changed, path)
+        @test _agree(changed.timestepper_state === nothing)
+    end
+
     @testset "Restart a checkpoint series across rank counts (rank=$RANK)" begin
         stem = joinpath(CHK_ROOT, "series")
         if RANK == 0
